@@ -1,5 +1,290 @@
 # 更新日志
 
+## 2026-12-03 — 未发版（不升版本号）：足迹文件导入健壮性修复
+
+> **现象**：2026-12-03 的足迹数据只入库到 `17:53:09`，之后再没有点。
+> 但采集端确实一直在写文件（`done/` 里那份副本的 `mtime` 是 `18:17:29`，
+> 比它被归档的时间还晚）。
+>
+> **根因**：`file_mode: 'move'` + 没有「文件是否写完」的判断。
+> 采集端是「当天文件持续追加」模式（`created` = 当天 `00:00:10`，每 5 分钟追加一行，
+> 整天占着同一个路径）。后端扫描时读到 488 行就 `os.replace` 移进 `done/`，
+> 而 App 手里的文件句柄仍指向原路径 —— Windows 下 `os.replace` 之后句柄依然有效，
+> 后续追加全部落进 `done/` 里的副本，**当天剩余数据静默丢失**。
+>
+> 本版只改 `footprint.py` 的导入链路，不动任何接口签名与数据结构语义。
+
+### 一、高优先级（直接堵住丢数据）
+
+| 项 | 改动 |
+|---|---|
+| **稳定性检查** | 新增 `FOOTPRINT_FILE_STABLE_SECONDS = 5`：`mtime` 距今不足 5 秒 → 认为还在被写，本轮跳过，下轮再处理 |
+| **收尾严格按配置** | 新增 `_resolve_file_mode()`：**直接返回 `file_mode`**（`keep`/`move`/`delete`），不做任何"当天"特例。这些文件是**接口上传型**（一次性完整文件），入库后必须立刻归档 —— 否则下一轮上传会覆盖同名文件、`done/` 永远收不到归档。防"读到半截"靠稳定性检查，不靠"当天不动"（详见第六节，两版错误判断的完整记录） |
+| **三个可观测字段** | `footprint_files` 新增 `skipped_old` / `min_ts` / `max_ts`（`_ensure_columns` 自动给老库补列）。原来只记 `imported`，`imported=0/dup=0/skip=0` 时无法区分「空文件」和「644 条全是旧数据被游标挡掉」——本次排查就卡在这里 |
+
+### 二、中优先级（延迟与漏检）
+
+| 项 | 改动 |
+|---|---|
+| 空指纹漏检 | `_has_pending_files()`：老记录**没有 `content_hash` 时也返回 True**（交给 `_scan_config` 补一次）。原来 `prev[2]` 为空直接跳过，「等长覆盖」在老记录上第一次必然漏检 |
+| 截断留痕 | 待处理文件超过 `FOOTPRINT_MAX_FILES_PER_SCAN`（20）时打 warning，带上「共 N 个，本轮只处理前 20 个」 |
+| 归档失败可见 | `os.replace` 失败从 `_LOGGER.debug` 改成 `_log("warning")`，并说明「文件留在原地」 |
+| 重算留痕 | `_recalc_days` 超过 30 天时打「开始重算 N 天」/「重算完成 N 天」（导入历史大文件会重算几百天，期间持写锁，原来完全无输出） |
+
+### 三、低优先级（可观测性）
+
+| 项 | 改动 |
+|---|---|
+| **done 巡检** | 新增 `_warn_done_backlog()`：`done/` 里若有文件的 `max_ts` 比库里最新点还新，说明它从没被导入过（放错目录 / 被覆盖残留），打 warning 并提示移回哪个目录。只看 `mtime` 最新的 3 个文件，用 `_tail_max_ts()` 读尾部 8KB，不整文件扫描 |
+| 单文件明细日志 | 新增：`rel size=… ts=MM-DD HH:MM..MM-DD HH:MM imported=… skipped_old=… dup=… skip=…`，只在「有导入」或「有旧数据被跳过」时打，避免刷屏 |
+| TOCTOU | `_import_file()` 新增 `st` 参数，复用调用方 `os.stat` 的结果；避免「stat 一次、导入时再 stat」之间的文件变化，也让写进 `footprint_files` 的 `size/mtime` 与实际读取的一致 |
+| 解析失败分档 | 新增 `_parse_line_ex()` 返回原因码（`format` / `time` / `range`），`_parse_line()` 保留旧签名。`skipped` 不再是个混合计数器，能区分「文件格式变了」和「设备时钟跑飞了」 |
+
+### 四、未改动（已知限制）
+
+| 项 | 说明 |
+|---|---|
+| `content_hash` 只取头尾各 4KB | 中间改一行检测不到。追加型文件的「最新点」一定在尾部，够用；全量 hash 对 16 MB 文件太慢 |
+| `import_mode: 'append'` 的游标语义 | 仍是 `MAX(ts) WHERE source != 'interpolated'`，未改。它本身没错，只是原来掩盖了「文件内容错了也照样成功处理」的症状 —— 现在由 `skipped_old` + `min_ts/max_ts` 暴露出来 |
+
+### 五、验证
+
+离线跑了两轮（mock 掉 `homeassistant` / `aiohttp`，用临时库与临时目录），**27 项断言全过**：
+
+```
+纯函数（17 项）
+  _parse_line_ex      format / range / time 三种原因全部正确
+  _resolve_file_mode  当天→keep / 历史→move / keep 配置→keep
+  _tail_max_ts        尾部取最大 ts 正确
+  _insert_lines       imported=1 skipped_old=2 skipped=3 reasons={format:1,time:1,range:1}
+  新列                skipped_old / min_ts / max_ts 全部建出
+
+端到端收尾（17 项中的 10 项）
+  当天文件   导入 3 条 → 仍留在原目录，没进 done
+  历史文件   导入 1 条 → 已移走并进 done
+  全旧数据   imported=0 但 skipped_old=2（可观测）
+  落库       min_ts / max_ts / content_hash 全部正确
+
+_scan_config 集成（10 项）
+  mtime 太新        → files=0，文件不动
+  mtime 拨到 1 小时前 → 正常导入，且不归档
+  历史文件         → 导入 + 归档进 done
+  done 巡检         → 可执行，orphan 的 max_ts 能读出
+  重复扫描          → imported=0（不重复导入）
+```
+
+`python -m py_compile footprint.py` 通过；`Z:` 与 `Y:` 两份代码 MD5 一致。
+
+### 六、补充：文件收尾**完全按用户配置**执行（同批第二个改动，已定稿）
+
+> 第一版用 `mtime` 判断"当天文件"→ 所有今天新增的文件都不 move/delete；
+> 第二版改用"内容里的最新日期"→ 内容属于今天的**上传文件**仍然被 keep。
+> **两版都错**，根因是前提判断错了：这些文件**不是采集端持续追加**，而是
+> **接口上传型（一次性完整文件）**。
+
+**为什么必须按配置执行**
+
+```
+上传 → 导入 → 若不移走
+                ↓
+        下一轮上传同名文件 → 覆盖
+                ↓
+        后端又要全量重读一遍（几十 KB 白白解析）
+        且 done/ 永远收不到归档（配了 move 却看不到文件被移走）
+        上传端若按"文件还在就跳过"，会直接卡住后续上传
+```
+
+**最终实现**：`_resolve_file_mode(cfg, max_ts, tz)` 直接返回 `cfg['file_mode']`
+（`keep` / `move` / `delete`，非法值兜底 `keep`），**没有任何"当天"特例**。
+
+`max_ts` / `tz` 保留在签名里 —— 将来若要按内容日期做特例（例如"补历史数据自动改名"），
+在这里加分支即可，调用方不用动。
+
+**防"读到半截"靠什么**：`_scan_config` 里的**稳定性检查**
+（`mtime` 距今 < `FOOTPRINT_FILE_STABLE_SECONDS`(5s) → 本轮跳过，下轮再来）。
+上传完成后 `mtime` 固定，5 秒后必然被处理。
+
+**验证**（20 项断言全过）：
+
+```
+配置 keep/move/delete × 内容"今天/历史" → 全部按配置执行
+未知配置 / 缺配置 → 兜底 keep
+
+move：今天上传的当天数据 → 已归档进 done（不再 keep）
+move：同名再上传 → done 里加时间戳，不覆盖历史副本
+delete：导入后文件已删除
+keep：文件留在原目录，不进 done
+
+稳定性：mtime 太新 → 本轮不处理；mtime 拨到 1 小时前 → 导入并归档
+```
+
+### 七、补充：日志不再阻塞事件循环（`logger.py`）
+
+> HA 日志里的告警：
+> ```
+> Detected blocking call to open with args ('/config/custom_components/ha_data_store/logs/2026-12-03.log', 'a')
+> inside the event loop by custom integration 'ha_data_store'
+> at custom_components/ha_data_store/logger.py, line 63: self._handler = logging.FileHandler(...)
+> ```
+>
+> 触发路径：`FootprintManager._tick_watch`（async 回调）→ `_log()` → `logger.info()`
+> → `_ensure_handler()` → `open()`。**事件循环里做文件 IO**，轻则日志告警，重则拖慢整个 HA。
+
+改成标准两段式：
+
+```
+logger.info()  →  QueueHandler（只 put 进内存队列，非阻塞）
+                  ↓
+QueueListener（后台线程）→ _DailyFileHandler.emit()（真正开文件 / 写盘 / 跨天切换 / 清理）
+```
+
+| 项 | 内容 |
+|---|---|
+| 新增 `_DailyFileHandler` | 按天切文件、跨天自动切换、文件被外部删除后重建、过期清理 —— 全部在后台线程里做 |
+| `DailyRotatingLogger` 重写 | 事件循环侧只挂 `QueueHandler`；`debug/info/warning/error/exception` 全部变成"put 队列" |
+| 存在性检查降频 | 原来每条日志都 `os.path.exists()` 判断"文件是否被删"；改为**每 100 条检查一次**（用户点完清除日志后最多丢 99 条就会重建） |
+| 新增 `close_local_logger()` | `async_unload_entry` 末尾调用，`listener.stop()` 会先 flush 队列再退线程（不调的话线程常驻） |
+| `setup_local_logger` 幂等 | 重复初始化时先 `close()` 旧实例，避免 reload 后残留旧 listener 线程 |
+
+验证（11 项断言全过）：
+
+```
+500 次写入耗时 12.6 ms（只是 put 队列）
+500 行全部落盘，格式含时间戳与级别
+get_log_files / read_log_content 正常
+close() 之后不再写入（文件长度不变）
+setup/get_logger/close_local_logger 单例语义正确
+```
+
+> Windows 上"文件被外部删除后重建"这个用例无法自动验证（handler 持有句柄，`os.remove` 报
+> `WinError 32`），逻辑保留但只在 Linux 生效 —— 与改造前行为一致。
+
+### 八、升级注意
+
+- **改的是 Python，必须重启 HA**（`footprint.py` / `logger.py` / `__init__.py` 三个文件）。
+- 表结构在启动时自动补列（`ensure_columns` 在 `ensure_footprint_tables` 内），无需手工迁移。
+- 行为变化只有一处：**文件导入完成后严格按 `file_mode` 收尾**（`move` 进 `done/`、`delete` 删除、`keep` 留在原地），不再有"当天文件不动"的特例。同名文件重复上传时，`done/` 里的旧副本会加 `_YYYYmmdd_HHMMSS` 后缀，不覆盖历史。
+- 日志改为后台线程写盘：HA 日志里不应再出现 `Detected blocking call to open ... logs/xxxx-xx-xx.log`。
+- 下次有新文件进来时，日志里应能看到单文件明细；若再出现「数据没进来」，先搜日志里的 `skipped_old` 和 `done/ 里的`，这两条会直接给出原因。
+
+## 2026-12-01 — v6.4.0 一生足迹：实体数据源 / 增量导入 / 分交通里程 / 地铁补全 / 坐标回填 / 联合查询与热力图
+
+> 本版把「一生足迹」从「能采点、能看轨迹」补成「能长期跑、能对外提供数据」的完整模块。
+> 新增 3 个模块（`footprint_entity_source` / `footprint_geo_fill` / `footprint_dwell`），
+> 新增 16 个接口，修 6 个 bug。
+
+### 一、数据采集：新增「实体数据源」
+
+| 文件 | 内容 |
+|---|---|
+| `footprint_entity_source.py`（新） | 监听 `device_tracker` / `person` / `sensor` 的 `latitude` / `longitude`，写入 `footprint_points`（`source='entity:<id>'`） |
+| `footprint.py` | `footprint_configs` 新增 `source_type`（file/post/entity）、`entity_id`、`min_interval_sec`（默认 10）、`min_distance_m`（默认 100）、`filter_mode`（默认 `and`） |
+| 同上 | 保存配置后自动 `async_reload()` 重注册监听，不用重启；改/删配置同步生效 |
+| 同上 | 安全：禁止选 `device_tracker.hds_footprint_*`（防自我循环）；只允许 tracker / person / sensor；无坐标（`home`/`unknown`）跳过 |
+| 新增接口 | `GET /footprint/entities`：列出所有带坐标的候选实体（供前端搜索） |
+| 前端 | 「数据来源」切换时按 `data-source` 显示/隐藏字段；实体 ID 用 `datalist` 可搜索 |
+
+### 二、文件导入：增量模式 + 内容指纹 + done 重名
+
+| 项 | 内容 |
+|---|---|
+| `import_mode` | `append`（默认，只导 `ts > 该 user 真实点最新 ts`）/ `all`（全部，靠唯一键去重） |
+| **补点不算最新** | 时间界 = `MAX(ts) WHERE source != 'interpolated'`，避免补到晚间的补点把白天真实点挡掉 |
+| 逐行过滤 | 不依赖文件顺序；`ts <= 界` 计入 `skipped_old`（只返回不落库） |
+| **内容指纹** | `footprint_files` 新增 `content_hash`（大小 + 头尾各 4KB 的 sha1）：`size + mtime` 没变但内容变了也能识别（Samba 复制、等长覆盖） |
+| 老记录兼容 | 首次扫描只补指纹、**不重导**（避免升级瞬间把历史文件全导一遍） |
+| **done 重名** | `move` 模式目标已存在时加 `_YYYYmmdd_HHMMSS` 后缀，不再覆盖历史副本 |
+| `dry_run` | `POST /footprint/import` 加 `dry_run=1`：只统计会导入多少点/几天，事务回滚、不动文件 |
+| 多文件地铁数据 | `subway_file` 支持多个（逗号/分号/换行），`_load_metro` 合并缓存；新增 `POST /footprint/subway/check` 校验 |
+
+### 三、里程口径：分交通方式 + 断档估算 + 堵车判定
+
+| 项 | 内容 |
+|---|---|
+| 新列 | `footprint_daily` 新增 `distance_walk_m` / `distance_car_m` / `distance_subway_m` / `distance_other_m` / `distance_gap_m` |
+| 归属规则 | 按段两端点的 `transport` 归类；`car/bus/train/hsr/plane/boat` 归入 `car` |
+| 断档估算 | 相邻点间隔 >5 分钟记入 `distance_gap_m`（不并入总里程，单独展示） |
+| **堵车修正** | `moving_minutes` 原来只看速度 ≥1 km/h；现在「位移 ≥10 米」也算移动（堵车时速度接近 0 但车在动） |
+| sensor 属性 | `distance_walk_m` / `distance_car_m` / `distance_other_m` / `distance_gap_m` |
+
+### 四、地铁断档补全
+
+| 项 | 内容 |
+|---|---|
+| 算法 6 步 | 断档检测 → 起点后移到「密集段末尾」→ 站点匹配 → **环线按中间点选弧** → 沿轨每 30 秒补点 → 后处理（删中间点 / 重算日汇总 / 补行政区） |
+| `out body geom` | Overpass 查询改 `out body geom`（`out geom` 不返回 tags，站点没 `name`）；同时支持 `MultiLineString`（取最长子段） |
+| 城市数据 | 「🛰️ 地铁线路数据」内置 34 城市 bbox → 生成 Overpass Turbo 链接 → 「📥 导入并转换」自动转标准格式（去往返重复、去方向、反推站点 `lines`、识别环线） |
+| 手动补全 | `POST /footprint/subway/manual`：指定起点站 / 终点站 / 时间段，沿轨道补任意一段 |
+| 撤销 | `DELETE /footprint/subway/ignore`：删补点 + 从 `footprint_fill_backup` 恢复中间点 + 清零 `distance_subway_m` |
+| **补点后清理** | 新增 `_cleanup_stray_points`：删除「前后都被补点夹住」的真实点（隧道 GPS 抖动），先备份 |
+| dry_run | `POST /footprint/subway/fill` 加 `dry_run=1`：只预览不写库 |
+| 新增接口 | `candidates` / `fill` / `filled` / `ignore`（POST/GET/DELETE）/ `stations` / `manual` / `check` / `import` |
+
+### 五、坐标回填：用足迹给通讯 / 账单补真实位置
+
+| 文件 | 内容 |
+|---|---|
+| `footprint_geo_fill.py`（新） | 前置检查（配置启用 + 有点）→ 按天索引 → **阶梯 + 有条件插值** → 批量更新 |
+| **9 种分支** | ① 移动中插值 ② 静止用前点 ③ 长断档用前点 ④ 当天最后点之后用最后点 ⑤ 当天第一点之前用前一天最后点 ⑥ 首日兜底用当天第一点 ⑦ 早于全库跳过 ⑧ 恰等于某点用该点 ⑨ 补点段内插值 |
+| 时间处理 | 通讯 `time` / 账单 `bill_time` / 足迹 `datetime` 都是本地 naive 字符串，**不 +8 不换算** |
+| 写回 | 通讯：`location_coordinate`（`lon,lat` 6 位）/ `location`（市）/ `coord_source='一生足迹'`；账单：`lon` / `lat` / `location`（区县）/ `coord_source` |
+| 范围 | **只用足迹有数据的日期**（`SELECT DISTINCT date`），无足迹的天直接跳过、原值不动 |
+| 模式 | `missing`（只填空）/ `all`（全部覆盖，通讯的市中心假坐标必须用这个） |
+| 自动触发 | 通讯导入完成、账单批量写入之后，只算**当天**且足迹有该天（30 秒防抖） |
+| 实测 | 通讯 **21,330 / 21,330 = 100%**、账单 **4,455 / 4,455 = 100%**，耗时 5.0 / 4.2 秒 |
+| 新增接口 | `POST /footprint/backfill_coords`（`target` / `mode` / `start` / `end`） |
+
+### 六、分析能力
+
+| 文件 | 内容 |
+|---|---|
+| `footprint_places.py`（新） | 常去地点识别：停留 ≥20 分钟、同格 ≥3 次 → 入库 `footprint_places`；支持命名 `home/work/other`，重建时保留 |
+| `footprint_dwell.py`（新） | 停留明细（起止/分钟/区县）、停留排行（100 米网格聚合）、当日时间线（足迹抽稀 + 通讯 + 账单按时间排序）、分交通方式里程趋势 |
+| `footprint.py` | 同比环比 `_compare_periods`：`scope=day/month/year` 自动归一化周期（`2024-01-01` → `2024-01`） |
+| 轨迹抽稀 | `GET /footprint/day?simplify=1&tolerance=10`：Douglas-Peucker，2000 点 → 200~400 点 |
+| 行政区预热 | 启动时后台 `get_resolver()`，避免首次「重算日汇总」卡 20 秒 |
+| 新增接口 | `/footprint/places`、`/places/rebuild`、`/places/rename`、`/footprint/compare`、`/footprint/dwell`、`/dwell/summary`、`/footprint/timeline`、`/footprint/distance_by_transport` |
+
+### 七、联合查询与热力图
+
+| 接口 | 内容 |
+|---|---|
+| `GET /unified/day` | 某天「足迹 + 通讯 + 账单」一次取回；`sections` 选段、三段字段各自白名单可选、`limit` 限条数；实测 5 ms |
+| `GET /heatmap` | 日期段 + 小时段 + 网格聚合，输出对齐高德/Leaflet.heat：`{lng, lat, count}` + `max` |
+| `weight=count` | 格内点数（默认）；全量两年 31 万点 → 5.7 万格，516 ms |
+| **`weight=dwell`** | 格内**停留分钟数**（新增）：163 格 / max 598 分钟（把「路过」全部过滤，只剩真正待着的地方） |
+
+### 八、前端
+
+| 位置 | 内容 |
+|---|---|
+| 「系统配置 → 一生足迹 → 新建/编辑」 | 数据来源切换（file/post/entity）按 `data-source` 显隐；实体 ID 可搜索；「导入模式」下拉；地铁数据文件多行 + 「检查文件」 |
+| 「🔧 维护」 | 新增「📍 常去地点」：`🔄 重建` / `📋 查看` / 每行 `✎ 命名`（弹窗改名称与类型） |
+| 「🛰️ 地铁线路数据」 | 城市选择 → 生成 Overpass 链接 → 导入并转换 → 检查文件 |
+| API 工具「👣 一生足迹」 | 共 **37 个选项**（查询 16 / 分析 5 / 提交与维护 16），参数区随类型显隐 |
+| 用户表 / 配置表 | 新增「首日」「末日」两列（`MIN(date)` / `MAX(date)`） |
+
+### 九、修复
+
+| 问题 | 修复 |
+|---|---|
+| `FootprintTracker._on_signal() takes 1 positional argument but 2 were given` | `device_tracker.py` 与 `footprint_entities.py` 的 `_on_signal` 都改成 `(self, *args)`（dispatcher 会带 payload） |
+| `unit (None) cannot be converted to km` | `async_added_to_hass` / `_async_refresh` 里显式设回 `unit_of_measurement = km`（实体迁移瞬间 recorder 读到 None） |
+| `/footprint/compare` 传 `2024-01-01` 返回全 0 | 按 `scope` 自动截断（month→7 位、year→4 位、day→10 位） |
+| 老库缺 `distance_walk_m` 列导致 SELECT 报错 | `_compare_periods` / `distance_by_transport` 先 `ensure_footprint_tables` 补列 |
+| `/footprint/places` 空返回没提示 | 空列表时附 `hint` 说明先调 `places/rebuild` |
+| 补全后残留真实点（隧道 GPS 抖动） | `_cleanup_stray_points` 删「前后都被补点夹住」的点（备份可撤销） |
+
+### 十、升级注意
+
+- 后端改动需**重启 HA**；`db_viewer.html` 刷新页面即生效（响应带 `no-store`）。
+- 老配置升级后 `import_mode` 默认 `append`、`source_type` 默认 `file`，行为不变。
+- 各表新增列（`footprint_daily` 5 列、`footprint_configs` 7 列、`footprint_files` 1 列、通讯 `coord_source`、账单 4 列）都在启动时自动补，无需手工迁移。
+- 首次用坐标回填前，需先创建并启用「一生足迹」配置且有数据（否则接口返回 400）。
+
+---
+
+
 ## 2026-11-23 — v6.3.2 清理死代码 + 自定义路由列表输出转义
 
 > 纯维护版本：**无接口变更、无功能变化、无配置迁移**。删掉早前重构遗留的「被覆盖定义」，
