@@ -1,4 +1,4 @@
-# HA 数据统一存储系统 (ha_data_store) 
+# HA 数据统一存储系统 (ha_data_store)
 
 ha_data_store 是一款 Home Assistant 自定义集成：**无需修改 `configuration.yaml`**，全部通过配置界面与内置管理页面完成，把「采集 → 存储 → 分析 → 展示 → 远程交互」串成一套家庭数据平台。
 
@@ -8,7 +8,7 @@ ha_data_store 是一款 Home Assistant 自定义集成：**无需修改 `configu
 | **存储** | 统一落库 SQLite（WAL 模式）；支持整库备份与「排队 + 重启后原子应用」式恢复 |
 | **导入导出** | 数据浏览页把 CSV / JSON 导入任意表（字段映射 + 固定值、追加 / Upsert、自动建表与补列），并把表数据或空模板导出为 CSV |
 | **对外** | 完整 HTTP API（API Key 鉴权、安全沙箱下的自定义 SQL 路由）、**实体→网络（读数据 / 控制设备）**、实体→JSON 文件、文件源 / API 源 ↔ 实体映射 |
-| **交互** | 远程 HA 设备桥接（WebSocket）、虚拟设备、原生辅助元素自管实体化、轻量自动化引擎 |
+| **交互** | 远程 HA 设备桥接（WebSocket）、虚拟设备、原生辅助元素自管实体化、轻量自动化引擎、**通知中心（HA 官方推送 + 历史）** |
 | **分析展示** | 内置数据库浏览器、可视化查询构造器、通用指标引擎、家庭洞察、今日家庭状态中文总结、系统健康监控传感器 |
 | **安全** | API 访问 / 数据库浏览 / 数据库修改 / 实体网络控制 等独立开关，控制类接口另有读写凭证分离、动作白名单、参数锁定与审计日志 |
 
@@ -45,10 +45,15 @@ ha_data_store 是一款 Home Assistant 自定义集成：**无需修改 `configu
   - [22. 数据导入 / 导出（CSV · JSON）](#22-数据导入--导出csv--json)
   - [23. 个人账单（查询 / 分析 / 备注）](#23-个人账单查询--分析--备注)
   - [24. 实体编组（含前端调用说明）](#24-实体编组含前端调用说明)
+  - [25. 通知中心（HA 官方推送 + 历史）](#25-通知中心ha-官方推送--历史)
+  - [26. 日积月累（按实体采集每日开启/关闭/使用量）](#26-日积月累按实体采集每日开启关闭使用量)
+  - [27. 文件接收（上传接口）](#27-文件接收上传接口)
+  - [28. 一生足迹（轨迹采集与统计）](#28-一生足迹轨迹采集与统计)
 - [API 接口文档](#api-接口文档)
   - [数据查询接口](#数据查询接口)
   - [配置管理接口](#配置管理接口)
   - [实体编组接口](#实体编组接口)
+  - [文件接收接口](#文件接收接口)
   - [管理接口（仅局域网）](#管理接口仅局域网)
   - [高级接口](#高级接口)
 - [内置数据库浏览器](#内置数据库浏览器)
@@ -101,7 +106,11 @@ ha_data_store 是一款 Home Assistant 自定义集成：**无需修改 `configu
 | 📞 **通讯数据** | 属性提取新增 `comm` 采集模式：按数组展开写入 **18 个固定字段**（我方/对方号码、归属地、姓名、通讯时间、地点、消息类型、数据来源、呼叫类型、时长、金额、流量、流量类型、内容、图片路径、我的坐标、对方运营商、对方坐标），列名与类型由系统固定，目标列可选源字段或**直接填固定值**；`2026/9/1 17:24` 自动规范化为 `2026-09-01 17:24:00`，`3分53秒` 等中文时长自动换算为秒，`1.5GB` / `512MB` 等流量自动换算为 MB；`comm.py` 提供明细/日期/排行/趋势/汇总/联系人/地点/时段 8 类查询，API 工具含专属分组 |
 | 📥 **数据导入 / 导出** | 数据浏览页把 CSV / JSON 导入任意表：字段映射 + 固定值、**追加 / Upsert**（多列唯一键）、自动建表与补列、🧪 试运行、分批进度与错误明细；基础值转换（`¥1,234.5`→`1234.5`、`2026/9/1`→`2026-09-01`）；导出表数据或空模板为 CSV（UTF-8 BOM，Excel 友好） |
 | 🧾 **个人账单** | 独立模块 `personal_bill.py` + 新表 `personal_bills`（支付宝 / 微信账单落库）：**42 类查询/分析**（明细、按单号/账号/多名称、多值分类汇总、数据可用性多档、分组/趋势/排行、交叉汇总、资金流向、净现金流、同比、异常、定期订阅、固定开销、金额分位数等）+ **写接口**（增 / 批 / 改 / 删）；支持**多名称**与**逗号多值**过滤、`fields` 返回字段**手动点选**、可编辑备注 `note`（`POST /bill/remark` 单独提交、`GET /bill/notes` 取候选供点击） |
+| 🔔 **通知中心** | 后端统一调 HA 官方推送 `notify.*` 并把结果落库留痕：服务 `ha_data_store.send_notification` + 6 个 HTTP 接口（列表 / 单条 / 收件人 / 标记 / 删除 / 发送）；传感器 `sensor.ha_data_store_notifications`（state = 未读数，属性含最近 20 条 + **可用收件人清单**）；前端 room-elves-card 的 `notice_center` 卡片按「实体状态驱动」自动弹出（关闭即已读），不新建 WS 通道；与微信 ClawBot 无关 |
 | 🔗 **实体编组** | 独立模块 `entity_group_store.py` / `entity_group_views.py` / `entity_group_entities.py` / `entity_group_actions.py` + 三张新表（`entity_groups` / `entity_group_members` / `entity_groups_meta`）：把一组实体当一个设备控制，**每个启用编组自动生成一个对应域的实体**——**灯光组 `light.hds_eg_*`、窗帘组 `cover.hds_eg_*`、媒体组 `media_player.hds_eg_*`、空调组 `climate.hds_eg_*`**、其余（socket / 混编 / 设备）为聚合开关 `switch.hds_eg_*`（**实体域只由「类型」决定，与成员域无关**，域平台不可用则降级为开关；成员是 switch 的灯/窗帘也能用 `turn_on/off` 兜底控制；亮度/色温/颜色、位置、音量、温度/模式/风速/摆风都直接广播给成员；state 由成员实时汇总，含 `on_count` / `partial` / `missing` / `on_entities`；单监听 + 反向索引只刷受影响实体；编组 id 可自定义、改名即换实体 id、域变化自动重建）；编组动作与 `automations.actions` 同构并支持 `$group` / `$group:light` 占位符；REST 全套 `/api/ha_data_store/entity_groups`（列表/新建/详情/全量·局部更新/删除/成员增删改排序/批量/排序/按实体反查/自检 `_diag`），db_viewer「🔗 实体编组」可视化编辑；所有编组实体挂在独立**「编组设备」**下，含两个传感器：`sensor.ha_data_store_entity_groups`（目录全量快照）、`sensor.ha_data_store_group_entities`（所有编组实体，精简投影 `entity_id`/`name`/`icon`，供前端与语音助手直接遍历） |
+| 📆 **日积月累** | 独立模块 `daily_stats.py` + 两张新表（`daily_stats_configs` / `daily_stats_sessions`）：在「系统配置 → 📆 日积月累」选一个源实体，**每次「开启↔关闭」记录一段会话**（开/关时间、时长、可选使用量：会话读数差 或 固定功率），并投影成 `sensor.hds_ds_<stat_id>`（设备「日积月累」）；state 可选 今日次数 / 今日使用量 / 今日开启时长 / 当前状态，属性 `daylist` 全量（含逐段会话）、`monthlist` / `yearlist` 按需生成（实时聚合不落表）；**只在判定翻转时写库与写状态**（零轮询，仅午夜拆段），跨日自动拆段、重启自动对账；不配置则无实体、无设备；API 工具与系统监控页均已接入 |
+| 📤 **文件接收（上传）** | 独立模块 `file_inbox.py`：其他应用用 `POST /api/ha_data_store/file/upload` 提交文件（multipart 字段 `file` 或 raw `application/octet-stream`，单文件 ≤15MB）。**磁盘文件名 = 上传时的原始文件名**（同名直接覆盖，本地日志写「同名覆盖，旧文件 N 字节」）；目录布局 = `dir`（一级子目录，可选）× `date_dir`（是否再按日期分子目录），四种组合任意；文件**不进数据库**、也不进整库备份；配套列表（扫描目录）/ 下载（支持 Range）/ 删除接口；总闸为开关 `switch.has_file_in_box`（默认关闭，用户操作后跨重启保留），落盘 `config/storage/ha_data_store_in_file/` |
+| 👣 **一生足迹** | 独立模块 `footprint.py`：目录监控（默认 10 秒自动扫描）或 `POST` 采集轨迹点（CSV 前 5 列：`时间戳,经度,纬度,海拔,精度`，WGS-84），按人按天归档；日汇总算**路径总长**、**5 点窗口速度**、**交通工具**（按速度分类 + 10 分钟段合并）、**行政区**（`regions.csv`，省/市/区县 + STRtree）；实体 `date.hds_footprint_date`（查询日期）+ 每人一个 `sensor.hds_<id>`（当日里程 km）+ `button.hds_footprint_scan`（立即扫描）+ `switch.has_footprint_auto_scan`（自动扫描，默认开）；另含常走线路 / 常去地点 / 出行规律 / 总览 / 行政区统计 5 个分析接口 |
 
 ---
 
@@ -1979,6 +1988,846 @@ data:
 
 ---
 
+### 25. 通知中心（HA 官方推送 + 历史）
+
+> v6.1.0 新增。定位是**只做通道**：把调用方给的内容原样转发到 HA 官方推送 `notify.*`，并落库留痕；
+> **内容与收件人由调用方决定**（本批是服务 / HTTP，下一批是前端自动化卡片的「HA推送」动作）。
+
+#### 25.1 数据流
+
+```
+调用方（服务 / HTTP / 下一批的自动化动作）
+      │  title / message / detail / targets / url
+      ▼
+NotificationManager.send()
+      ├─ 规整：级别白名单、标题/正文截断、targets 校验
+      ├─ 逐个调 notify.<service>（title + message + data.url）
+      ├─ 落库 notifications 表（含每个目标的投递结果 status / results）
+      └─ 刷新 sensor.ha_data_store_notifications（state = 未读数）
+      ▼
+手机通知栏：标题 = title，正文 = message
+      │ 用户点击 → HA 打开 data.url
+      ▼
+前端通知卡片：读到未读 → 自动弹出，显示 detail 全文
+```
+
+设计要点：**不新建 WebSocket 事件通道**。前端靠 HA 对 `sensor` 的状态推送 + 自己的实体订阅感知新通知，
+停机/断链时最多是"少弹一次"，历史仍可从 API 补齐。
+
+#### 25.2 传感器实体
+
+`sensor.ha_data_store_notifications`（名称「通知」，entity_id 固定）：
+
+| 项 | 说明 |
+|---|---|
+| `state` | **未读条数**（纯数字；前端据此判断是否自动弹窗） |
+| `attributes.unread` / `total` / `today` | 未读 / 总数 / 今日条数 |
+| `attributes.by_level` | `{info: n, success: n, warning: n, error: n}` |
+| `attributes.by_category` | 未读按分类计数 |
+| `attributes.latest` | 最近 **20** 条：`id / ts / level / category / title / message / detail(超长截断) / detail_truncated / targets / status / url / source_name / read / read_at` |
+| `attributes.targets` | **可用收件人**：`[{service: "notify.mobile_app_xxx", name: "手机"}]`（排除 `send_message` / `notify` 两个通用项） |
+
+`latest` 与 `targets` 已加入 `_unrecorded_attributes`（不写 recorder 历史）；超过 20 条走 API 分页。
+
+#### 25.3 服务
+
+```yaml
+service: ha_data_store.send_notification
+data:
+  title: 门口有人按铃            # 可选；空则「通知」
+  message: 14:32 检测到访客       # 必填 —— 手机通知栏正文（短）
+  detail: 14:32:07 门口摄像头…    # 可选 —— 通知卡片里显示的详细内容（长，空则回退 message）
+  targets: notify.mobile_app_ailex_de_iphone15pro   # 必填；多个用逗号
+  level: warning                 # info / success / warning / error
+  category: 安防                  # 可选
+  url: /lovelace/0               # 可选；点击通知打开哪一页
+  attachments:                   # 可选，最多 5 个；只内联到通知卡片，不随推送发出
+    - {type: image, path: media/snap.jpg}
+    - {type: image, entity: camera.doorbell}   # 后端拍快照后落盘
+    - {type: file,  path: www/chj/report.pdf, name: 周报}
+  from_config_id: all_curtain    # 可选；填了通知里出现「打开」按钮（见 25.5）
+  users: ["<user_id>"]           # 可选；按 HA 用户推送（自动展开成该用户全部设备）
+  level: warning                 # 可选；内置 info/success/warning/error/message/action，也可自定义
+  category: 安防                  # 可选；卡片里的分类标签
+  dry: false                     # true = 只校验并返回渲染结果，不推送、不落库
+```
+
+#### 25.4 HTTP 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/ha_data_store/notifications` | 列表：`limit / offset / unread_only / category / level / since` |
+| GET | `/api/ha_data_store/notifications/{id}` | 单条全文（`latest` 里 detail 被截断时用） |
+| GET | `/api/ha_data_store/notification_targets` | 可用收件人清单 |
+| GET | `/api/ha_data_store/notification_users` | **HA 用户 + 各自名下设备**：动作行「收件用户 / 通知设备」下拉的数据源 |
+| GET | `/api/ha_data_store/notification_asset?path=` | **附件代理**：config 目录内任意文件（`realpath` 防越界 + `.storage`/私钥/数据库黑名单），流式返回、支持 Range |
+| POST | `/api/ha_data_store/notifications` | 发送一条（body 即 25.3 的字段；`?dry=1` 只预览） |
+| POST | `/api/ha_data_store/notifications_mark` | 批量已读：`{"ids":[1,2]}` / `{"all":true}` / `{"read":false}` 标未读 |
+| PUT | `/api/ha_data_store/notifications/{id}` | 单条已读状态：`{"read":true}` |
+| DELETE | `/api/ha_data_store/notifications` | 删除：`ids=1,2` 或 `mode=read`（清已读）/ `mode=all` |
+| DELETE | `/api/ha_data_store/notifications/{id}` | 单条删除 |
+
+列表响应：`{"success":1, "total":123, "unread":3, "count":20, "items":[...]}`。
+全部接口与 `action_log` 一致，用 `?key=<API Key>` 鉴权。
+
+```bash
+# 未读列表
+curl "http://HA:8123/api/ha_data_store/notifications?key=KEY&unread_only=1&limit=10"
+
+# 发一条
+curl -X POST "http://HA:8123/api/ha_data_store/notifications?key=KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"测试","message":"推送正文","detail":"卡片详情","targets":["notify.mobile_app_xxx"]}'
+
+# 全部已读
+curl -X POST "http://HA:8123/api/ha_data_store/notifications_mark?key=KEY" \
+  -H "Content-Type: application/json" -d '{"all":true}'
+```
+
+#### 25.5 前端 UI（room-elves-card）
+
+**① head 模式：顶部下拉抽屉（推荐）**
+
+```yaml
+type: custom:room-elves-card
+head: true
+primary_text_variant: minimal
+theme: input_select.theme
+dark_light_theme: dark,light
+```
+
+`head: true` 的卡片顶部中央会出现一根**小拉手**（`notice_drawer: false` 可关）：
+
+| 操作 | 效果 |
+|---|---|
+| 点击拉手 | 抽屉从视口顶部滑下（高度 `min(560px, 72vh)`） |
+| 在拉手上向下拖 | 跟手拉出，松手按位移吸附（超过 30% 展开，否则回弹） |
+| 抽屉内列表上滑 / 点遮罩 / 拖抽屉顶部把手 | 收起 |
+| 有未读 | 拉手变主题色 + 右侧红点 |
+
+- 抽屉是 `shadowRoot` 级 `fixed` 层，不占卡片布局、不进页面滚动链；
+- 拉手 `touch-action:none` + `touchmove` 主动 `preventDefault`，**不会触发系统下拉刷新**；
+- 列表区 `overscroll-behavior: contain`，滚到底不会带动页面；
+- 面板**没有头部**：只有筛选胶囊（frame/card 的 `createSegTabs`）+ 列表 + 右下角「全部已读」；
+- 关闭抽屉 = 本次展示的未读**批量标记已读**（未读归零后自然不会再弹）。
+
+**② 独立卡片 / 弹窗**
+
+```yaml
+# 独立卡片
+- type: custom:room-elves-card
+  buttons:
+    - type: notice_center
+      limit: 20
+
+# 按钮点开弹窗（action: card）
+- type: custom:room-elves-card
+  buttons:
+    - name: 通知
+      icon: mdi:bell
+      tap_action:
+        action: card
+        card: notice_center
+
+# popup_card 里嵌一张通知卡
+      tap_action:
+        action: popup_card
+        card:
+          type: notice_center
+```
+
+**③ 自动弹出**（与 `auto_open_entity` 无关）：
+
+- 所有 `room-elves-card` 实例无条件订阅 `sensor.ha_data_store_notifications`，页面不放通知卡片也能触发；
+- 触发：通知产生（sensor 状态推送）或页面首次拿到 hass；
+- 判定：未读数 > 0 且当前没有打开 → **优先展开页面上的抽屉**；页面没有 head 抽屉时回退到 `showPopup`；
+- 关闭 → 把本次展示的未读批量标记已读；
+- 没关闭就切走/杀进程 → 未读保留，下次启动再弹一次（符合"用户没看完"）；
+- 多实例由模块级单例 `NC_ALERT` / `NC_DRAWERS` 防重叠，一个页面只会开一个。
+
+面板内支持：级别色条/图标、未读点、筛选（全部/未读/警告+错误）、点击展开详情（被截断时自动拉单条全文）、
+单条已读/未读、删除、全部已读。
+
+**附件与关联配置**（v6.1.1）：
+
+| 能力 | 说明 |
+|---|---|
+| 图片 | 折叠时 1 张缩略图（多张显示 `+N`），展开后全部显示；点击全屏预览 |
+| 视频 / 音频 | `<video controls>` / `<audio controls>`，走附件代理，支持拖进度 |
+| 其它文件 | 图标 + 文件名 + 大小，点击下载（新窗口） |
+| 附件路径 | `/local/...` 直连；其它 config 内路径走 `notification_asset` 代理（需配 `api_base_url` + key）；**支持 jinja2**（含 `{{ }}` / `{% %}` 才渲染，配置时存原文、执行时渲染）与 `/config/...` 写法 |
+| 只看我的 | 卡片配 `notice_scope: mine`（默认）只看当前登录用户收到的通知；`all` 看全部 |
+| 关联配置 | 配了 `from_config_id` 时标题右侧出现「打开」按钮 → `RoomElvesStore.get(id)` 后按其 `action` / `type` 打开窗口；**点条目本体仍然是展开**（避免误触） |
+
+#### 25.6 行为约定与边界
+
+| 项 | 约定 |
+|---|---|
+| 收件人校验 | 必须是 `notify.<service>`，且 `hass.services.has_service` 命中；否则该目标失败，其它目标继续 |
+| 多目标结果 | `status = ok / partial / failed`，`results` 逐目标记录 `{target, ok, error}`；失败**不影响**调用方后续动作 |
+| 两套文本 | `message` 给手机通知栏（短），`detail` 给卡片（长，空则回退 `message`） |
+| 模板 | `title` / `message` / `detail` 含 `{{ }}` 才渲染（Jinja2，失败降级原文）；`targets` / `url` / `level` / `category` **不渲染** |
+| 保存策略 | 90 天 / 2000 条；每天 04:00 清理，只裁已读的老数据，未读一律保留 |
+| 长度上限 | 标题 120 字、推送正文 200 字、详情 4000 字（超出截断，`detail_truncated=true`） |
+| 与 ClawBot 的区别 | 微信 `clawbot` 动作是单渠道直发、不留痕；通知中心是多目标 + 历史 + 已读，下一批自动化动作里会提供「HA推送」行 |
+| 与 `persistent_notification` 的区别 | 本模块**不**创建 HA 侧边栏持久通知；如需网页端也能看到，自行额外调用 `persistent_notification.create` |
+
+#### 25.7 排障
+
+| 现象 | 排查 |
+|---|---|
+| 手机收不到 | 日志搜 `[notification]`；看返回值 `status` / `results[].error`（`service_not_found` = 服务名写错） |
+| 有通知但页面不弹 | `sensor.ha_data_store_notifications` 的 `state` 是否为数字且 > 0；页面上是否至少有一个 `room-elves-card` |
+| 弹过一次后不再弹 | 关闭弹窗会标记已读（未读归零）；新通知会重新弹 |
+| 名称显示成「设备名 + 通知」 | 到「设置 → 实体」搜 `notifications`，把「名称」清空保存一次（清掉旧版残留的自定义名） |
+
+---
+
+### 26. 日积月累（按实体采集每日开启/关闭/使用量）
+
+> 独立模块 `daily_stats.py`，两张表 `daily_stats_configs` / `daily_stats_sessions`。
+> **一条配置 = 一个实体**：在「系统配置 → 📆 日积月累」选定源实体后，后端只在该实体
+> 「开启 ↔ 关闭」判定翻转时记录一段会话，并投影成 `sensor.hds_ds_<stat_id>`（设备「日积月累」）。
+> **不配置就没有实体、也没有设备**；数据全部落库，实体上的 `daylist` 等只是读取时的聚合视图。
+
+#### 26.1 采集口径
+
+- **只在判定翻转时动作**：`climate` 的 `cool→heat`、`cover` 的 `open→opening` 不算翻转，不写库、不写状态；
+- `unavailable` / `unknown` 不判定，**会话保持原状**（离线期间继续计时，恢复后按当时状态继续）；
+- 开启写一行会话，关闭回填 `off_time / duration / usage`；**每次开关机都保留一行**，不做合并；
+- 跨午夜仍在开启 → 00:00 把上一段关在 `23:59:59`，并补一段 `00:00:00` 起的续接会话（`restored=1`）；
+- 时间口径：本地时间字符串 `YYYY-MM-DD HH:MM:SS`（取集成时区设置，默认东八区）。
+
+按域的开/关判定（总原则：非 `off` / 非未知 / 非离线 = 开启）：
+
+| 域 | 视为「开启」 | 视为「关闭」 |
+|---|---|---|
+| `climate` | 非 `off`（`auto` / `cool` / `heat` / `dry` / `fan_only` / `heat_cool` 均算开） | `off` |
+| `cover` | `open` / `opening` | `closed` / `closing` |
+| `light` `switch` `fan` `input_boolean` `humidifier` `siren` … | `on` | `off` |
+| `media_player` | 非 `off` / `standby` | `off` / `standby` |
+| `vacuum` | `cleaning` / `returning` / `paused` | `docked` / `idle` / `off` |
+| `device_tracker` / `person` | `home` | 其它 |
+| `lock` | 非 `locked` | `locked` |
+| `water_heater` | 非 `off` | `off` |
+| `valve` | 非 `closed` / `closing` | `closed` / `closing` |
+| `sensor` / `number` / `input_number` / `counter` / `proximity` | 仅字面量 `on` / `true` / `open` | 仅字面量 `off` / `false` / `closed`（其它一律不判定） |
+| 其它域 | 非 `off` | `off` |
+
+#### 26.2 使用量（可选）
+
+| 模式 | 配置 | 计算 |
+|---|---|---|
+| `none` | 不采集（默认） | 属性不出现 `usage` |
+| `entity` | 选一个累计读数实体 | `(关闭读数 − 开启读数) × 换算系数`；负数（表被重置）记 0；任一读数缺失 → `usage_known=0`（不参与日/月/年求和） |
+| `power` | 填固定功率 W | `W ÷ 1000 × 时长(小时)`，单位固定 `kWh`，保留 3 位 |
+
+- 跨日拆段时会**再读一次表**（昨日段的 `off_reading` = 今日段的 `on_reading`），两天用量都对得上；
+- `on_reading` 随会话落库，重启后仍能算出准确差值；
+- 换算系数用于单位换算（如表读数是 `Wh`、想显示 `kWh` → 填 `0.001`）。
+
+#### 26.3 实体与属性
+
+```text
+sensor.hds_ds_<stat_id>        # unique_id: ha_data_store_dstats_<stat_id>
+```
+
+| state 选项 | 值 | 说明 |
+|---|---|---|
+| `count`（默认） | 整数 | 今日开关次数 |
+| `usage` | 小数 + 单位 | 今日使用量（需已配置使用量） |
+| `duration` | 小数（`min`） | 今日开启时长 |
+| `state` | `开启` / `关闭` | 当前是否有未关闭会话 |
+
+属性：
+
+```json
+{
+  "stat_id": "ke_ting_deng",
+  "source_entity": "switch.ke_ting_deng",
+  "state_metric": "count",
+  "usage_mode": "power",
+  "unit": "",
+  "sessions_total": 128,
+  "today": {
+    "date": "2026-11-22", "on": "08:00:00", "off": "13:00:00",
+    "count": 2, "duration": 5400, "usage": 0.15,
+    "sessions": [
+      {"on": "08:00:00", "off": "09:30:00", "dur": 5400, "usage": 0.15}
+    ]
+  },
+  "daylist": [
+    {"date": "2026-11-21", "on": "07:30:00", "off": "13:00:00",
+     "count": 2, "duration": 6300, "usage": 0.18,
+     "sessions": [
+       {"on": "07:30:00", "off": "08:15:00", "dur": 2700, "usage": 0.08},
+       {"on": "12:00:00", "off": "13:00:00", "dur": 3600, "usage": 0.10}
+     ]}
+  ],
+  "monthlist": [{"month": "2026-11", "count": 52, "duration": 3120, "usage": 7.8, "days": 22}],
+  "yearlist":  [{"year":  "2026",    "count": 610, "duration": 38000, "usage": 92.4, "days": 250}]
+}
+```
+
+- `daylist` **不裁剪**（按需求全量），`sessions` 逐段展开；
+- `monthlist` / `yearlist` 由配置勾选生成，读取时按 `SUBSTR(date,1,7)` / `SUBSTR(date,1,4)` **实时聚合，不落表**；
+- `daylist` / `monthlist` / `yearlist` / `today` 已登记 `_unrecorded_attributes`（不进 recorder 历史，避免 16384 字节上限），`state` 值照常记历史。
+
+> ⚠️ **属性体积较大，建议在 recorder 里排除该实体**
+>
+> `daylist` 不裁剪、`sessions` 逐段展开：一个配置一年的 `daylist` 约 30~60KB，十年可达数百 KB；
+> 而且**每次状态更新都会把整份属性通过 WebSocket 推给所有订阅的前端**（模块已做事件驱动 + 脏检查，正常情况下一天只推几次）。
+>
+> - 只想保留 `state` 曲线、不要属性历史 → **无需任何配置**，模块已用 `_unrecorded_attributes` 把四组大属性排除在 recorder 之外；
+> - 连 `state` 也不想进 HA 历史库（实体多 / 历史长 / 数据库增长快）→ 在 `configuration.yaml` 里按实体前缀整类排除，需要历史时走本模块的 `daylist` 或 API：
+
+```yaml
+# configuration.yaml
+recorder:
+  exclude:
+    entity_globs:
+      - sensor.hds_ds_*      # 日积月累生成的全部实体
+    # 单个实体也可以直接写 entities: [sensor.hds_ds_ke_ting_deng]
+```
+
+> 排除 recorder **不影响**本模块采集与统计：数据在 `daily_stats_sessions` 表里，`daylist` / `monthlist` / `yearlist` 与 API 照常可用。
+
+#### 26.4 更新策略（零轮询）
+
+| 事件 | 是否写实体 |
+|---|---|
+| 源实体判定翻转（开→关 / 关→开） | ✅ 写会话 + 刷状态 |
+| 状态变了但判定没翻转 / 离线出现或消失 / 读数实体数值变化 | ❌ 不写库、不写状态 |
+| 午夜 00:00 拆段 | ✅ |
+| 保存 / 删除配置、HA 启动对账 | ✅ 各一次 |
+
+除午夜那一个 `async_track_time_change`，模块**不注册任何定时器**；写状态前做 `state + attributes` 脏检查。
+因此「今日开启时长」在会话进行中不会自行跳动 —— 要实时的用 `today.on`（本次开启时刻）自行计算。
+
+#### 26.5 跨日、重启与新建
+
+- **跨日**：00:00 关闭昨日段（`23:59:59`）+ 新建今日段（`00:00:00`），两段都标记 `restored=1`；
+- **重启**：对账补齐停机期间漏掉的关闭/开启（优先用 `state.last_changed`，无效则用当前时间）；
+  `entity` 口径在补出来的段上 `usage_known=0`（读数不可信，不参与求和）；
+- **新建**：若源实体当前正处于开启状态，会立刻补一段会话（不会等到下一次「关→开」）。
+
+#### 26.6 前台配置
+
+「系统配置 → 📆 日积月累」：
+
+| 字段 | 说明 |
+|---|---|
+| 源实体 | 要采集的实体；**建好后不可修改**（换实体请新建配置） |
+| 名称 / 图标 | 实体显示名与图标 |
+| 实体 ID | `sensor.hds_ds_<stat_id>`；`stat_id` 默认由源实体的 object_id 生成，可改（小写字母/数字/下划线） |
+| 状态显示 | 次数 / 使用量 / 时长 / 当前状态 |
+| 使用量 | 不采集 / 读数实体（会话读数差）/ 固定功率（W） |
+| 使用量单位 / 换算系数 | 显示单位；读数模式可自动取实体的 `unit_of_measurement` |
+| 生成月列表 / 年列表 | 是否输出 `monthlist` / `yearlist` |
+| 启用 | 停用后移除实体，配置与历史保留 |
+
+列表操作：`✎ 编辑`、`📜 明细`（按日/月/年查看，逐段会话）、`🧹 清历史`、`🗑 删除`（默认保留历史）。
+保存即建实体、删除即移除，**无需重启 HA**。
+
+#### 26.7 系统监控与 API 工具
+
+- 「系统监控」新增汇总卡片「📆 日积月累」（数字 = 配置条数，第三行 = 今日次数/时长/用量/运行中）
+  与区块（逐条列出 `stat_id / 名称 / 源实体 / 状态显示 / 使用量 / 今日三项 / 状态`，含「🔄 刷新」「⚙ 前往配置」）；
+- 「API 工具」新增分组「📆 日积月累」（列表 / 日·月·年 / 会话明细 / 候选实体 / 新建·修改 / 删除 / 维护动作），
+  参数区按类型动态显隐，`stat_id` 为下拉（自动拉取现有配置）。
+
+#### 26.8 排障
+
+| 现象 | 排查 |
+|---|---|
+| 配了但没有数据 | 源实体是否真的发生过「开↔关」；是否长期 `unavailable`（不判定）；日志搜 `[daily_stats]` |
+| 实体没出现 | 配置是否「启用」；`sensor` 平台是否就绪（HA 启动后约 3 秒恢复，日志有「已启动：N 条配置，M 个实体」） |
+| 今日时长不增长 | 设计如此（只在事件时写状态），用 `today.on` 自行计算 |
+| 用量一直是 0 | 读数实体在开启/关闭时是否都能取到数值（`usage_known=0` 表示缺失）；`power` 模式检查功率是否 > 0 |
+| 重启后当天数据偏小 | 停机期间的采样无法补（不接 recorder 历史）；**已落库的历史日不受影响** |
+| 改源实体被拒绝 | 设计如此：源实体不可改，需删除后新建 |
+| 数据库增长快 / 前端变卡 | 该实体属性较大（`daylist` 不裁剪）。属性已排除在 recorder 之外；建议按 26.3 用 `recorder.exclude.entity_globs: sensor.hds_ds_*` 把整类实体排除，历史改走 `daylist` 或 API |
+
+---
+
+### 27. 文件接收（上传接口）
+
+其他应用（ESP32、手机快捷指令、脚本、其它集成）可以直接把文件 **POST** 给本集成：
+
+- **落盘目录**：`config/storage/ha_data_store_in_file/`（与数据库 `ha_data_store.db` 同目录，便于一起管理）；
+- **目录布局可组合**：`dir`（一级子目录，可选）× `date_dir`（是否再按日期分子目录），四种组合见 27.2；
+- **磁盘文件名 = 上传时的原始文件名**（只把 OS 不允许的字符替换成 `_`，中文/空格原样保留）；
+- **文件不进数据库**：目录本身即索引，列表 / 下载 / 删除都按相对路径（`id`）操作；
+- **同名直接覆盖**（不备份、不加后缀），本地日志写一行「同名覆盖，旧文件 N 字节」。
+
+#### 27.1 开关（默认关闭）
+
+设备「HA数据统一存储系统」下的开关 **「文件上传接口」** = `switch.has_file_in_box`：
+
+- 首次安装默认关闭；关闭时所有 `/api/ha_data_store/file/*` 一律 403（与查询类接口互不影响）；
+- 用户操作后状态**跨重启保留**：HA `RestoreEntity` + `api_settings` 表双层持久化，断电/崩溃也不回退；
+- 老版本升级时会把之前生成的拼音长 id 自动改名为 `switch.has_file_in_box`（目标 id 被占用则保留原样并在日志告警）。
+
+#### 27.2 四个接口
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| `POST` | `/api/ha_data_store/file/upload` | 上传（multipart 字段 `file`，或 raw body） |
+| `GET` | `/api/ha_data_store/file/list` | 列表（扫描目录，按修改时间倒序） |
+| `GET` | `/api/ha_data_store/file/download` | 下载（`web.FileResponse`，支持 Range 断点续传） |
+| `DELETE` | `/api/ha_data_store/file/delete` | 删除（realpath 必须落在收件根目录内） |
+
+鉴权：开关「文件上传接口」开启 **+** API Key（`?key=` 或 `Authorization: Bearer`）。
+
+**上传参数**
+
+| 参数 | 必填 | 说明 |
+|------|------|------|
+| `key` | 是 | API Key |
+| `source` | 否 | 来源标识（`esp32` / `手机` / 某应用），只进日志与返回体，≤32 字 |
+| `dir` | 否 | 收件根下的**一级子目录名**（如 `报告`），只取最后一段；与 `date_dir` 正交组合 |
+| `name` | 否 | 覆盖原文件名（留空则用上传时的文件名） |
+| `date_dir` | 否 | 默认 `1` = 在 `dir` 下再按日期分子目录；`0` / `false` / `no` / `off` = 平铺（不建日期目录） |
+
+四种目录组合（`id` 与磁盘路径同步变化）：
+
+| `dir` | `date_dir` | 磁盘路径 | 返回的 `id` |
+|---|---|---|---|
+| 不传 | `1`（默认） | `ha_data_store_in_file/20261130/a.jpg` | `20261130/a.jpg` |
+| 不传 | `0` | `ha_data_store_in_file/a.jpg` | `a.jpg` |
+| `报告` | `1`（默认） | `ha_data_store_in_file/报告/20261130/a.jpg` | `报告/20261130/a.jpg` |
+| `报告` | `0` | `ha_data_store_in_file/报告/a.jpg` | `报告/a.jpg` |
+
+**列表参数**：`date`（`20261130` 或 `2026-11-30`，留空=全部日期）、`q`（文件名片段，不区分大小写）、`limit`（默认 200，最大 2000）。
+
+**下载参数**：`id`（如 `20261130/a.jpg`；不建日期目录时为 `a.jpg`）、`inline=1`（内联显示，默认附件下载）。
+
+**删除参数**：`id`。
+
+#### 27.3 示例
+
+```bash
+# multipart（字段名必须是 file）
+curl -X POST "http://HA:8123/api/ha_data_store/file/upload?key=KEY&source=esp32" \
+     -F "file=@/path/a.jpg"
+
+# raw（请求体直接放文件字节，文件名用 name 指定）
+curl -X POST "http://HA:8123/api/ha_data_store/file/upload?key=KEY&name=a.jpg" \
+     -H "Content-Type: application/octet-stream" --data-binary "@/path/a.jpg"
+
+# 不建日期目录（直接放收件根目录）
+curl -X POST "http://HA:8123/api/ha_data_store/file/upload?key=KEY&date_dir=0" -F "file=@/path/a.jpg"
+
+# 指定一级子目录：默认 报告/YYYYMMDD/；再加 date_dir=0 则 报告/ 平铺
+curl -X POST "http://HA:8123/api/ha_data_store/file/upload?key=KEY&dir=报告" -F "file=@/path/a.jpg"
+curl -X POST "http://HA:8123/api/ha_data_store/file/upload?key=KEY&dir=报告&date_dir=0" -F "file=@/path/a.jpg"
+
+# 列表 / 下载 / 删除（id 里的 / 建议编码为 %2F）
+curl "http://HA:8123/api/ha_data_store/file/list?key=KEY&limit=20"
+curl -OJ "http://HA:8123/api/ha_data_store/file/download?key=KEY&id=20261130%2Fa.jpg"
+curl -X DELETE "http://HA:8123/api/ha_data_store/file/delete?key=KEY&id=20261130%2Fa.jpg"
+```
+
+上传成功返回：
+
+```json
+{
+  "success": true,
+  "id": "20261130/a.jpg",
+  "name": "a.jpg",
+  "size": 2048,
+  "mime": "image/jpeg",
+  "sha256": "…",
+  "source": "esp32",
+  "overwritten": false,
+  "dir": "",
+  "date_dir": true,
+  "path": "config/storage/ha_data_store_in_file/20261130/a.jpg",
+  "url": "/api/ha_data_store/file/download?id=20261130%2Fa.jpg&key=…"
+}
+```
+
+- `overwritten=true` 表示这次覆盖了同名旧文件；
+- `date_dir` 表示本次是否落在日期子目录。
+
+#### 27.4 限制与错误码
+
+- **单文件 ≤ 15 MB**：HA 的 HTTP 层硬上限是 16 MiB（`MAX_CLIENT_SIZE`，不可配置），应用层再留 1MB 余量给 multipart；超过 16MB 会在进入接口前被 HA 直接返回 413（纯文本，不是 JSON）。
+- **收件目录总量上限 2 GB**（`FILE_INBOX_MAX_TOTAL_MB`，改常量可调，0=不限）；磁盘剩余 < 500 MB 时拒绝写入 —— 防止把 HA 同一块盘写满拖垮 SQLite。
+- **不参与整库备份**：备份只覆盖 SQLite 库与 `export_entities/`，收件目录需自行备份。
+- 文件名净化：`< > : " / \ | ? *` 与控制字符 → `_`；Windows 保留名（CON / NUL / COM1…）加 `_` 前缀；原名 ≤80 字、扩展名 ≤11 字。
+- 目录名净化（`dir`）：只取最后一段（`dir=a/b` → `b`，`../evil` → `evil`），同样替换非法字符与保留名加前缀，≤40 字；`dir=...` 视为未指定。
+- 写入用随机隐藏 `.part` + `os.replace` 原子替换，列表 / 下载不会读到半截文件。
+
+| HTTP | 含义 |
+|------|------|
+| 400 | 参数非法、文件名净化后为空、`date` 格式错误、multipart 缺 `file` 字段 |
+| 403 | 开关未打开，或 API Key 缺失 / 无效 |
+| 404 | 文件不存在，或 `id` 越界（含 `../`） |
+| 413 | 超过 15 MB（>16MB 由 HA 层直接返回） |
+| 500 | 写盘失败（目标文件被占用 / 无权限等） |
+| 507 | 仅上传：目录总量或磁盘剩余空间不足 |
+
+#### 27.5 API 工具
+
+「API 工具 → 查询类型 → 📤 文件上传」四个选项（上传 / 列表 / 下载 / 删除）：
+
+- 独立参数块（文件选择、`dir`、`source`、`name`、`date_dir`、`date` / `q` / `limit`、`id`）；
+- **「📤 直接上传测试」**按钮：在本页真实发一次 multipart，返回 JSON 打印在下方，成功后自动回填 `id` 便于接着测下载 / 删除；
+- 下方「📤 文件上传 接口说明」区随选中接口实时渲染：方法、放行条件、当前地址、参数表、curl 示例、返回体、错误码。
+
+---
+
+### 28. 一生足迹（轨迹采集与统计）
+
+独立模块 `footprint.py`：把手机 / 手表 / GPSLogger 导出的轨迹文件或 `POST` 上来的点，按人、按天归档，自动算里程、速度、交通工具、行政区。
+
+#### 28.1 数据流
+
+```
+文件（CSV，前 5 列）──┐
+                      ├─→ footprint_points（明细，唯一键 user+ts+lon+lat）
+POST /footprint/points ┘            │
+                                    ├─→ footprint_daily（日汇总，年/月统计只查这张）
+                                    │     └─ 里程 / 速度 / 交通工具 / 省市区 / regions
+                                    └─→ 实体：date.hds_footprint_date + sensor.hds_<id>
+```
+
+- **点表只存明细**，一年/一月/一日的统计全部走日汇总表，不扫点表；
+- **文件不进库**：解析完按配置删除 / 保留 / 移到 `done/`；
+- 默认**自动扫描**：监控目录出现新文件后 **10 秒内**导入（`switch.has_footprint_auto_scan` 控制），另有 60 秒兜底扫描。
+
+#### 28.2 文件格式
+
+每行 5 列，逗号分隔，只取前 5 列、其余忽略：
+
+```
+时间戳(Unix 秒), 经度, 纬度, 海拔(米), 精度(米)
+1795968002,109.000373,34.306824,432.323217,5.058114
+```
+
+- 时间戳支持 10 位（秒）与 13 位（毫秒），全部换算成本地日期；
+- 经纬度必须是 **WGS-84**（手机 GPS 原始坐标）；高德/腾讯导出的 GCJ-02 数据需先转换，否则偏移 50~500 米；
+- 单文件可跨多天，导入时自动按天拆分重算。
+
+#### 28.3 配置（可多个）
+
+「系统配置 → 👣 一生足迹」新建，每个配置 = 一个人：
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 小写字母/数字/下划线，决定传感器 id `sensor.hds_<id>` |
+| `name` | 显示名（可中文） |
+| `user` | 点归属人；文件导入恒用此值，`POST` 可覆盖 |
+| `watch_dir` | 监控目录，只允许 **config 内相对路径**（如 `storage/ha_data_store_in_file/足迹`），支持一层子目录 |
+| `watch_exts` | 扩展名白名单，如 `.csv,.txt,.log,.dat` |
+| `file_mode` | `delete`（解析成功即删除，推荐）/ `keep`（原地保留）/ `move`（移到 `done/`） |
+| `enabled` | 停用后不再自动扫描 |
+| `allow_post` | **是否允许该 user 通过 `POST /footprint/points` 提交点**（默认允许）。关闭后该 user 的 POST 一律 `403`；未在任何配置里出现的 user 也一律 `403` |
+| `subway_file` | 地铁补全数据文件，**可多个**（逗号 / 分号 / 换行分隔）；留空 = 内置 `data/西安地铁.geojson` |
+| `transport_mode` | 交通工具判定：`segment`（线速度·段均速，默认）/ `point`（点速度） |
+| `source_type` | 数据来源：`file`（默认）/ `post` / `entity` |
+| `entity_id` | 实体数据源的实体 ID（`source_type=entity` 时必填，见 28.12） |
+| `min_interval_sec` | 实体最小写入间隔（秒，默认 10） |
+| `min_distance_m` | 实体最小移动距离（米，默认 100） |
+| `filter_mode` | 实体节流条件：`and`（都满足，默认）/ `or`（任一满足） |
+
+目录安全：`realpath` 必须落在 `config_dir` 内，拒绝绝对路径、`..`、`.storage` / `.cloud` / `ssl`；越界只写 `last_error`，不中断其它配置。
+
+#### 28.4 表结构
+
+| 表 | 作用 | 关键字段 |
+|---|---|---|
+| `footprint_configs` | 配置 | `id, name, user, enabled, watch_dir, watch_exts, file_mode, done_subdir, allow_post, subway_file, transport_mode, source_type, entity_id, min_interval_sec, min_distance_m, filter_mode, last_scan_at, last_error` |
+| `footprint_points` | 点明细 | `user, config_id, ts, datetime, date, lon, lat, alt, acc, source, speed, transport, transport_src, province, city, district, region_checked` |
+| `footprint_daily` | 日汇总 | `user, date, start_ts/end_ts, start_time/end_time, start_lon/lat, end_lon/lat, point_count, distance_m, direct_m, avg_speed_kmh, max_speed_kmh, moving_minutes, transports, regions, distance_subway_m` |
+| `footprint_files` | 导入记录 / 防重复 | `config_id, rel_path, size, mtime, imported, duplicates, skipped, error, processed_at` |
+| `footprint_fill_ignore` | 地铁补全忽略名单 | `user, date, reason, created_at` |
+| `footprint_fill_backup` | 补全时被删的中间点备份（撤销用） | `user, date, ts, lon, lat, source, transport, transport_src, created_at` |
+
+去重：`UNIQUE(user, ts, lon, lat)` + `INSERT OR IGNORE`；文件层用 `(config_id, rel_path, size, mtime)` 判断“变没变”，追加写会重新解析、只补新点。
+
+#### 28.5 计算口径
+
+| 指标 | 规则 |
+|---|---|
+| **里程** `distance_m` | 当日**路径总长** = 相邻点 Haversine **逐段累加**，跳过相邻间隔 >5 分钟的断档（防跨城跳跃）；不做异常点过滤 |
+| `direct_m` | 当日首点 → 尾点的直线距离（“净位移”，闭环时接近 0，仅供参考） |
+| **点速度** `speed` | **5 点窗口**（前后各 2 点，约 16 秒）首尾位移 ÷ 时间 × 3.6，km/h 1 位小数；窗口 <8 秒、任一点 `acc>50m`、速度 >1200 km/h → 留 `NULL`（不是 0） |
+| **日平均速度** `avg_speed_kmh` | 路径总长 ÷ 总时长 × 3.6 |
+| **最高速度** `max_speed_kmh` | 点速度的 **P95**（抗单帧漂移） |
+| **移动时长** `moving_minutes` | 相邻点速度都 ≥1 km/h 且间隔 ≤5 分钟的累计分钟 |
+| **交通工具** | 按点速度分类：`<1` 静止 / `1~10` `walk` / `10~160` `car` / `160~350` `hsr` / `>350` `plane`（v6.7.0 起去掉「骑行」，历史 `bike` 自动并入 `car`）；再按**段合并**（短于 10 分钟的段并入相邻段）消除毛刺；静止/未知段不写 |
+| **行政区** | `regions.csv`（WGS-84，省/市/区县）→ 简化 100 米 → STRtree；点级存 `province/city/district` + `region_checked`；日汇总 `regions` 按省/市分组汇总（如 `陕西省 西安市(未央区,长安区)`） |
+
+回填规则：**只回填非空值**——`POST` 提交过的 `speed` / `transport` 不会被重算覆盖（`transport_src='manual'` 永久保护）；`force=1` 才强制覆盖。
+
+#### 28.6 行政区数据（可选）
+
+`regions.csv` 优先级：
+
+```
+config/storage/ha_data_store_regions/regions.csv   ← 推荐（升级不覆盖）
+config/data/regions.csv
+custom_components/ha_data_store/data/regions.csv   ← 集成自带
+```
+
+- 格式：`id,pid,deep,name,ext_path,geo,polygon`（AreaCity `ok_geo.csv` 同款），多环用 `;` 分隔；
+- 首次解析约 20 秒（2851 个区县），生成 `regions.csv.wkb` 缓存后二次加载 **<1 秒**；
+- **按需加载**：只有需要归属时才加载，空闲 10 分钟自动释放内存；
+- **没有该文件时跳过归属计算**（不标记 `region_checked`，不写空省市县），放好文件后调 `POST /footprint/regions/rebuild` 再重算即可补齐；
+- 简化容差 100 米：紧邻边界（<150 米）的点可能归到邻区，属正常误差。
+
+#### 28.7 实体
+
+| 实体 | 说明 |
+|---|---|
+| `date.hds_footprint_date` | **查询日期**，默认今天；每天 00:00 无条件重置为今天，可选范围 2000-01-01 ~ 今天；改了它，所有数据传感器立即刷新 |
+| `sensor.hds_<id>` | 每个配置一个：state = 当日里程 **km（1 位小数）**；属性含 `point_count / distance_m / direct_m / avg_speed_kmh / max_speed_kmh / moving_minutes / transports / regions / points / point_total` |
+| `button.hds_footprint_scan` | **立即扫描**（手动触发一次全目录扫描，不受自动扫描开关影响） |
+| `switch.has_footprint_auto_scan` | **自动扫描开关**（默认开）：开 = 10 秒检测 + 60 秒兜底 + 启动扫一次；关 = 只保留手动按钮与 API |
+| `camera.hds_footprint_map` | **轨迹地图**：按「查询日期」用 Pillow + `china_city.json` 省界渲染当天轨迹；点击实体在 HA 内弹窗查看（可全屏），不跳页 |
+| `device_tracker.hds_footprint_<id>` | **实时定位**：每个配置一个，坐标 = 该 user **最新点**；`gps_accuracy` 照实（属性 `accuracy_ok` 标注是否 ≤100m）；属性含 `ts / time / speed / transport / district / stale_minutes / point_total`；无新点时保持最后位置（不置 unknown），`ts` 未变不重复写 state |
+
+`sensor` 的 `points` 属性（当天全部点，不写 recorder）：
+
+```yaml
+points:
+  - time: '07:21:49'
+    coord: '109.000329,34.307117,405.5'   # 经度,纬度[,海拔]
+    accuracy: 14.2                         # 无精度时省略该字段
+point_total: 92
+```
+
+实体 id 强制迁移：旧版生成的拼音 id（如 `sensor.yi_sheng_zu_ji_me`）会在启动时自动改成 `sensor.hds_pobaby`，目标被占用则保留原 id 并告警。
+
+#### 28.8 自动扫描
+
+```
+每 10 秒：开关开 → 对比 footprint_files 记录（新文件 / 大小变 / mtime 变）
+        → 有变化 → 立即扫描（扫描中/10 秒冷却内不重复触发）
+```
+
+`move` 模式下的 `done/` 目录不会被重复扫描；`delete` 模式解析前先改名 `*.processing`，失败回滚原名，下次重试。
+
+#### 28.9 分析接口
+
+| 接口 | 用途 | 关键参数 |
+|---|---|---|
+| `/footprint/routes` | **常走线路**：每天「起点→终点」按 500 米网格聚类 | `min_times`、`grid` |
+| `/footprint/stay_points` | **常去地点**：连续点停留 ≥N 分钟记为一次驻留 | `radius`、`min_minutes`、`limit` |
+| `/footprint/pattern` | **出行规律**：24 小时点数/移动分钟 + 周一~周日里程/天数 | `start`、`end` |
+| `/footprint/overview` | **总览**：总点数/天数/里程、时间范围、最长一天、最常出现的省 | — |
+| `/footprint/region_stats` | **行政区统计**：按省/市/区县统计点数与天数 | `scope` + `date/month/year` |
+
+#### 28.10 性能参考
+
+| 项 | 实测 |
+|---|---|
+| 单点写入（POST） | <1 ms |
+| 1 万点文件导入（含按天重算） | 2~5 秒 |
+| 30 万点全量回填 | 40~90 秒（含行政区首次加载 20 秒） |
+| `/footprint/day`（2000 点，不抽稀） | 20~40 ms |
+| 年/月统计 | 只查日汇总，<20 ms |
+
+#### 28.11 地铁断档补全
+
+地铁隧道里 GPS 完全失锁，出站后两点之间是直线跳变。用真实轨道几何把这段补回来。
+
+**数据**：内置 `data/西安地铁.geojson`（14 条线真实轨道 `LineString` + 247 站 `Point`，WGS-84，来自 OpenStreetMap，ODbL）；也可在配置里用 `subway_file` 指定**一个或多个自己的文件**（逗号 / 分号 / 换行分隔），缺失时降级不补（不影响主流程）。
+
+**自己导出任意城市**：
+
+1. 「系统配置 → 👣 一生足迹 → 🛰️ 地铁线路数据」选城市（内置 34 个城市 bbox）→ 点「🔗 生成下载链接」；
+2. 打开的 Overpass Turbo 里查询已自动带站点（`out body geom` 才有 tags）：
+
+```
+[out:json][timeout:300];
+(
+  relation["route"="subway"](bbox);
+  node["station"="subway"](bbox);
+);
+out body geom;
+```
+
+3. 运行 → 「导出 → GeoJSON」；
+4. 回页面填城市名 + 选文件 → 「📥 导入并转换」→ 自动转成标准格式（`kind=line` / `kind=station` + 站点 `lines` 反推 + 环线标记）并存到 `config/data/<城市>地铁.geojson`；
+5. 点「🔍 检查文件」确认 `✅ 14 线 / 247 站`。
+
+**算法**（6 步）：
+
+| 步 | 规则 |
+|---|---|
+| ① 断档检测 | 从点 i 向后找第一个 j（中间点数 ≤3）：`dt >= 180s` 且 `dist >= 1000m` 且 均速 `>= 8 km/h`（排除在家静止） |
+| ② 起点后移 | 断档起点推到「密集段末尾」：进站前连续点（间隔 ≤300s、位移 ≤800m）不参与补全，避免补点与真实点交叉成锯齿 |
+| ③ 地铁匹配 | 前后点各找 `<= 600m` 站点，**进站 ≠ 出站**，两站线路有交集；否则不补 |
+| ④ 环线选弧 | 环线（如 8 号线）任意两站之间有**两条路**：按**被删除的中间点**落在哪条弧上决定走哪条（离轨道 >500m 的噪声点不参与计数；无中间点时走短弧） |
+| ⑤ 沿轨补点 | 沿选中弧每 30 秒一个点；速度按「相邻补点位移 ÷ 30 秒」计算（地铁 40~60 km/h） |
+| ⑥ 后处理 | 删中间零星点（先进 `footprint_fill_backup` 备份）→ 重算日汇总（里程/点数/transports）→ 补行政区（`province/city/district`） |
+
+**补点标记**：
+
+| 字段 | 值 | 作用 |
+|---|---|---|
+| `transport` | `subway` | 日汇总「交通工具」显示地铁 |
+| `source` | `interpolated` | 假点身份证：可一键删除 / 重算幂等 / 地图可分色 |
+| `transport_src` | `auto` | 与手工标注区分 |
+
+**里程口径**：日汇总保持 `distance_m`（实测）不变，补全段单独写 `distance_subway_m`（沿真实轨道长度），前端可分开显示。
+
+**接口**：
+
+| 接口 | 方法 | 说明 |
+|---|---|---|
+| `/footprint/subway/candidates` | GET | 实时检测（`user` 可选），返回待补全日期/段/站点/轨道长度 |
+| `/footprint/subway/fill` | POST | `{"user":"me","dates":["2026-11-30"]}`，补全并写 `distance_subway_m` |
+| `/footprint/subway/ignore` | POST | 忽略该日期，不再出现在候选列表（`footprint_fill_ignore` 表） |
+| `/footprint/subway/ignore` | GET | 已忽略列表 |
+| `/footprint/subway/ignore` | DELETE | **撤销补全**：删 `interpolated` 点 + 从 `footprint_fill_backup` 恢复被删中间点 + 清零补全里程 |
+| `/footprint/subway/filled` | GET | 已补全列表（撤销面板用） |
+| `/footprint/subway/stations` | GET | 站点列表（手动补全下拉，含所属线路） |
+| `/footprint/subway/manual` | POST | **手动补全**：`{"user","date","from_station","to_station","from_time","to_time"}` |
+| `/footprint/subway/check` | POST | 文件有效性检查：`{"paths":[...]}` → 存在 / `kind=line` / `kind=station` |
+| `/footprint/subway/import` | POST | `{"city","data":<Overpass GeoJSON>}` → 转换 + 落盘 |
+
+**悬浮窗**：`#fpMapModal` 工具条「🧩 地铁补全」→ 右侧面板：
+
+- 顶部：`⚡ 全部补全` / `⛔ 全部撤销`（都带 confirm）；
+- 每天三个按钮：**查看**（跳日期）/ **补全** / **忽略**；
+- 底部「已补全（可撤销）」列出补点数和里程；
+- 工具条另有 `✏️ 手动补全`：选起点站、终点站、时间段，沿轨道补任意一段（自动检测覆盖不到时用）。
+
+**幂等**：每次补全前先删该天 `source='interpolated'` 的点，重复点不重复插入；撤销后中间点原样恢复。
+
+#### 28.12 实体数据源（`source_type=entity`）
+
+除了「文件扫描」和「POST」，配置还可以直接监听 HA 实体的坐标：
+
+| 项 | 内容 |
+|---|---|
+| 支持实体 | `device_tracker` / `person` / `sensor`（必须带 `latitude` + `longitude` 属性） |
+| 节流 | `min_interval_sec`（默认 10 秒）+ `min_distance_m`（默认 100 米）+ `filter_mode`（`and` / `or`） |
+| 写入 | `source='entity:<entity_id>'`、`config_id=配置 id`、`acc/speed` 照存、`transport` 留空等重算 |
+| 去重 | 唯一索引 `(user, ts, lon, lat)` + `INSERT OR IGNORE` |
+| 多设备 | 一个配置一个实体，`user` 相同的自动合并到同一个人 |
+| 安全 | 禁止选 `device_tracker.hds_footprint_*`（自我循环） |
+| 生效 | 保存配置后 `async_reload()` 立即重注册监听，不用重启 |
+
+```http
+GET /api/ha_data_store/footprint/entities?q=phone
+→ {"items": [{"entity_id": "device_tracker.phone_a", "name": "手机A", "gps_accuracy": 12}]}
+```
+
+#### 28.13 坐标回填（通讯 / 账单）
+
+用一生足迹的点回填另外两张表的坐标（`footprint_geo_fill.py`）。
+
+**定位算法**（阶梯 + 有条件插值，9 种情况）：
+
+| # | 情况 | 判定 | 用哪个 |
+|---|---|---|---|
+| ① | T 在两个点之间，**移动中** | `gap<=300s && dist>=50m && v>=1km/h` | **线性插值** |
+| ② | T 在两个点之间，**静止** | `dist<50m` 或 `v<1km/h` | P（前一个点） |
+| ③ | T 在两个点之间，**长断档**（>300s） | 在家 / 断电 | P（前一个点） |
+| ④ | T 在**当天最后点之后** | 之后无点 | 当天最后点 |
+| ⑤ | T 在**当天第一点之前**，前一天有点 | 跨天回家 / 还没出门 | **前一天最后点** |
+| ⑥ | T 在**当天第一点之前**，前一天无点 | 全库首日 | 当天第一个点（兜底） |
+| ⑦ | T 早于**所有**足迹 | 无历史 | 跳过 |
+| ⑧ | T 恰好等于某点 | bisect 命中 | 该点 |
+| ⑨ | T 在**补全地铁段内** | 补点 30 秒间隔 | **线性插值**（同 ①） |
+
+**关键点**：
+
+- **足迹缺天**（设备没电/在家）→ 按**日历天连续**继承“之前最近的点”，不会整段跳过；
+- **不使用时间窗口**（旧版 ±5/±15 分钟在静止时找不到点就跳过，命中率只有 51%）；
+- 时间统一按**本地 naive datetime** 比较，**不做时区换算**。
+
+**写回**：
+
+| 表 | 字段 | 值 |
+|---|---|---|
+| `attr_comm_records`（通讯） | `location_coordinate` | `"lon,lat"`（6 位小数） |
+| | `location` | 市一级（如 `西安市`） |
+| | `coord_source` | `一生足迹` |
+| `personal_bills`（账单） | `lon` / `lat` | 真实经纬度 |
+| | `location` | 区县（如 `未央区`） |
+| | `coord_source` | `一生足迹` |
+
+**前置条件**：`footprint_configs` 有 `enabled=1` 的配置 **且** `footprint_points` 有数据；缺一直接拒绝。
+
+**实测**（通讯 21,330 条 / 账单 4,455 条，足迹 31 万点 / 698 天）：
+
+| 表 | 命中率 | 耗时 |
+|---|---|---|
+| 通讯 | **100%**（21,330 / 21,330） | 5.0 秒 |
+| 账单 | **100%**（4,455 / 4,455） | 4.2 秒 |
+
+**自动触发**：通讯导入完成（`comm_backfill.backfill()` 末尾）、账单批量写入完成（`_insert_rows_sync` 之后）→ **只算当天**且足迹有该天，30 秒防抖。
+
+**接口**：
+
+```http
+POST /api/ha_data_store/footprint/backfill_coords
+{"target": "both", "mode": "all", "start": "2024-12-15", "end": "2026-11-30"}
+```
+
+| 参数 | 说明 |
+|---|---|
+| `target` | `comm` / `bill` / `both` |
+| `mode` | `missing`（只填空）/ `all`（覆盖，通讯的市中心假坐标必须用这个） |
+| `start` / `end` | 留空 = 足迹表 MIN/MAX 日期 |
+
+#### 28.14 联合查询与地图热力图
+
+**联合查询**（某一天的足迹 + 通讯 + 账单，字段可选）：
+
+```http
+GET /api/ha_data_store/unified/day
+  date=2026-11-30              必需
+  user=me                      可选
+  sections=footprint,comm,bill 可选（默认全部）
+  footprint_fields=time,lon,lat,speed,transport,district,source
+  comm_fields=time,party_number,party_name,msg_type,duration,location
+  bill_fields=bill_time,amount,counterparty,category,product,location
+  limit=500                    每段上限（1~5000）
+```
+
+```json
+{
+  "success": true, "date": "2026-11-30", "user": "me",
+  "footprint": {"daily": {...}, "fields": [...], "points": [...], "count": 339},
+  "comm": {"table": "attr_comm_records", "fields": [...], "items": [...], "count": 12},
+  "bill": {"table": "personal_bills", "fields": [...], "items": [...], "count": 3}
+}
+```
+
+字段走白名单（传错/超范围自动忽略）；`time` 只返回 `HH:MM:SS`；通讯表名按 `resolve_comm_type_name()` 动态解析。
+
+**地图热力图**（网格聚合，输出对齐高德 / Leaflet.heat）：
+
+```http
+GET /api/ha_data_store/heatmap
+  start=2024-12-15    必需
+  end=2026-11-30      必需
+  hour_from=0         可选（0~23，跨所有天）
+  hour_to=23          可选
+  grid=0.001          可选（度，0.001≈100 米）
+  user=me             可选
+  limit=5000          可选（按 count 截断）
+```
+
+```json
+{"success": true, "grid": 0.001, "max": 10925, "cells": 57029,
+ "returned": 5000, "points_total": 310086,
+ "points": [{"lng": 109.0, "lat": 34.307, "count": 10925}]}
+```
+
+- 每条数据 = `{lng, lat, count}`，前端直接 `L.heatLayer(points.map(p => [p.lat, p.lng, p.count / max]))`；
+- 全量两年 **31 万点 → 5.7 万格**，耗时 **516 ms**；单月 <100 ms；
+- `hour_from=8&hour_to=10` 就是“通勤热力”（每人每天 8~10 点在哪）。
+
+---
+
 ## API 接口文档
 
 所有 API 通过 `/api/ha_data_store/` 路径访问。外部访问需在 URL 或 Header 中携带 API Key。
@@ -2411,6 +3260,128 @@ curl ".../entity_groups/version?key=$KEY"
 5. 上限：单编组最多 **200** 个成员、**12** 个预设动作（单个动作最多 20 条行为），
    编组 `name` ≤ 50 字符；`id` 一旦被外部自动化引用，建议不要再改。
 
+### 通知接口
+
+独立路径（不走 `/query?type=`），鉴权与其它接口一致（URL 或 Header 带 `key`）。
+字段、行为与排障见 [25. 通知中心](#25-通知中心ha-官方推送--历史)。
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/api/ha_data_store/notifications` | GET | 列表：`limit` / `offset` / `unread_only` / `category` / `level` / `since`（毫秒） |
+| `/api/ha_data_store/notifications` | POST | 发送：body 为 `title` / `message` / `detail` / `targets` / `level` / `category` / `url`；`?dry=1` 只预览 |
+| `/api/ha_data_store/notifications` | DELETE | 删除：`ids=1,2`，或 `mode=read` / `mode=all` |
+| `/api/ha_data_store/notifications/{id}` | GET | 单条全文 |
+| `/api/ha_data_store/notifications/{id}` | PUT | 已读状态：`{"read":true}` / `{"read":false}` |
+| `/api/ha_data_store/notifications/{id}` | DELETE | 单条删除 |
+| `/api/ha_data_store/notifications_mark` | POST | 批量已读：`{"ids":[...]}` / `{"all":true}`；`{"read":false}` 标未读 |
+| `/api/ha_data_store/notification_targets` | GET | 可用收件人清单 `[{service, name}]` |
+| `/api/ha_data_store/notification_asset` | GET | 附件代理：`path` 为 config 相对或绝对路径；越界/`.storage`/私钥/数据库一律 403 |
+
+**错误码（body 的 `error` 字段）**
+
+| error | 说明 |
+|---|---|
+| `no_target` | 未提供 `targets` |
+| `invalid_target` | 目标不是 `notify.<service>` 形式（形如 `invalid_target:xxx`） |
+| `empty_message` | `message` 为空 |
+| `service_not_found` | 目标服务在 hass 里不存在（记在该目标的 `results` 上，不算整体失败） |
+
+### 日积月累接口
+
+独立路径（不走 `/query?type=`），鉴权与其它接口一致（URL 或 Header 带 `key`）。
+口径与字段说明见 [26. 日积月累](#26-日积月累按实体采集每日开启关闭使用量)。
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/api/ha_data_store/daily_stats` | GET | 配置列表 + 今日摘要（每项含 `today{count,duration,usage,on,off}` / `sensor_entity_id` / `open`） |
+| `/api/ha_data_store/daily_stats` | POST | 新建 / 修改配置（body：`stat_id` / `entity_id` / `name` / `icon` / `state_metric` / `usage_mode` / `usage_entity_id` / `usage_power_w` / `usage_unit` / `usage_scale` / `opt_monthlist` / `opt_yearlist` / `enabled`）；保存即建实体 |
+| `/api/ha_data_store/daily_stats` | DELETE | 删除配置：`stat_id`；`keep_history=0` 一并删除历史会话 |
+| `/api/ha_data_store/daily_stats/values` | GET | 日 / 月 / 年列表：`stat_id`、`group=day\|month\|year`、`days`（仅 day，0=全部） |
+| `/api/ha_data_store/daily_stats/sessions` | GET | 会话明细：`stat_id`、`date`（优先）或 `start`/`end`、`limit`（默认 500） |
+| `/api/ha_data_store/daily_stats/entities` | GET | 候选实体：`keyword` / `domain` / `limit`，返回 `{entity_id,name,domain,state,unit}` |
+| `/api/ha_data_store/daily_stats/action` | POST | 维护动作：`{"action":"clear_history","stat_id":"..."}` / `{"action":"refresh","stat_id":"..."}` |
+
+常见错误（body 的 `error` 字段）：`400` 参数非法（`usage_mode=entity` 缺读数实体、功率 ≤ 0、
+`state_metric=usage` 但未配使用量、试图修改源实体、`stat_id` 非法）；`404` 配置不存在；`500` 内部错误。
+
+### 文件接收接口
+
+独立路径（不走 `/query?type=`），鉴权 = 开关 `switch.has_file_in_box`（默认关）+ API Key。
+完整口径、示例与错误码见 [27. 文件接收](#27-文件接收上传接口)。
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/api/ha_data_store/file/upload` | POST | 上传。multipart 字段 `file`，或 raw `application/octet-stream`；参数 `source` / `dir` / `name` / `date_dir`；返回 `{id, name, size, mime, sha256, overwritten, dir, date_dir, path, url}` |
+| `/api/ha_data_store/file/list` | GET | 列表。`date`（`20261130` 或 `2026-11-30`）/ `q` / `limit`；返回 `{files:[{id,name,size,mtime}], total, total_size, limit}` |
+| `/api/ha_data_store/file/download` | GET | 下载。`id`、`inline=1`（内联）；`FileResponse` 支持 Range |
+| `/api/ha_data_store/file/delete` | DELETE | 删除。`id`；realpath 必须落在收件根目录内 |
+
+落盘：`config/storage/ha_data_store_in_file/<dir?>/<YYYYMMDD?>/<原始文件名>`（`dir` 与 `date_dir` 都可省略）；
+磁盘文件名 = 上传时的原始文件名，**同名直接覆盖**（日志留痕），文件不进数据库。
+
+### 一生足迹接口
+
+独立路径（不走 `/query?type=`），鉴权 = API Key（受「API 访问」总开关控制）。
+完整口径、实体与示例见 [28. 一生足迹](#28-一生足迹轨迹采集与统计)。
+
+**写入**
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/api/ha_data_store/footprint/points` | POST | 提交点：单点对象或 `{"points":[…]}`（≤1000/次）；字段 `user` / `ts` / `lon` / `lat` / `alt` / `acc` / `speed` / `transport`；返回 `{inserted, duplicates, dates}`。**该 user 必须在配置里勾选「允许 POST」，否则 403** |
+| `/api/ha_data_store/footprint/import` | POST | 立即扫描：`config_id`（留空=全部）；返回 `{files, imported, duplicates, skipped, errors}` |
+| `/api/ha_data_store/footprint/recalc` | POST | 重算日汇总：`user` / `start` / `end` / `force=1`（覆盖非空值） |
+| `/api/ha_data_store/footprint/transport` | POST | 按时间段标注交通工具：`user` / `date` / `start` / `end` / `transport`（空=清除） |
+
+**查询**
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/footprint/periods` | GET | 有数据的年 / 年月（点数、里程） |
+| `/footprint/month_days` | GET | 某月每天：点数 / 里程 / 首末时间 |
+| `/footprint/day` | GET | 某天全部点（不抽稀）+ 日汇总；`format=geojson` 给地图直接用 |
+| `/footprint/summary` | GET | 按 `scope=date\|month\|year` 合计点数/里程/活跃天数 |
+| `/footprint/calendar` | GET | 日历日值（某年某月） |
+| `/footprint/distance_by_day` | GET | 区间逐日里程（缺失补 0） |
+| `/footprint/last` | GET | 最新一个点 |
+| `/footprint/users` | GET | 用户清单 + 点数/天数/里程/关联配置 |
+| `/footprint/files` | GET | 导入记录（最近 N 条） |
+
+**分析**
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/footprint/routes` | GET | 常走线路（起点→终点 500 米网格聚类，`min_times` / `grid`） |
+| `/footprint/stay_points` | GET | 常去地点（驻留 ≥`min_minutes`，`radius` / `limit`） |
+| `/footprint/pattern` | GET | 出行规律（24 小时点数/移动分钟 + 星期里程/天数） |
+| `/footprint/overview` | GET | 总览（总点数/天数/里程、时间范围、最长一天、最常出现的省） |
+| `/footprint/region_stats` | GET | 行政区统计（`scope` + `date` / `month` / `year`） |
+
+**管理**
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/footprint/configs` | GET / POST / DELETE | 配置列表 / 保存 / 删除（`keep_data=1` 保留已采数据） |
+| `/footprint/regions/status` | GET | 行政区数据状态（文件、是否已加载、区县数、耗时） |
+| `/footprint/regions/rebuild` | POST | 删缓存重建，并把「无归属」的点重置为待查 |
+
+**地铁补全 / 实体数据源 / 坐标回填 / 联合查询**（见 28.11 ~ 28.14）
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/footprint/subway/candidates` | GET | 地铁断档候选（实时检测） |
+| `/footprint/subway/fill` | POST | 按日期补全（写 `distance_subway_m`） |
+| `/footprint/subway/filled` | GET | 已补全列表（撤销面板用） |
+| `/footprint/subway/ignore` | POST / GET / DELETE | 忽略 / 忽略列表 / **撤销补全**（恢复中间点） |
+| `/footprint/subway/stations` | GET | 站点列表（手动补全下拉） |
+| `/footprint/subway/manual` | POST | 手动补全（起点站 / 终点站 / 时间段） |
+| `/footprint/subway/check` | POST | 地铁数据文件有效性检查 |
+| `/footprint/subway/import` | POST | Overpass 导出 → 标准格式 → 落盘 |
+| `/footprint/entities` | GET | 可用定位实体列表（带经纬度的 tracker / person / sensor） |
+| `/footprint/backfill_coords` | POST | 用足迹回填通讯 / 账单坐标（`target` / `mode` / `start` / `end`） |
+| `/unified/day` | GET | **联合查询**：某天足迹 + 通讯 + 账单，字段可选 |
+| `/heatmap` | GET | **地图热力图**：日期段 + 小时段 + 网格聚合，`{lng,lat,count}` |
+
 ### 管理接口（仅局域网）
 
 以下接口仅允许局域网同网段访问，需要管理员密码登录。
@@ -2520,7 +3491,7 @@ GET /api/ha_data_store/custom?q=SELECT...&key=xxx
 
 ## 控制开关
 
-集成会自动创建三个开关实体，用于控制 API 的安全访问：
+集成会自动创建以下开关实体，用于控制 API 的安全访问：
 
 | 实体 ID | 名称 | 说明 |
 |---------|------|------|
@@ -2528,6 +3499,8 @@ GET /api/ha_data_store/custom?q=SELECT...&key=xxx
 | `switch.ha_data_store_db_browse` | 数据库浏览器 | OFF 时禁止查看数据内容 |
 | `switch.ha_data_store_db_modify` | 数据库修改 | OFF 时禁止写入操作 |
 | `switch.ha_data_store_remote_access` | 远程访问 | OFF 时仅允许同网段访问数据库浏览器；ON 时允许任意网段访问（默认关闭，重启后自动重置为关闭） |
+| `switch.has_file_in_box` | 文件上传接口 | OFF 时 `/api/ha_data_store/file/*` 全部 403（**默认关闭**；用户操作后跨重启保留，RestoreEntity + `api_settings` 双层持久化） |
+| `switch.has_footprint_auto_scan` | 一生足迹自动扫描 | **默认开启**：10 秒检测监控目录新文件 + 60 秒兜底扫描 + 启动扫一次；OFF 后只保留手动「立即扫描」按钮与 `/footprint/import` 接口（状态跨重启保留） |
 
 ---
 
@@ -2603,6 +3576,13 @@ GET /api/ha_data_store/custom?q=SELECT...&key=xxx
 | `push_targets` | 实体→网络 目标配置（读 token + 控制 token，同一实体可多套配置） |
 | `control_logs` | 实体→网络 控制审计日志（保留 30 天） |
 
+### 日积月累表
+
+| 表名 | 说明 |
+|------|------|
+| `daily_stats_configs` | 统计配置（`stat_id` 唯一 / `entity_id` 源实体 / `state_metric` 状态指标 / `usage_mode`+`usage_entity_id`+`usage_power_w`+`usage_unit`+`usage_scale` / `opt_monthlist` / `opt_yearlist` / `enabled`），见 [26. 日积月累](#26-日积月累按实体采集每日开启关闭使用量) |
+| `daily_stats_sessions` | 会话明细（**每次开关机一行**）：`stat_id` / `date` / `on_time` / `off_time`（空串 = 进行中）/ `duration`（秒）/ `usage` / `usage_known`（0 = 读数缺失，不参与求和）/ `on_reading` / `off_reading` / `restored`（1 = 跨日或重启补出来的段）；月/年不落表，读取时聚合 |
+
 ### 桥接表
 
 | 表名 | 说明 |
@@ -2627,6 +3607,7 @@ GET /api/ha_data_store/custom?q=SELECT...&key=xxx
 | `helper_entities` | 辅助元素持久化（原生 helper 导入为本集成自管实体，含 source_type/source_entity_id/extra_config） |
 | `power_meter_configs` | 功率→用电计量登记表（功率实体/设备名/房间/id_slug/日用电量实体/单位/启用；`enabled=0` 表示已取消登记并归档到回收站，行保留以便恢复与沿用） |
 | `power_energy_daily` | 用电计量日表（每功率实体每天一条 kwh，月/年由日表实时聚合） |
+| `notifications` | 通知中心（`ts` 毫秒时间戳 / `level` / `category` / `title` / `message` 推送正文 / `detail` 卡片详情 / `targets` JSON / `status` / `results` JSON / `url` / `payload` 原始入参 / `attachments` 附件 JSON（最多 5 个，只给前端渲染） / `from_config_id` 关联配置 / `user_ids` 涉及的用户 ID（供「只看我的」过滤） / `source_*` 来源 / `read` / `read_at`）；保留 90 天 2000 条 |
 
 ---
 
@@ -2719,7 +3700,6 @@ curl -X POST /api/ha_data_store/apikey/settings \
 
 > **注意**：本集成是一个综合性数据平台，功能丰富但配置复杂度较高。建议先配置设备类和传感器类采集核心数据，再逐步探索属性提取、桥接等高级功能。
 
----
 
 更新记录见 [`docs/CHANGELOG.md`](docs/CHANGELOG.md)。
 
