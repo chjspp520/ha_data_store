@@ -468,8 +468,8 @@ def _sweep_stale_staging(staging_dir: str) -> None:
             if now - os.stat(path).st_mtime > STAGING_MAX_AGE:
                 os.remove(path)
                 _LOGGER.info("[backup] 已清理残留临时备份 %s", name)
-        except OSError:
-            pass
+        except OSError as exc:
+            _LOGGER.debug("backup.py:472 忽略异常: %s", exc)
 
 
 def create_backup_sync(db_path: str, backup_dir: str, tag: str = TAG_MANUAL,
@@ -509,8 +509,8 @@ def create_backup_sync(db_path: str, backup_dir: str, tag: str = TAG_MANUAL,
         if os.path.exists(staging):
             try:
                 os.remove(staging)
-            except OSError:
-                pass
+            except OSError as exc:
+                _LOGGER.debug("backup.py:513 忽略异常: %s", exc)
 
     st = os.stat(path)
     return {
@@ -677,8 +677,8 @@ def pending_restore_info_sync(db_path: str) -> dict:
             st = os.stat(pending)
             info["size"] = st.st_size
             info["size_h"] = _human_size(st.st_size)
-        except OSError:
-            pass
+        except OSError as exc:
+            _LOGGER.debug("backup.py:681 忽略异常: %s", exc)
     if queued:
         try:
             with open(marker, encoding="utf-8") as fh:
@@ -707,8 +707,8 @@ def queue_restore_sync(db_path: str, backup_dir: str, name: str,
     marker = db_path + MARKER_SUFFIX
     try:
         os.remove(pending)
-    except FileNotFoundError:
-        pass
+    except FileNotFoundError as exc:
+        _LOGGER.debug("backup.py:711 忽略异常: %s", exc)
     shutil.copy2(src, pending)
     meta = {
         "name": name,
@@ -727,8 +727,8 @@ def cancel_pending_restore_sync(db_path: str) -> bool:
         try:
             os.remove(path)
             removed = True
-        except FileNotFoundError:
-            pass
+        except FileNotFoundError as exc:
+            _LOGGER.debug("backup.py:731 忽略异常: %s", exc)
     return removed
 
 
@@ -762,8 +762,8 @@ def apply_pending_restore_sync(db_path: str, config_dir: str) -> dict | None:
         invalid = pending + ".invalid"
         try:
             shutil.move(pending, invalid)
-        except OSError:
-            pass
+        except OSError as exc:
+            _LOGGER.debug("backup.py:766 忽略异常: %s", exc)
         os.remove(marker)
         info["reason"] = f"待恢复文件校验失败（{msg}），已取消并保留为 {os.path.basename(invalid)}"
         _LOGGER.error("[backup] 恢复取消：%s", msg)
@@ -788,8 +788,8 @@ def apply_pending_restore_sync(db_path: str, config_dir: str) -> dict | None:
     for suffix in ("-wal", "-shm", "-journal"):
         try:
             os.remove(db_path + suffix)
-        except FileNotFoundError:
-            pass
+        except FileNotFoundError as exc:
+            _LOGGER.debug("backup.py:792 忽略异常: %s", exc)
         except OSError as exc:
             _LOGGER.warning("[backup] 清理 %s 失败: %s", suffix, exc)
 
@@ -811,15 +811,15 @@ def database_info_sync(db_path: str) -> dict:
     try:
         info["size"] = os.path.getsize(db_path)
         info["size_h"] = _human_size(info["size"])
-    except OSError:
-        pass
+    except OSError as exc:
+        _LOGGER.debug("backup.py:815 忽略异常: %s", exc)
     # WAL/SHM 也算进实际占用
     extra = 0
     for suffix in ("-wal", "-shm"):
         try:
             extra += os.path.getsize(db_path + suffix)
-        except OSError:
-            pass
+        except OSError as exc:
+            _LOGGER.debug("backup.py:822 忽略异常: %s", exc)
     info["extra_size"] = extra
     info["extra_size_h"] = _human_size(extra)
     info["total_size"] = info["size"] + extra

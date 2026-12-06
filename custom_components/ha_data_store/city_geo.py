@@ -93,8 +93,8 @@ def _candidate_paths(hass=None) -> List[str]:
     if hass is not None:
         try:
             paths.append(hass.config.path(USER_DIR_NAME, "city_coordinates.json"))
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("city_geo.py:97 忽略异常: %s", exc)
     paths.append(BUNDLED_COORDS)
     return paths
 

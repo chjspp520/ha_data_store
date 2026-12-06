@@ -228,7 +228,7 @@ class MonitoredEntitiesSensor(SensorEntity):
         db_path = self._hass.data.get(DOMAIN, {}).get("db_path")
         if not db_path: return {"total": 0}
         try:
-            conn = sqlite3.connect(db_path); conn.row_factory = sqlite3.Row
+            conn = sqlite3.connect(db_path, timeout=30); conn.row_factory = sqlite3.Row
             try:
                 rows = [dict(r) for r in conn.execute(f"SELECT * FROM {TABLE_ENTITY_CONFIGS} WHERE enabled = 1 ORDER BY category, entity_id").fetchall()]
                 exports = [dict(r) for r in conn.execute(f"SELECT * FROM {TABLE_EXPORT_CONFIGS} WHERE enabled = 1").fetchall()]
@@ -333,7 +333,7 @@ class UserActionsSensor(SensorEntity):
             return {"window_days": days, "total_actions": 0, "total_devices": 0,
                     "devices": [], "all": [], "total_all": 0}
         try:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             conn.row_factory = sqlite3.Row
             try:
                 cutoff = int(time.time() * 1000) - days * 24 * 3600 * 1000
@@ -368,8 +368,8 @@ class UserActionsSensor(SensorEntity):
                         snap_obj = json.loads(snap)
                         if isinstance(snap_obj, dict) and isinstance(snap_obj.get("config_id"), str):
                             config_id = snap_obj["config_id"].strip()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("sensor.py:372 忽略异常: %s", exc)
                 g = {
                     "entity_id": r.get("entity_id") or "",
                     "action": r.get("action") or "",
@@ -505,7 +505,7 @@ class ReportedEntitiesHealthSensor(SensorEntity):
         if not db_path:
             return {"total": 0, "unknown": 0, "offline": 0, "entities": []}
         try:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             conn.row_factory = sqlite3.Row
             try:
                 rows = [dict(r) for r in conn.execute(
@@ -633,8 +633,8 @@ class NotificationSensor(SensorEntity):
             except Exception:
                 try:
                     return _mgr.targets()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("sensor.py:637 忽略异常: %s", exc)
         out = []
         try:
             services = self._hass.services.async_services().get("notify", {})
@@ -989,7 +989,7 @@ class WholeHouseUsageSensor(SensorEntity):
         MAX(id) 走主键（O(1)）。
         """
         try:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 row = conn.execute(
                     f"SELECT COUNT(*), MAX(id) FROM {TABLE_DEVICE_HISTORY}").fetchone()
@@ -1099,7 +1099,7 @@ class AllEntitiesSensor(SensorEntity):
         if not db_path:
             return None
         try:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 row = conn.execute(
                     f"SELECT COUNT(*), MAX(last_report_time) FROM {TABLE_REPORT_ENTITIES}"
@@ -1117,7 +1117,7 @@ class AllEntitiesSensor(SensorEntity):
         if not db_path:
             return empty
         try:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             conn.row_factory = sqlite3.Row
             try:
                 rows = [dict(r) for r in conn.execute(
@@ -1430,8 +1430,38 @@ class AutomationStatusSensor(SensorEntity):
             return default
 
     @staticmethod
-    def _describe_trigger(ttype, tcfg):
-        """生成人类可读的触发描述（与 automations.py describe_trigger 一致）。"""
+    def _describe_trigger(ttype, tcfg, conds=None, tree=None):
+        """生成人类可读的触发描述（与 automations.py describe_trigger 一致）。
+
+        【v7.0.4.0】
+          · condition 型直接复用 automations.py 的同一份实现 —— 描述文案只维护一处；
+          · 顺手补上 state 型分支：原先这里没有 state，状态触发规则在列表里
+            会显示成「每天 00:00」（既有 bug）。
+        """
+        tcfg = tcfg if isinstance(tcfg, dict) else {}
+        if ttype == "condition":
+            from .automations import AutomationManager
+            return AutomationManager._describe_condition_trigger(
+                conds if isinstance(conds, list) else [], tree, tcfg
+            )
+        if ttype == "state":
+            eid = str(tcfg.get("entity_id") or "").strip() or "（未设置实体）"
+            frm = str(tcfg.get("from") or "").strip()
+            to = str(tcfg.get("to") or "").strip()
+            attr = str(tcfg.get("attribute") or "").strip()
+            subject = f"{eid}[{attr}]" if attr else eid
+            try:
+                hold = int(tcfg.get("for") or 0)
+            except (TypeError, ValueError):
+                hold = 0
+            suffix = f"（持续 {hold} 秒）" if hold > 0 else ""
+            if frm and to:
+                return f"{subject} 从 {frm} 变为 {to}{suffix}"
+            if to:
+                return f"{subject} 变为 {to}{suffix}"
+            if frm:
+                return f"{subject} 离开 {frm}{suffix}"
+            return f"{subject} 任意变化{suffix}"
         if ttype == "interval":
             try:
                 secs = max(int(tcfg.get("interval_seconds") or 60), 10)
@@ -1459,11 +1489,13 @@ class AutomationStatusSensor(SensorEntity):
         if not db_path:
             return empty
         try:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             conn.row_factory = sqlite3.Row
             try:
+                # 【v7.0.4.0】多读 conditions / condition_tree：条件触发的描述由它们生成
                 rows = [dict(r) for r in conn.execute(
-                    f"SELECT id, name, enabled, trigger_type, trigger_config, stop_on_error, "
+                    f"SELECT id, name, enabled, trigger_type, trigger_config, "
+                    f"conditions, condition_tree, stop_on_error, "
                     f"next_run, last_run, last_result FROM {TABLE_AUTOMATIONS} ORDER BY id ASC"
                 ).fetchall()]
                 # 按 (automation_id, status) 聚合执行记录数
@@ -1520,6 +1552,8 @@ class AutomationStatusSensor(SensorEntity):
                 "trigger_desc": self._describe_trigger(
                     r.get("trigger_type"),
                     self._parse_json(r.get("trigger_config"), {}),
+                    self._parse_json(r.get("conditions"), []),
+                    self._parse_json(r.get("condition_tree"), None),
                 ),
                 "stop_on_error": bool(r.get("stop_on_error")),
                 "next_run": str(r.get("next_run") or ""),
@@ -1664,7 +1698,7 @@ class DbViewerUrlSensor(SensorEntity):
         except Exception as e:
             _LOGGER.warning("[HDS] 读取数据库文件大小失败: %s", e)
         try:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 tables = [r[0] for r in conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
@@ -1958,6 +1992,13 @@ async def async_setup_entry(hass, entry, async_add_entities):
         _LOGGER.info("[bridge] sensor 创建 %d 个实体", len(bridge_entities))
 
     async_add_entities(entities)
+
+    # ── 一生足迹：每人一个里程传感器（独立模块，失败不影响其它传感器）──
+    try:
+        from .footprint_entities import async_setup_footprint_sensors
+        await async_setup_footprint_sensors(hass, entry, async_add_entities)
+    except Exception as e:  # noqa: BLE001
+        _LOGGER.warning("[footprint] 数据传感器初始化失败: %s", e)
 
     # ── 通知中心：60 秒兜底刷新 ──
     # 正常路径由 NotificationManager 在投递/已读/删除后主动刷新（1 秒合并）；

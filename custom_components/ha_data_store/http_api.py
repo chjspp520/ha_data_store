@@ -1,14 +1,52 @@
-"""ha_data_store HTTP API — 标准配置接口 + 万能参数化查询 + 动态路由。
+"""ha_data_store 核心 HTTP API：配置 CRUD + 万能查询 + 动态路由 + DB 浏览 + 推送/桥接/虚拟/辅助/用电/清理。
 
-路由总览：
-  GET  /api/ha_data_store/config         → 获取所有监控实体配置
-  POST /api/ha_data_store/config         → 新增/修改监控实体配置
-  GET  /api/ha_data_store/routes         → 获取所有自定义路由
-  POST /api/ha_data_store/routes         → 新增/修改自定义路由
-  GET  /api/ha_data_store/query          → 万能参数化查询
-  *    /api/ha_data_store/custom/{tail}  → 动态路由（高级功能，运行时查库执行 SQL）
-  GET  /api/ha_data_store/db_viewer      → 内置数据库浏览器
-  GET  /api/ha_data_store/db_viewer/data → 数据库浏览器数据 API
+模块拆分说明（v6.6.6，原 17,515 行 → 12,250 行）
+==============================================
+按职责拆出 8 个模块；本文件保留「核心」并 **re-export 全部公开类**，
+所以 `from .http_api import XxxView` 的旧写法全部有效（__init__.py 的 93 个导入未改）：
+
+  api_base.py          基类 _BaseDBView + 开关/鉴权/时间/表元信息工具（所有 View 的地基）
+  api_automations.py   自动化 CRUD / 立即执行 / 日志 / 查找 / 统计
+  api_reports.py       报告实体清单 / 自动发现 / 跨实体搜索
+  api_media.py         播放列表 / 歌曲 / 歌词 / 封面 / 队列 / 正在播放
+  api_notifications.py 通知列表 / 发送 / 已读 / 目标 / 用户 / 日期 / 附件
+  api_action_log.py    用户操作记录 + device_history 用户/来源回填
+  power_calc.py        用电/设备用量计算（纯函数，无 View 依赖）
+  query_builder.py     JSON 条件 → 参数化 SQL（_bv2_* 系列）
+
+本文件保留的接口
+----------------
+配置类
+  GET/POST/DELETE  /api/ha_data_store/config             监控实体配置
+  GET              /api/ha_data_store/attr_config        属性提取配置
+  GET              /api/ha_data_store/export_config      实体→json 配置
+  GET              /api/ha_data_store/file_source_config json→实体 配置
+  GET              /api/ha_data_store/api_source_config  API→实体 配置
+查询类
+  GET              /api/ha_data_store/query              万能参数化查询
+  GET              /api/ha_data_store/query_catalog      字段目录
+  POST             /api/ha_data_store/create_table       建表
+  GET/POST/DELETE  /api/ha_data_store/routes             自定义路由
+  *                /api/ha_data_store/custom/{tail}      动态路由（运行时执行 SQL）
+数据库浏览器
+  GET              /api/ha_data_store/db_viewer          内置页面
+  GET/POST/DELETE  /api/ha_data_store/db_viewer/data     数据读写
+  GET/POST         /api/ha_data_store/db_viewer/sql      执行 SQL
+  POST             /api/ha_data_store/db_viewer/login    管理口令
+  GET/POST         /api/ha_data_store/db/maintain        维护（压缩/备份）
+监控/统计
+  GET              /api/ha_data_store/monitor            实体监控
+  GET              /api/ha_data_store/recent* /onthisday*
+  GET              /api/ha_data_store/metrics*           指标
+  GET              /api/ha_data_store/logs               本地日志
+其他
+  push* / bridge* / virtual* / helper* / power_energy* / device_clean* / health* / ext*
+
+维护提示
+--------
+1. **新增接口优先放到对应域文件**，不要再堆进本文件；
+2. 本文件只应保留 re-export 与「还没有归域」的类；
+3. 改动前先备份——历史上批量脚本曾把本文件截断过两次（丢了 31 个类）。
 """
 from __future__ import annotations
 
@@ -89,6 +127,47 @@ from .const import (
     COLLECT_MODE_POLL,
     PUSH_CONTROL_DEFAULT_RATE_LIMIT,
 )
+from .api_base import (
+    _BaseDBView, _format_ts_ms, _get_client_ip, _get_local_iso,
+    _is_internal_table, _json_field, _parse_id_list, _table_columns,
+)
+from .api_action_log import ActionLogView, _link_device_history_to_actions
+from .api_automations import (AutomationItemView, AutomationLogsView,
+                              AutomationLookupView, AutomationRunView,
+                              AutomationStatsView, AutomationsView)
+from .api_media import (MediaCoverView, MediaLyricsView, MediaNowPlayingView,
+                        MediaPlaylistItemView, MediaPlaylistView, MediaQueueView,
+                        MediaSongItemView, MediaSongsView)
+from .api_notifications import (NotificationAssetView, NotificationDatesView,
+                                NotificationItemView, NotificationTargetsView,
+                                NotificationUsersView, NotificationsMarkView,
+                                NotificationsView)
+from .api_reports import (ReportAutoEntitiesView, ReportEntitiesView,
+                          ReportSearchView)
+from .power_calc import (compute_device_usage_avg_sync,
+                          compute_device_usage_detail_sync,
+                          compute_device_usage_history_sync,
+                          compute_device_usage_multi_sync,
+                          compute_device_usage_total_sync,
+                          compute_entities_dates_sync,
+                          compute_entities_grid_hours_sync,
+                          compute_entities_hours_sync,
+                          compute_entities_period_agg_sync,
+                          compute_entities_weekday_hours_sync,
+                          compute_entity_daily_usage_sync,
+                          compute_entity_hour_dates_sync,
+                          compute_entity_hour_dist_sync,
+                          compute_month_entities_daily_sync,
+                          compute_power_energy_multi_sync,
+                          compute_whole_house_usage_sync)
+from .query_builder import (_bv2_build, _bv2_columns, _bv2_execute, _bv2_param_schema,
+                            _bv2_resolve, _bv2_validate, _builder_catalog,
+                            _coerce_param_value, _compile_builder_query,
+                            _compile_condition, _is_named_param, _route_sql_limit_guard,
+                            _sql_literal)
+
+
+
 from .logger import get_logger as _log_local
 from .db_index import ensure_time_index
 from .push_control import (
@@ -158,30 +237,14 @@ async def _refresh_monitored(hass: HomeAssistant, db_path: str) -> None:
 _DANGEROUS_KEYWORDS = ("DROP", "DELETE", "UPDATE", "INSERT", "ALTER", "CREATE", "TRUNCATE", "EXEC", "EXECUTE")
 
 
-def _get_local_iso(timezone_offset: int) -> str:
-    """返回当前本地时间的 ISO 格式字符串。"""
-    return (datetime.utcnow() + timedelta(hours=timezone_offset)).isoformat()
 
 
-def _format_ts_ms(ts_ms, timezone_offset: int) -> str:
-    """把毫秒时间戳格式化为本地可读时间字符串；非法/空值返回空串。
-
-    与 _get_local_iso 使用同一时区偏移（DEFAULT_TIMEZONE）保持一致。
-    """
-    if not ts_ms:
-        return ""
-    try:
-        dt = datetime.utcfromtimestamp(ts_ms / 1000.0) + timedelta(hours=timezone_offset)
-        return dt.strftime("%Y-%m-%d %H:%M:%S")
-    except Exception:
-        return ""
 
 
-def _get_client_ip(request: web.Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.remote or ""
+
+
+
+
 
 
 def _to_float_or_none(val) -> float | None:
@@ -232,2414 +295,57 @@ def _is_private_ip(ip: str) -> bool:
 def _make_auth_token(db_path: str) -> str:
     pw = "admin"
     try:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         row = conn.execute(
             f"SELECT svalue FROM {TABLE_API_SETTINGS} WHERE skey='admin_password'"
         ).fetchone()
         if row: pw = row[0]
         conn.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("http_api.py:246 忽略异常: %s", exc)
     return hashlib.sha256(f"hds_auth_{pw}".encode()).hexdigest()
 
 
-def compute_whole_house_usage_sync(db_path: str, year: str, month: str = "",
-                                   date: str = "",
-                                   now_dt: datetime | None = None) -> dict:
-    """全屋用电/用时汇总（三级：总计→房间→设备），含正在运行的设备。
 
-    HTTP 接口(whole_house_usage) 与传感器共用，保证口径一致。
-    参数：
-      year  = YYYY（必填，用来确定范围）
-      month = YYYY-MM（可选，指定则查该月）
-      date  = YYYY-MM-DD（可选，指定则查该日）
-    （三者精确按最近一级：date > month > year）
 
-    统计口径：
-      - 已关闭记录（off_time 非空）：时长取 duration(秒)，用电取 energy_consumed(kWh)
-      - 正在运行记录（on_time 非空且 off_time 空/空串）：
-          · 设备项/房间/总计带 running 标记
-          · 时长 A = 当前时间 - on_time（未真正关闭，用当前时间作截止）
-          · 有用电数据（now_kwh 与 on_power 均有）：用电 = now_kwh - on_power (kWh)
-          · 无电表但有固定功率(power_rating)：用电 = power_rating(W)/1000 × A(小时)
-          · 两者皆无/电表缺数据：用电按 0
-      返回三级：total/rooms/devices
-      duration 为小时(2位)，energy 为 kWh(4位)，count 为开启次数。
-      device_count：top total 为范围内参与统计的设备总数；
-                    每个 room 的 device_count 为该房间参与统计的设备数。
-      room_names：单纯房间名称列表（按 rooms 同一顺序），如 ["客厅","餐厅",...]。
-    """
-    year = (year or "").strip()
-    month = (month or "").strip()
-    date = (date or "").strip()
 
-    if not year:
-        raise ValueError("whole_house_usage 需要 year 参数（格式：YYYY）")
-    if not re.match(r"^\d{4}$", year):
-        raise ValueError("year 参数格式错误，应为 YYYY")
-    if month and not re.match(r"^\d{4}-\d{2}$", month):
-        raise ValueError("month 参数格式错误，应为 YYYY-MM")
-    if date and not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
-        raise ValueError("date 参数格式错误，应为 YYYY-MM-DD")
 
-    # 精确匹配粒度：date > month > year
-    if date:
-        pattern = f"{date}%"
-        scope_label = date
-        scope_key = "date"
-    elif month:
-        pattern = f"{month}-%"
-        scope_label = month
-        scope_key = "month"
-    else:
-        pattern = f"{year}-%"
-        scope_label = year
-        scope_key = "year"
 
-    if now_dt is None:
-        now_dt = datetime.now()
 
-    def _parse_time(ts: str):
-        try:
-            if len(ts) > 19:
-                ts = ts[:19]
-            return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
-        except (TypeError, ValueError):
-            return None
 
-    def _hours(seconds: float) -> float:
-        return round(float(seconds) / 3600.0, 2)
 
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        rows = conn.execute(
-            f"SELECT dh.room AS room, dh.entity_id AS entity_id, "
-            f"  MAX(dh.name) AS name, "
-            f"  dh.on_time AS on_time, dh.off_time AS off_time, "
-            f"  dh.duration AS duration, dh.energy_consumed AS energy_consumed, "
-            f"  dh.on_power AS on_power, dh.now_kwh AS now_kwh, "
-            f"  MAX(ec.power_entity) AS power_entity, MAX(ec.power_rating) AS power_rating "
-            f"FROM {TABLE_DEVICE_HISTORY} dh "
-            f"LEFT JOIN {TABLE_ENTITY_CONFIGS} ec ON dh.entity_id = ec.entity_id "
-            f"WHERE dh.on_time LIKE ? "
-            f"GROUP BY dh.room, dh.entity_id, dh.on_time, dh.off_time, "
-            f"  dh.duration, dh.energy_consumed, dh.on_power, dh.now_kwh",
-            (pattern,),
-        ).fetchall()
 
-        # room+entity 聚合（同一实体可能含已关闭与运行中记录）
-        buckets: dict[tuple, dict] = {}
-        for r in rows:
-            room = r["room"] or ""
-            eid = r["entity_id"] or ""
-            if not eid:
-                continue
-            off = r["off_time"]
-            closed = bool(off and str(off).strip())
-            name = r["name"] or eid
-            running = not closed
 
-            # 时长（秒）：已关闭取 duration；运行中用当前时间 - on_time
-            dur_s = 0.0
-            if closed:
-                try:
-                    dur_s = float(r["duration"] or 0)
-                except (TypeError, ValueError):
-                    dur_s = 0.0
-            else:
-                on_dt = _parse_time(r["on_time"] or "")
-                if on_dt is not None:
-                    secs = (now_dt - on_dt).total_seconds()
-                    dur_s = max(secs, 0.0)
 
-            # 用电量（kWh）
-            ene = 0.0
-            if closed:
-                try:
-                    ene = float(r["energy_consumed"] or 0)
-                except (TypeError, ValueError):
-                    ene = 0.0
-            else:
-                now_kwh = r["now_kwh"]
-                on_power = r["on_power"]
-                power_entity = r["power_entity"] or ""
-                try:
-                    power_rating = float(r["power_rating"] or 0)
-                except (TypeError, ValueError):
-                    power_rating = 0.0
-                if now_kwh is not None and on_power is not None:
-                    # 有用电表读数：now_kwh - on_power
-                    ene = max(float(now_kwh) - float(on_power), 0.0)
-                elif not power_entity and power_rating > 0:
-                    # 无电表但有固定功率：功率(kW) × 时长(小时)
-                    ene = power_rating / 1000.0 * (dur_s / 3600.0)
 
-            key = (room, eid)
-            b = buckets.get(key)
-            if b is None:
-                b = {
-                    "room": room, "entity_id": eid, "name": name,
-                    "count": 0, "dur_s": 0.0, "ene": 0.0, "running": False,
-                }
-                buckets[key] = b
-            b["count"] += 1
-            b["dur_s"] += dur_s
-            b["ene"] += ene
-            if running:
-                b["running"] = True
 
-        total_count = 0
-        total_dur = 0.0
-        total_ene = 0.0
-        total_running = 0
-        total_device = 0
-        rooms_map: dict[str, dict] = {}
 
-        for key, b in buckets.items():
-            total_count += b["count"]
-            total_dur += b["dur_s"]
-            total_ene += b["ene"]
-            if b["running"]:
-                total_running += 1
-            # 每个 (房间, 设备) 桶即为一个参与统计的设备条目
-            total_device += 1
-            dev = {
-                "entity_id": b["entity_id"],
-                "name": b["name"],
-                "count": b["count"],
-                "duration_hour": _hours(b["dur_s"]),
-                "energy_kwh": round(b["ene"], 4),
-                "running": b["running"],
-            }
-            room_obj = rooms_map.get(b["room"])
-            if room_obj is None:
-                room_obj = {"room": b["room"], "count": 0, "dur_s": 0.0,
-                            "ene": 0.0, "running_count": 0, "devices": []}
-                rooms_map[b["room"]] = room_obj
-            room_obj["count"] += b["count"]
-            room_obj["dur_s"] += b["dur_s"]
-            room_obj["ene"] += b["ene"]
-            if b["running"]:
-                room_obj["running_count"] += 1
-            room_obj["devices"].append(dev)
 
-        rooms = []
-        for room_obj in rooms_map.values():
-            room_obj["devices"].sort(
-                key=lambda d: (d["duration_hour"], d["energy_kwh"]), reverse=True
-            )
-            rooms.append({
-                "room": room_obj["room"],
-                "count": room_obj["count"],
-                "device_count": len(room_obj["devices"]),
-                "duration_hour": _hours(room_obj["dur_s"]),
-                "energy_kwh": round(room_obj["ene"], 4),
-                "running_count": room_obj["running_count"],
-                "devices": room_obj["devices"],
-            })
-        rooms.sort(key=lambda x: (x["duration_hour"], x["energy_kwh"]), reverse=True)
 
-        return {
-            "scope": scope_key,
-            "period": scope_label,
-            "total": {
-                "count": total_count,
-                "device_count": total_device,
-                "duration_hour": _hours(total_dur),
-                "energy_kwh": round(total_ene, 4),
-                "running_count": total_running,
-            },
-            "rooms": rooms,
-            "room_count": len(rooms),
-            "room_names": [r["room"] for r in rooms],
-        }
-    finally:
-        conn.close()
 
 
-def compute_entity_daily_usage_sync(db_path: str, entity_id: str, year: str = "",
-                                    now_dt: datetime | None = None) -> dict:
-    """单实体按日聚合（每天一行：开启次数 / 时长 / 用电量）。
 
-    行级计算规则与 whole_house_usage 一致：
-      - 已关闭记录（off_time 非空）：时长取 duration(秒)，用电取 energy_consumed(kWh)
-      - 运行中记录（on_time 非空且 off_time 空/空串）：
-          · 当日行标 running=true
-          · 时长 A = 当前时间 - on_time（用当前时间作关闭时间）
-          · ① 有用电传感器（now_kwh 与 on_power 均有）：
-              用电 = now_kwh - on_power (kWh)
-          · ② 无用电传感器但配置固定功率（entity_configs.power_rating，W）：
-              用电 = power_rating/1000 × A(小时)
-          · ③ 既无用电传感器也未配置功率 → 该实体 energy_kwh 返回 null（空值）
-      运行中记录按 on_time 归入当日（系统 0 点自动分割，库中不存在跨天记录）。
 
-    year = YYYY（可选；不填则返回该实体全部历史的每日聚合）。
-    返回：{entity_id, year, totals, rows}
-      totals = {count 次数合计, duration_hour 时长合计(小时), energy_kwh 用电量合计(kWh)}
-              （energy_kwh 在实体无用电来源时为 null，规则同行内空值）
-      rows   = [{date, count, duration_hour, energy_kwh, running}] 按日期倒序（最新在前）。
-    """
-    entity_id = (entity_id or "").strip()
-    if not entity_id:
-        raise ValueError("entity_id 不能为空")
-    year = (year or "").strip()
-    if year and not re.match(r"^\d{4}$", year):
-        raise ValueError("year 参数格式错误，应为 YYYY")
 
-    if now_dt is None:
-        now_dt = datetime.now()
 
-    def _parse_time(ts: str):
-        try:
-            if len(ts) > 19:
-                ts = ts[:19]
-            return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
-        except (TypeError, ValueError):
-            return None
 
-    def _hours(seconds: float) -> float:
-        return round(float(seconds) / 3600.0, 2)
 
-    where = "dh.entity_id = ?"
-    params: list = [entity_id]
-    if year:
-        where += " AND dh.on_time LIKE ?"
-        params.append(f"{year}-%")
 
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        rows = conn.execute(
-            f"SELECT dh.entity_id AS entity_id, dh.on_time AS on_time, "
-            f"dh.off_time AS off_time, dh.duration AS duration, "
-            f"dh.energy_consumed AS energy_consumed, dh.on_power AS on_power, "
-            f"dh.now_kwh AS now_kwh, MAX(ec.power_entity) AS power_entity, "
-            f"MAX(ec.power_rating) AS power_rating "
-            f"FROM {TABLE_DEVICE_HISTORY} dh "
-            f"LEFT JOIN {TABLE_ENTITY_CONFIGS} ec ON dh.entity_id = ec.entity_id "
-            f"WHERE {where} "
-            f"GROUP BY dh.entity_id, dh.on_time, dh.off_time, dh.duration, "
-            f"dh.energy_consumed, dh.on_power, dh.now_kwh",
-            params,
-        ).fetchall()
-    finally:
-        conn.close()
 
-    day_map: dict[str, dict] = {}
-    source_ok = False
-    for r in rows:
-        off = r["off_time"]
-        closed = bool(off and str(off).strip())
-        energy_consumed = r["energy_consumed"]
-        now_kwh = r["now_kwh"]
-        on_power = r["on_power"]
-        power_entity = (r["power_entity"] or "").strip()
-        try:
-            power_rating = float(r["power_rating"] or 0)
-        except (TypeError, ValueError):
-            power_rating = 0.0
 
-        # 判断该实体是否存在"可算用电量"来源（任一来源成立即可）
-        if (energy_consumed not in (None, "")
-                or (now_kwh is not None and on_power is not None)
-                or power_entity or power_rating > 0):
-            source_ok = True
 
-        date_key = (r["on_time"] or "")[:10]
-        if not date_key:
-            continue
-        day = day_map.setdefault(date_key, {
-            "date": date_key, "count": 0, "dur_s": 0.0,
-            "ene": 0.0, "running": False,
-        })
-        day["count"] += 1
 
-        if closed:
-            try:
-                day["dur_s"] += float(r["duration"] or 0)
-            except (TypeError, ValueError):
-                pass
-            try:
-                day["ene"] += float(energy_consumed or 0)
-            except (TypeError, ValueError):
-                pass
-        else:
-            day["running"] = True
-            on_dt = _parse_time(r["on_time"] or "")
-            secs = max((now_dt - on_dt).total_seconds(), 0.0) if on_dt is not None else 0.0
-            day["dur_s"] += secs
-            if now_kwh is not None and on_power is not None:
-                # ① 有用电传感器：now_kwh - on_power
-                day["ene"] += max(float(now_kwh) - float(on_power), 0.0)
-            elif not power_entity and power_rating > 0:
-                # ② 无传感器但有固定功率：功率(kW) × A(小时)
-                day["ene"] += power_rating / 1000.0 * (secs / 3600.0)
 
-    result = []
-    tot_count = 0
-    tot_dur = 0.0
-    tot_ene = 0.0
-    for date_key in sorted(day_map, reverse=True):
-        d = day_map[date_key]
-        item = {
-            "date": date_key,
-            "count": d["count"],
-            "duration_hour": _hours(d["dur_s"]),
-            "energy_kwh": round(d["ene"], 4) if source_ok else None,  # ③ 无来源 → 空值
-            "running": d["running"],
-        }
-        result.append(item)
-        tot_count += d["count"]
-        tot_dur += d["dur_s"]
-        tot_ene += d["ene"]
-    return {
-        "entity_id": entity_id,
-        "year": year or None,
-        "totals": {
-            "count": tot_count,                            # 次数合计
-            "duration_hour": _hours(tot_dur),              # 时长合计(小时)
-            "energy_kwh": round(tot_ene, 4) if source_ok else None,  # 用电量合计；无来源 → 空值
-        },
-        "rows": result,
-    }
 
 
-def compute_month_entities_daily_sync(db_path: str, month: str,
-                                      now_dt: datetime | None = None) -> dict:
-    """指定月内「全部实体按日 × 每设备」聚合（供两个结构相近的接口共用）。
 
-    返回两种形状所需中间数据，接口层再选择输出：
-      totals = {count, duration_hour, energy_kwh}  全月(全部实体)合计
-      days   = 按日分组，每日含 summary(该日 count/时长/用电合计) 与 devices；供每日数组接口
-      flat   = 日×设备扁平行，供平铺接口
-    行级计算规则与 compute_entity_daily_usage_sync 完全一致：
-      - 已关闭：时长 duration(秒)、用电 energy_consumed(kWh)
-      - 运行中（on_time 非空且 off_time 空/空串）：running=true，
-        时长 A=当前时间-on_time；① 有用电传感器 now_kwh-on_power
-        ② 无传感器但配置固定功率(power_rating W)→功率/1000×A ③ 两者皆无 → 该实体该月 energy 为 null。
-    month = YYYY-MM（必填）。
-    """
-    month = (month or "").strip()
-    if not re.match(r"^\d{4}-\d{2}$", month):
-        raise ValueError("month 参数格式错误，应为 YYYY-MM")
 
-    if now_dt is None:
-        now_dt = datetime.now()
 
-    def _parse_time(ts: str):
-        try:
-            if len(ts) > 19:
-                ts = ts[:19]
-            return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
-        except (TypeError, ValueError):
-            return None
 
-    def _hours(seconds: float) -> float:
-        return round(float(seconds) / 3600.0, 2)
 
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        rows = conn.execute(
-            f"SELECT dh.entity_id AS entity_id, MAX(dh.name) AS name, "
-            f"dh.on_time AS on_time, dh.off_time AS off_time, "
-            f"dh.duration AS duration, dh.energy_consumed AS energy_consumed, "
-            f"dh.on_power AS on_power, dh.now_kwh AS now_kwh, "
-            f"MAX(ec.power_entity) AS power_entity, MAX(ec.power_rating) AS power_rating "
-            f"FROM {TABLE_DEVICE_HISTORY} dh "
-            f"LEFT JOIN {TABLE_ENTITY_CONFIGS} ec ON dh.entity_id = ec.entity_id "
-            f"WHERE dh.on_time LIKE ? "
-            f"GROUP BY dh.entity_id, dh.on_time, dh.off_time, dh.duration, "
-            f"dh.energy_consumed, dh.on_power, dh.now_kwh",
-            (f"{month}-%",),
-        ).fetchall()
-    finally:
-        conn.close()
 
-    # (date, entity_id) → 桶；同时记录每实体的“是否有用电来源”与名称
-    buckets: dict[tuple, dict] = {}
-    ent_source_ok: dict[str, bool] = {}
-    ent_names: dict[str, str] = {}
-    for r in rows:
-        eid = (r["entity_id"] or "").strip()
-        if not eid:
-            continue
-        name = (r["name"] or eid).strip()
-        ent_names.setdefault(eid, name)
-        off = r["off_time"]
-        closed = bool(off and str(off).strip())
-        energy_consumed = r["energy_consumed"]
-        now_kwh = r["now_kwh"]
-        on_power = r["on_power"]
-        power_entity = (r["power_entity"] or "").strip()
-        try:
-            power_rating = float(r["power_rating"] or 0)
-        except (TypeError, ValueError):
-            power_rating = 0.0
-        if (energy_consumed not in (None, "")
-                or (now_kwh is not None and on_power is not None)
-                or power_entity or power_rating > 0):
-            ent_source_ok[eid] = True
 
-        date_key = (r["on_time"] or "")[:10]
-        if not date_key:
-            continue
-        key = (date_key, eid)
-        b = buckets.get(key)
-        if b is None:
-            b = {"date": date_key, "entity_id": eid, "count": 0,
-                 "dur_s": 0.0, "ene": 0.0, "running": False}
-            buckets[key] = b
-        b["count"] += 1
-        if closed:
-            try:
-                b["dur_s"] += float(r["duration"] or 0)
-            except (TypeError, ValueError):
-                pass
-            try:
-                b["ene"] += float(energy_consumed or 0)
-            except (TypeError, ValueError):
-                pass
-        else:
-            b["running"] = True
-            on_dt = _parse_time(r["on_time"] or "")
-            secs = max((now_dt - on_dt).total_seconds(), 0.0) if on_dt is not None else 0.0
-            b["dur_s"] += secs
-            if now_kwh is not None and on_power is not None:
-                # ① 有用电传感器：now_kwh - on_power
-                b["ene"] += max(float(now_kwh) - float(on_power), 0.0)
-            elif not power_entity and power_rating > 0:
-                # ② 无传感器但有固定功率：功率(kW) × A(小时)
-                b["ene"] += power_rating / 1000.0 * (secs / 3600.0)
 
-    # 组装平铺 + 按日分组（每日附 summary 汇总：count/总时长/总用电量）
-    flat = []
-    days_map: dict[str, dict] = {}
-    day_sum: dict[str, dict] = {}
-    for (date_key, eid), b in sorted(buckets.items(), key=lambda kv: kv[0], reverse=True):
-        item = {
-            "date": date_key,
-            "entity_id": eid,
-            "name": ent_names.get(eid, eid),
-            "count": b["count"],
-            "duration_hour": _hours(b["dur_s"]),
-            "energy_kwh": round(b["ene"], 4) if ent_source_ok.get(eid) else None,
-            "running": b["running"],
-        }
-        flat.append(item)
-        day = days_map.setdefault(date_key, {"date": date_key, "devices": []})
-        day["devices"].append(item)
-        # 当日汇总：总次数 / 总时长(秒) / 总用电(原始累计) / 是否有用电来源
-        ds = day_sum.get(date_key)
-        if ds is None:
-            ds = {"count": 0, "dur_s": 0.0, "ene": 0.0, "source_ok": False}
-            day_sum[date_key] = ds
-        ds["count"] += b["count"]
-        ds["dur_s"] += b["dur_s"]
-        ds["ene"] += b["ene"]
-        if ent_source_ok.get(eid):
-            ds["source_ok"] = True
-
-    days = []
-    for date_key in sorted(days_map, reverse=True):
-        day = days_map[date_key]
-        day["devices"].sort(key=lambda d: d["duration_hour"], reverse=True)
-        ds = day_sum[date_key]
-        days.append({
-            "date": date_key,
-            "summary": {
-                "device_count": len(day["devices"]),   # 当日参与统计的设备数量（去重实体）
-                "count": ds["count"],
-                "duration_hour": _hours(ds["dur_s"]),
-                "energy_kwh": round(ds["ene"], 4) if ds["source_ok"] else None,
-            },
-            "devices": day["devices"],
-        })
-
-    tot_count = sum(b["count"] for b in buckets.values())
-    tot_dur = sum(b["dur_s"] for b in buckets.values())
-    tot_ene = sum(b["ene"] for b in buckets.values())
-    return {
-        "month": month,
-        "totals": {
-            "count": tot_count,
-            "duration_hour": _hours(tot_dur),
-            "energy_kwh": round(tot_ene, 4) if ent_source_ok else None,
-        },
-        "days": days,
-        "flat": flat,
-    }
-
-
-def compute_entity_hour_dates_sync(db_path: str, entity_id: str, hour,
-                                   year: str = "", month: str = "",
-                                   date: str = "", start: str = "",
-                                   end: str = "") -> dict:
-    """查询指定实体在「指定小时」发生过开启的所有日期（去重）。
-
-    时间范围（可选，不传 = 全部历史；优先级 start/end > date > month > year）：
-      date=YYYY-MM-DD | month=YYYY-MM | year=YYYY | start/end=YYYY-MM-DD（可单边）
-    只统计 on_time 所在小时 == hour 的记录（含运行中设备，因其 on_time 仍为开启时刻）。
-
-    返回：{entity_id, hour, range, count(天数), dates:["YYYY-MM-DD",...]}（升序）
-    """
-    entity_id = (entity_id or "").strip()
-    if not entity_id:
-        raise ValueError("entity_id 不能为空")
-    try:
-        hour_int = int(hour)
-    except (TypeError, ValueError):
-        raise ValueError("hour 参数格式错误，应为 0-23 的整数")
-    if not (0 <= hour_int <= 23):
-        raise ValueError("hour 参数格式错误，应为 0-23 的整数")
-    year = (year or "").strip()
-    month = (month or "").strip()
-    date = (date or "").strip()
-    start = (start or "").strip()
-    end = (end or "").strip()
-    if year and not re.match(r"^\d{4}$", year):
-        raise ValueError("year 参数格式错误，应为 YYYY")
-    if month and not re.match(r"^\d{4}-\d{2}$", month):
-        raise ValueError("month 参数格式错误，应为 YYYY-MM")
-    if date and not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
-        raise ValueError("date 参数格式错误，应为 YYYY-MM-DD")
-    if start and not re.match(r"^\d{4}-\d{2}-\d{2}$", start):
-        raise ValueError("start 参数格式错误，应为 YYYY-MM-DD")
-    if end and not re.match(r"^\d{4}-\d{2}-\d{2}$", end):
-        raise ValueError("end 参数格式错误，应为 YYYY-MM-DD")
-
-    conds = ["dh.entity_id = ?", "substr(dh.on_time, 12, 2) = ?"]
-    params: list = [entity_id, f"{hour_int:02d}"]
-    range_used = ""
-    if start or end:
-        if start:
-            conds.append("dh.on_time >= ?")
-            params.append(f"{start} 00:00:00")
-        if end:
-            conds.append("dh.on_time <= ?")
-            params.append(f"{end} 23:59:59")
-        range_used = f"{start or ''}~{end or ''}"
-    elif date:
-        conds.append("dh.on_time LIKE ?")
-        params.append(f"{date}%")
-        range_used = date
-    elif month:
-        conds.append("dh.on_time LIKE ?")
-        params.append(f"{month}-%")
-        range_used = month
-    elif year:
-        conds.append("dh.on_time LIKE ?")
-        params.append(f"{year}-%")
-        range_used = year
-
-    conn = sqlite3.connect(db_path)
-    try:
-        rows = conn.execute(
-            f"SELECT DISTINCT substr(dh.on_time, 1, 10) AS d "
-            f"FROM {TABLE_DEVICE_HISTORY} dh WHERE {' AND '.join(conds)} "
-            f"ORDER BY d ASC",
-            params,
-        ).fetchall()
-    finally:
-        conn.close()
-
-    dates = [r[0] for r in rows if r[0]]
-    return {
-        "entity_id": entity_id,
-        "hour": hour_int,
-        "range": range_used or None,
-        "count": len(dates),
-        "dates": dates,
-    }
-
-
-def compute_entity_hour_dist_sync(db_path: str, entity_id: str,
-                                  year: str = "", month: str = "",
-                                  date: str = "", start: str = "",
-                                  end: str = "",
-                                  now_dt: datetime | None = None) -> dict:
-    """单实体按「小时段」分布（精确拆分跨越小时，用电按段时长比例均摊）。
-
-    时间范围：不传 = 全部历史；可选过滤（优先级区间 start/end > date > month > year）：
-      date=YYYY-MM-DD | month=YYYY-MM | year=YYYY | start/end=YYYY-MM-DD（可单边）
-
-    行级口径（含运行中设备）：
-      - 已关闭：时段=[on_time, off_time]
-      - 运行中（on_time 非空且 off_time 空）：running=true，end=当前时间；
-        用电 ① now_kwh-on_power ② 固定功率(W)/1000×A(总秒→小时) ③ 无来源 → 该行不计电
-      - 整段用电按「各小时段实际秒数占比」均摊到所跨小时（方案 A，闭合守恒）
-      - count（开启次数）按开机时刻所在小时归属
-
-    返回：{entity_id, range, totals:{count,duration_hour,energy_kwh}, hours:[{hour,count,duration_hour,energy_kwh}]}
-      hours 只含有数据(次数或时长>0)的时段，hour 0-23；实体全程无任何用电来源时 energy_kwh 为 null。
-    """
-    entity_id = (entity_id or "").strip()
-    if not entity_id:
-        raise ValueError("entity_id 不能为空")
-    year = (year or "").strip()
-    month = (month or "").strip()
-    date = (date or "").strip()
-    start = (start or "").strip()
-    end = (end or "").strip()
-    if year and not re.match(r"^\d{4}$", year):
-        raise ValueError("year 参数格式错误，应为 YYYY")
-    if month and not re.match(r"^\d{4}-\d{2}$", month):
-        raise ValueError("month 参数格式错误，应为 YYYY-MM")
-    if date and not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
-        raise ValueError("date 参数格式错误，应为 YYYY-MM-DD")
-    if start and not re.match(r"^\d{4}-\d{2}-\d{2}$", start):
-        raise ValueError("start 参数格式错误，应为 YYYY-MM-DD")
-    if end and not re.match(r"^\d{4}-\d{2}-\d{2}$", end):
-        raise ValueError("end 参数格式错误，应为 YYYY-MM-DD")
-
-    if now_dt is None:
-        now_dt = datetime.now()
-
-    # 构建过滤（记录按 on_time 归属到范围）
-    conds = ["dh.entity_id = ?"]
-    params: list = [entity_id]
-    range_used = ""
-    if start or end:
-        if start:
-            conds.append("dh.on_time >= ?")
-            params.append(f"{start} 00:00:00")
-        if end:
-            conds.append("dh.on_time <= ?")
-            params.append(f"{end} 23:59:59")
-        range_used = f"{start or ''}~{end or ''}"
-    elif date:
-        conds.append("dh.on_time LIKE ?")
-        params.append(f"{date}%")
-        range_used = date
-    elif month:
-        conds.append("dh.on_time LIKE ?")
-        params.append(f"{month}-%")
-        range_used = month
-    elif year:
-        conds.append("dh.on_time LIKE ?")
-        params.append(f"{year}-%")
-        range_used = year
-
-    def _parse_time(ts: str):
-        try:
-            if len(ts) > 19:
-                ts = ts[:19]
-            return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
-        except (TypeError, ValueError):
-            return None
-
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        rows = conn.execute(
-            f"SELECT dh.on_time AS on_time, dh.off_time AS off_time, "
-            f"dh.duration AS duration, dh.energy_consumed AS energy_consumed, "
-            f"dh.on_power AS on_power, dh.now_kwh AS now_kwh, "
-            f"MAX(ec.power_entity) AS power_entity, MAX(ec.power_rating) AS power_rating "
-            f"FROM {TABLE_DEVICE_HISTORY} dh "
-            f"LEFT JOIN {TABLE_ENTITY_CONFIGS} ec ON dh.entity_id = ec.entity_id "
-            f"WHERE {' AND '.join(conds)} "
-            f"GROUP BY dh.on_time, dh.off_time, dh.duration, "
-            f"dh.energy_consumed, dh.on_power, dh.now_kwh",
-            params,
-        ).fetchall()
-    finally:
-        conn.close()
-
-    # 每小时的累计（0-23）：秒数、次数、用电原始值
-    dur_s = [0.0] * 24
-    cnt = [0] * 24
-    ene = [0.0] * 24
-    any_energy = False
-
-    for r in rows:
-        on_dt = _parse_time(r["on_time"] or "")
-        if on_dt is None:
-            continue
-        off = r["off_time"]
-        closed = bool(off and str(off).strip())
-        off_dt = _parse_time(r["off_time"] or "") if closed else None
-        seg_end_dt = off_dt if closed else now_dt
-        if seg_end_dt <= on_dt:
-            continue
-
-        # 开启时刻所在小时 → count
-        cnt[on_dt.hour] += 1
-
-        # 整段时长与用电
-        dur_total = (seg_end_dt - on_dt).total_seconds()
-        ene_total = 0.0
-        has_ene = False
-        if closed:
-            try:
-                ec = float(r["energy_consumed"] or 0)
-            except (TypeError, ValueError):
-                ec = 0.0
-            if r["energy_consumed"] not in (None, ""):
-                ene_total = ec
-                has_ene = True
-        else:
-            now_kwh = r["now_kwh"]
-            on_power = r["on_power"]
-            power_entity = (r["power_entity"] or "").strip()
-            try:
-                power_rating = float(r["power_rating"] or 0)
-            except (TypeError, ValueError):
-                power_rating = 0.0
-            if now_kwh is not None and on_power is not None:
-                # ① 有用电传感器：now_kwh - on_power
-                ene_total = max(float(now_kwh) - float(on_power), 0.0)
-                has_ene = True
-            elif not power_entity and power_rating > 0:
-                # ② 无传感器但有固定功率：功率(W)/1000 × A(小时)
-                ene_total = power_rating / 1000.0 * (dur_total / 3600.0)
-                has_ene = True
-            # ③ 无来源 → has_ene=False，不计电
-        if has_ene:
-            any_energy = True
-
-        # 精确拆分到每个跨越的小时（方案 A：按实际秒数均摊整段用电）
-        cur = on_dt
-        while cur < seg_end_dt:
-            h = cur.hour
-            hour_end = (cur.replace(minute=0, second=0, microsecond=0)
-                        + timedelta(hours=1))
-            if hour_end > seg_end_dt:
-                hour_end = seg_end_dt
-            seg_sec = (hour_end - cur).total_seconds()
-            if seg_sec > 0:
-                dur_s[h] += seg_sec
-                if has_ene and dur_total > 0:
-                    ene[h] += ene_total * (seg_sec / dur_total)
-            cur = hour_end
-
-    hours = []
-    for h in range(24):
-        if cnt[h] > 0 or dur_s[h] > 0:
-            hours.append({
-                "hour": h,
-                "count": cnt[h],
-                "duration_hour": round(dur_s[h] / 3600.0, 2),
-                "energy_kwh": round(ene[h], 4) if any_energy else None,
-            })
-
-    return {
-        "entity_id": entity_id,
-        "range": range_used or None,
-        "totals": {
-            "count": sum(cnt),
-            "duration_hour": round(sum(dur_s) / 3600.0, 2),
-            "energy_kwh": round(sum(ene), 4) if any_energy else None,
-        },
-        "hours": hours,
-    }
-
-
-def _parse_dt(ts: str):
-    try:
-        if len(ts) > 19:
-            ts = ts[:19]
-        return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
-    except (TypeError, ValueError):
-        return None
-
-
-def _usage_range_params(entity_ids, start="", end="", date="", month="", year=""):
-    """组装多实体 + 时间范围过滤（start/end > date > month > year）。返回 (conds, params, label)。"""
-    conds = []
-    params: list = []
-    label = ""
-    if entity_ids:
-        conds.append(f"dh.entity_id IN ({','.join(['?'] * len(entity_ids))})")
-        params.extend(entity_ids)
-    if start or end:
-        if start:
-            conds.append("dh.on_time >= ?")
-            params.append(f"{start} 00:00:00")
-        if end:
-            conds.append("dh.on_time <= ?")
-            params.append(f"{end} 23:59:59")
-        label = f"{start or ''}~{end or ''}"
-    elif date:
-        conds.append("dh.on_time LIKE ?")
-        params.append(f"{date}%")
-        label = date
-    elif month:
-        conds.append("dh.on_time LIKE ?")
-        params.append(f"{month}-%")
-        label = month
-    elif year:
-        conds.append("dh.on_time LIKE ?")
-        params.append(f"{year}-%")
-        label = year
-    return conds, params, label
-
-
-def _fetch_usage_rows(db_path, entity_ids, start="", end="", date="", month="", year=""):
-    """按过滤取 device_history + entity_configs 电量来源字段。返回 rows(Row 列表)。"""
-    conds, params, _label = _usage_range_params(entity_ids, start, end, date, month, year)
-    where = ("WHERE " + " AND ".join(conds)) if conds else ""
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        return conn.execute(
-            f"SELECT dh.entity_id AS entity_id, MAX(dh.name) AS name, "
-            f"dh.on_time AS on_time, dh.off_time AS off_time, "
-            f"dh.duration AS duration, dh.energy_consumed AS energy_consumed, "
-            f"dh.on_power AS on_power, dh.now_kwh AS now_kwh, "
-            f"MAX(ec.power_entity) AS power_entity, MAX(ec.power_rating) AS power_rating "
-            f"FROM {TABLE_DEVICE_HISTORY} dh "
-            f"LEFT JOIN {TABLE_ENTITY_CONFIGS} ec ON dh.entity_id = ec.entity_id "
-            f"{where} "
-            f"GROUP BY dh.entity_id, dh.on_time, dh.off_time, dh.duration, "
-            f"dh.energy_consumed, dh.on_power, dh.now_kwh",
-            params,
-        ).fetchall()
-    finally:
-        conn.close()
-
-
-def _row_running_usage(r, now_dt):
-    """单条记录计算 (dur_s, ene_total, has_ene, is_running)；on_time 缺失/区间非法返回 None。
-
-    已关闭：end=off_time；运行中（on_time 非空 off_time 空）end=当前时间。
-    用电：① now_kwh-on_power ② 固定功率(W)/1000×小时 ③ 无来源 has_ene=False。
-    """
-    on_dt = _parse_dt(r["on_time"] or "")
-    if on_dt is None:
-        return None
-    off = r["off_time"]
-    closed = bool(off and str(off).strip())
-    end_dt = _parse_dt(r["off_time"] or "") if closed else now_dt
-    if end_dt is None or end_dt <= on_dt:
-        return None
-    dur_s = (end_dt - on_dt).total_seconds()
-    ene = 0.0
-    has_ene = False
-    if closed:
-        try:
-            ec = float(r["energy_consumed"] or 0)
-        except (TypeError, ValueError):
-            ec = 0.0
-        if r["energy_consumed"] not in (None, ""):
-            ene = ec
-            has_ene = True
-    else:
-        now_kwh = r["now_kwh"]
-        on_power = r["on_power"]
-        power_entity = (r["power_entity"] or "").strip()
-        try:
-            power_rating = float(r["power_rating"] or 0)
-        except (TypeError, ValueError):
-            power_rating = 0.0
-        if now_kwh is not None and on_power is not None:
-            ene = max(float(now_kwh) - float(on_power), 0.0)
-            has_ene = True
-        elif not power_entity and power_rating > 0:
-            ene = power_rating / 1000.0 * (dur_s / 3600.0)
-            has_ene = True
-    return {"dur_s": dur_s, "ene": ene, "has_ene": has_ene,
-            "running": not closed, "end_dt": end_dt}
-
-
-def compute_device_usage_multi_sync(db_path, entity_ids=None,
-                                    bucket="day", view="entity",
-                                    start="", end="", date="", month="", year="",
-                                    include_devices=True,
-                                    now_dt=None) -> dict:
-    """多实体设备用时/用电（device_history）多维聚合，支持两种返回结构。
-
-    与 compute_power_energy_multi_sync 结构对齐（bucket/view/时间过滤/两种返回形状），
-    但数据源是 device_history（设备开关记录），指标为：
-      count         开启次数
-      duration_hour 时长（小时，保留 2 位）。运行中记录按"当前时间 - on_time"计入
-      energy_kwh    用电量（kWh）。已关闭取 energy_consumed；
-                    运行中按 ① now_kwh-on_power ② 固定功率/1000×小时 ③ 无来源 → null
-      running       该时间桶内是否存在运行中的记录
-
-    参数与返回结构同 power_energy_multi：
-      bucket → day(YYYY-MM-DD) | month(YYYY-MM) | year(YYYY)
-      view   → entity(实体→时间桶) | date(时间桶→实体)
-      时间过滤 start/end > date > month > year；全不传 = 全部时间
-    无用电来源的实体，其 energy_kwh 为 null（与 device_history 系列接口口径一致）。
-    """
-    if bucket not in ("day", "month", "year"):
-        bucket = "day"
-    if view not in ("entity", "date"):
-        view = "entity"
-    entity_ids = [x for x in (entity_ids or []) if x]
-    if now_dt is None:
-        now_dt = datetime.now()
-
-    conds, params, label = _usage_range_params(
-        entity_ids, start=start, end=end, date=date, month=month, year=year)
-    where = ("WHERE " + " AND ".join(conds)) if conds else ""
-
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        rows = conn.execute(
-            f"SELECT dh.entity_id AS entity_id, MAX(dh.name) AS name, "
-            f"dh.on_time AS on_time, dh.off_time AS off_time, "
-            f"dh.duration AS duration, dh.energy_consumed AS energy_consumed, "
-            f"dh.on_power AS on_power, dh.now_kwh AS now_kwh, "
-            f"MAX(ec.power_entity) AS power_entity, MAX(ec.power_rating) AS power_rating, "
-            f"MAX(ec.room) AS room "
-            f"FROM {TABLE_DEVICE_HISTORY} dh "
-            f"LEFT JOIN {TABLE_ENTITY_CONFIGS} ec ON dh.entity_id = ec.entity_id "
-            f"{where} "
-            f"GROUP BY dh.entity_id, dh.on_time, dh.off_time, dh.duration, "
-            f"dh.energy_consumed, dh.on_power, dh.now_kwh "
-            f"ORDER BY dh.on_time ASC",
-            params,
-        ).fetchall()
-    finally:
-        conn.close()
-
-    # (entity_id, bucket) → 累加桶；运行中记录按 on_time 归入当日（与其它接口一致）
-    acc: dict = {}
-    any_energy_global = False
-    for r in rows:
-        info = _row_running_usage(r, now_dt)
-        if info is None:
-            continue
-        on_dt = _parse_dt(r["on_time"] or "")
-        if on_dt is None:
-            continue
-        # 按维度截取：day=YYYY-MM-DD(10) / month=YYYY-MM(7) / year=YYYY(4)
-        key = on_dt.strftime("%Y-%m-%d")[:{"day": 10, "month": 7, "year": 4}[bucket]]
-        eid = r["entity_id"]
-        b = acc.setdefault((eid, key), {
-            "count": 0, "dur_s": 0.0, "ene": 0.0, "running": False,
-            "name": r["name"] or "", "room": r["room"] or "",
-        })
-        b["count"] += 1
-        b["dur_s"] += info["dur_s"]
-        if info["running"]:
-            b["running"] = True
-        if info["has_ene"]:
-            b["ene"] += info["ene"]
-            any_energy_global = True
-        if r["name"]:
-            b["name"] = r["name"]
-        if r["room"]:
-            b["room"] = r["room"]
-
-    def _hours(sec: float) -> float:
-        return round(float(sec) / 3600.0, 2)
-
-    # 每实体是否有用电来源（决定 energy_kwh 是否返回 null，与口径一致）
-    ent_has_ene: dict = {}
-    for (eid, _k), b in acc.items():
-        if b["ene"] > 0:
-            ent_has_ene[eid] = True
-
-    range_info = {"start": start, "end": end, "date": date,
-                  "month": month, "year": year, "label": label}
-
-    if view == "date":
-        buckets: dict = {}
-        for (eid, key), b in acc.items():
-            g = buckets.setdefault(key, {
-                "key": key, "totals": {"count": 0, "duration_hour": 0.0,
-                                       "energy_kwh": 0.0},
-                "devices": [], "_any": False, "_running": False,
-            })
-            dur = _hours(b["dur_s"])
-            g["totals"]["count"] += b["count"]
-            g["totals"]["duration_hour"] = round(g["totals"]["duration_hour"] + dur, 2)
-            g["totals"]["energy_kwh"] = round(g["totals"]["energy_kwh"] + b["ene"], 4)
-            if b["ene"] > 0:
-                g["_any"] = True
-            if b["running"]:
-                g["_running"] = True
-            g["devices"].append({
-                "entity_id": eid,
-                "name": b["name"],
-                "room": b["room"],
-                "count": b["count"],
-                "duration_hour": dur,
-                "energy_kwh": round(b["ene"], 4) if ent_has_ene.get(eid) else None,
-                "running": b["running"],
-            })
-        dates = []
-        for key in sorted(buckets.keys(), reverse=True):
-            g = buckets.pop(key)
-            g["devices"].sort(
-                key=lambda d: (d["duration_hour"], d["energy_kwh"] or 0), reverse=True)
-            g["device_count"] = len(g["devices"])
-            g["totals"]["device_count"] = g["device_count"]
-            if not g["_any"]:
-                g["totals"]["energy_kwh"] = None
-            g["running"] = g.pop("_running", False)
-            g.pop("_any", None)
-            if not include_devices:
-                g.pop("devices", None)
-            dates.append(g)
-        tot_dur = round(sum(float(d["totals"]["duration_hour"]) for d in dates), 2)
-        tot_cnt = sum(int(d["totals"]["count"]) for d in dates)
-        tot_ene = round(sum(float(d["totals"]["energy_kwh"] or 0) for d in dates), 4)
-        return {
-            "view": "date", "bucket": bucket, "range": range_info,
-            "entity_count": len({e for e, _ in acc}),
-            "totals": {
-                "count": tot_cnt, "duration_hour": tot_dur,
-                "energy_kwh": tot_ene if any_energy_global else None,
-                "bucket_count": len(dates),
-                "entity_count": len({e for e, _ in acc}),
-            },
-            "dates": dates,
-        }
-
-    ents: dict = {}
-    for (eid, key), b in acc.items():
-        it = ents.setdefault(eid, {
-            "entity_id": eid, "name": b["name"], "room": b["room"],
-            "totals": {"count": 0, "duration_hour": 0.0, "energy_kwh": 0.0},
-            "series": [], "_any": False, "_running": False,
-        })
-        dur = _hours(b["dur_s"])
-        it["totals"]["count"] += b["count"]
-        it["totals"]["duration_hour"] = round(it["totals"]["duration_hour"] + dur, 2)
-        it["totals"]["energy_kwh"] = round(it["totals"]["energy_kwh"] + b["ene"], 4)
-        if b["ene"] > 0:
-            it["_any"] = True
-        if b["running"]:
-            it["_running"] = True
-        if b["name"]:
-            it["name"] = b["name"]
-        if b["room"]:
-            it["room"] = b["room"]
-        it["series"].append({
-            "key": key, "count": b["count"], "duration_hour": dur,
-            "energy_kwh": round(b["ene"], 4) if ent_has_ene.get(eid) else None,
-            "running": b["running"],
-        })
-    entities = []
-    for it in ents.values():
-        it["series"].sort(key=lambda s: s["key"], reverse=True)
-        if not it["_any"]:
-            it["totals"]["energy_kwh"] = None
-        it["running"] = it.pop("_running", False)
-        it.pop("_any", None)
-        entities.append(it)
-    entities.sort(key=lambda d: (d["totals"]["duration_hour"],
-                                 d["totals"]["energy_kwh"] or 0), reverse=True)
-    tot_dur = round(sum(float(e["totals"]["duration_hour"]) for e in entities), 2)
-    tot_cnt = sum(int(e["totals"]["count"]) for e in entities)
-    tot_ene = round(sum(float(e["totals"]["energy_kwh"] or 0) for e in entities), 4)
-    return {
-        "view": "entity", "bucket": bucket, "range": range_info,
-        "entity_count": len(entities),
-        "totals": {
-            "count": tot_cnt, "duration_hour": tot_dur,
-            "energy_kwh": tot_ene if any_energy_global else None,
-            "entity_count": len(entities),
-        },
-        "entities": entities,
-    }
-
-
-def _dev_meta(db_path, entity_ids) -> dict:
-    """取实体的展示元信息（name / room），供各设备类接口统一补齐。"""
-    out: dict = {}
-    if not entity_ids:
-        return out
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        ph = ",".join(["?"] * len(entity_ids))
-        for r in conn.execute(
-            f"SELECT entity_id, MAX(name) AS name FROM {TABLE_DEVICE_HISTORY} "
-            f"WHERE entity_id IN ({ph}) GROUP BY entity_id", entity_ids
-        ).fetchall():
-            out[r["entity_id"]] = {"name": r["name"] or "", "room": ""}
-        for r in conn.execute(
-            f"SELECT entity_id, MAX(room) AS room FROM {TABLE_ENTITY_CONFIGS} "
-            f"WHERE entity_id IN ({ph}) GROUP BY entity_id", entity_ids
-        ).fetchall():
-            out.setdefault(r["entity_id"], {"name": "", "room": ""})
-            out[r["entity_id"]]["room"] = r["room"] or ""
-    finally:
-        conn.close()
-    return out
-
-
-def compute_device_usage_detail_sync(db_path, entity_ids=None,
-                                     start="", end="", date="", month="", year="",
-                                     limit=0, offset=0, full=False,
-                                     include_summary=True, now_dt=None) -> dict:
-    """【设备类·接口 1】多实体明细查询（**不聚合**）。
-
-    返回每条 device_history 记录一行，含起止时间、时长、用电量、是否运行中。
-    支持按实体过滤 + 指定日期/时间段；按 on_time 倒序（最新在前）。
-
-    参数：
-      entity_ids → 多实体（空 = 全部）
-      start/end  → 时间段（可单边）；date/month/year → 指定某日/某月/某年
-      limit/offset → 分页（limit=0 表示不限）
-      full       → True 返回**全部字段**（device_history 全列 + 计算字段），
-                   否则只返回精简字段（entity_id/name/room/on_time/off_time/
-                   duration_hour/energy_kwh/running）
-
-    full=True 时额外字段：
-      id, on_power, off_power, energy_consumed, duration(秒), cross_day,
-      state_attr(解析后的 JSON 数组), now_kwh, on_user, off_user,
-      on_snapshot, off_snapshot, power_entity, power_rating
-    返回：
-      { full, range, entity_count, total, returned, limit, offset,
-        summary:{ totals:{count,duration_hour,energy_kwh,running_count,
-                          entity_count},
-                  entities:[{entity_id,name,room,count,duration_hour,
-                             energy_kwh,running_count}] },
-        records[] }
-
-    注意：summary 是针对**全量匹配记录**（不受 limit/offset 影响）的合计，
-    因为分页只用于翻看明细，合计应始终反映整个查询范围。
-    """
-    entity_ids = [x for x in (entity_ids or []) if x]
-    if now_dt is None:
-        now_dt = datetime.now()
-    conds, params, label = _usage_range_params(
-        entity_ids, start=start, end=end, date=date, month=month, year=year)
-
-    where = ("WHERE " + " AND ".join(conds)) if conds else ""
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        if full:
-            # 全字段：device_history 全列 + entity_configs 补充字段。
-            # 注意：
-            #  · room 用 COALESCE 合并到**原名**（dh.room 可能为空）
-            #  · power_entity / power_rating 只存在于 entity_configs，
-            #    这里补成**原名**输出，因为 _row_running_usage 依赖这两个键名
-            #    计算运行中用电；切勿改成 cfg_xxx 别名，否则 helper 取键报错。
-            rows = conn.execute(
-                f"SELECT dh.*, "
-                f"  COALESCE(NULLIF(dh.room, ''), ec.room, '') AS room, "
-                f"  COALESCE(ec.power_entity, '') AS power_entity, "
-                f"  COALESCE(ec.power_rating, 0) AS power_rating "
-                f"FROM {TABLE_DEVICE_HISTORY} dh "
-                f"LEFT JOIN {TABLE_ENTITY_CONFIGS} ec ON dh.entity_id = ec.entity_id "
-                f"{where} "
-                f"ORDER BY dh.on_time DESC",
-                params,
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"SELECT dh.entity_id AS entity_id, MAX(dh.name) AS name, "
-                f"  MAX(ec.room) AS room, "
-                f"  dh.on_time AS on_time, dh.off_time AS off_time, "
-                f"  dh.duration AS duration, dh.energy_consumed AS energy_consumed, "
-                f"  dh.on_power AS on_power, dh.now_kwh AS now_kwh, "
-                f"  MAX(ec.power_entity) AS power_entity, MAX(ec.power_rating) AS power_rating "
-                f"FROM {TABLE_DEVICE_HISTORY} dh "
-                f"LEFT JOIN {TABLE_ENTITY_CONFIGS} ec ON dh.entity_id = ec.entity_id "
-                f"{where} "
-                f"GROUP BY dh.entity_id, dh.on_time, dh.off_time, dh.duration, "
-                f"  dh.energy_consumed, dh.on_power, dh.now_kwh "
-                f"ORDER BY dh.on_time DESC",
-                params,
-            ).fetchall()
-    finally:
-        conn.close()
-
-    recs = []
-    for r in rows:
-        info = _row_running_usage(r, now_dt)
-        if info is None:
-            continue
-        d = dict(r)
-        if full:
-            # room / power_entity / power_rating 已在 SQL 侧合并到原名
-            # state_attr 字符串 → JSON 数组（与 device_history 接口一致）
-            sa = d.get("state_attr")
-            if sa:
-                try:
-                    d["state_attr"] = json.loads(sa)
-                except (json.JSONDecodeError, TypeError):
-                    d["state_attr"] = []
-            else:
-                d["state_attr"] = []
-            # 计算字段
-            d["duration_hour"] = round(float(info["dur_s"]) / 3600.0, 2)
-            d["energy_kwh"] = round(float(info["ene"]), 4) if info["has_ene"] else None
-            d["running"] = info["running"]
-        else:
-            d = {
-                "entity_id": d["entity_id"],
-                "name": d.get("name") or "",
-                "room": d.get("room") or "",
-                "on_time": d.get("on_time") or "",
-                "off_time": d.get("off_time") or "",
-                "duration_hour": round(float(info["dur_s"]) / 3600.0, 2),
-                "energy_kwh": round(float(info["ene"]), 4) if info["has_ene"] else None,
-                "running": info["running"],
-            }
-        recs.append(d)
-
-    # 合计节点：基于**全量匹配记录**（分页前）计算，含每实体合计 + 全局总计。
-    # 单条记录的 running 只表示"该次会话仍在进行"，无法直接相加，
-    # 因此这里额外给出 running_count（当前仍在运行的会话条数）。
-    # include_summary=False 时跳过计算（纯明细场景可减小响应体积）。
-    agg: dict = {}
-    for rec in (recs if include_summary else []):
-        eid = rec["entity_id"]
-        b = agg.setdefault(eid, {
-            "entity_id": eid,
-            "name": rec.get("name", ""), "room": rec.get("room", ""),
-            "count": 0, "duration_hour": 0.0, "energy_kwh": 0.0,
-            "has_ene": False, "running_count": 0,
-        })
-        b["count"] += 1
-        b["duration_hour"] = round(b["duration_hour"] + float(rec.get("duration_hour") or 0), 2)
-        if rec.get("energy_kwh") is not None:
-            b["energy_kwh"] = round(b["energy_kwh"] + float(rec["energy_kwh"]), 4)
-            b["has_ene"] = True
-        if rec.get("running"):
-            b["running_count"] += 1
-        if rec.get("name"):
-            b["name"] = rec["name"]
-        if rec.get("room"):
-            b["room"] = rec["room"]
-
-    sum_entities = []
-    for b in agg.values():
-        sum_entities.append({
-            "entity_id": b["entity_id"], "name": b["name"], "room": b["room"],
-            "count": b["count"], "duration_hour": b["duration_hour"],
-            "energy_kwh": b["energy_kwh"] if b["has_ene"] else None,
-            "running_count": b["running_count"],
-        })
-    sum_entities.sort(key=lambda d: (d["duration_hour"], d["energy_kwh"] or 0),
-                      reverse=True)
-    any_ene = any(e["energy_kwh"] is not None for e in sum_entities)
-    summary = {
-        "totals": {
-            "count": sum(int(e["count"]) for e in sum_entities),
-            "duration_hour": round(sum(float(e["duration_hour"]) for e in sum_entities), 2),
-            "energy_kwh": (round(sum(float(e["energy_kwh"] or 0) for e in sum_entities), 4)
-                           if any_ene else None),
-            "entity_count": len(sum_entities),
-            "running_count": sum(int(e["running_count"]) for e in sum_entities),
-        },
-        "entities": sum_entities,
-    }
-
-    total = len(recs)
-    if offset and offset > 0:
-        recs = recs[offset:]
-    if limit and limit > 0:
-        recs = recs[:limit]
-    out = {
-        "full": bool(full),
-        "range": {"start": start, "end": end, "date": date,
-                  "month": month, "year": year, "label": label},
-        "entity_count": summary["totals"]["entity_count"] or len({r["entity_id"] for r in recs}) or len(entity_ids),
-        "total": total,
-        "returned": len(recs),
-        "limit": limit, "offset": offset,
-        "records": recs,
-    }
-    if include_summary:
-        out["summary"] = summary
-    return out
-
-
-def compute_device_usage_total_sync(db_path, entity_ids=None,
-                                    scope="all", year="", month="", date="",
-                                    now_dt=None) -> dict:
-    """【设备类·接口 2】多实体合计数据（按 年/月/日/全部）。
-
-    scope 决定聚合范围：
-      all（默认，全部时间）| year（需 year）| month（需 year+month）| date（需 date）
-    返回每个实体一行合计 + 全局合计，指标口径与 device_history 系列一致：
-      count 次数 / duration_hour 时长 / energy_kwh 用电量（无来源为 null）
-
-    返回：
-      { scope, range:{...}, entity_count,
-        totals:{count, duration_hour, energy_kwh},
-        entities:[{entity_id, name, room, count, duration_hour, energy_kwh}] }
-    """
-    entity_ids = [x for x in (entity_ids or []) if x]
-    if now_dt is None:
-        now_dt = datetime.now()
-    scope = (scope or "all").strip().lower()
-    if scope not in ("all", "year", "month", "date"):
-        scope = "all"
-
-    # 宽容拼装时间范围：month 支持 "9"（配 year）/"09"/"2026-09" 三种写法
-    kw = {}
-    month = (month or "").strip()
-    year = (year or "").strip()
-    if scope == "date" and date:
-        kw["date"] = date
-    elif scope == "month" and month:
-        if len(month) == 7:                       # 已是 YYYY-MM
-            kw["month"] = month
-        elif month.isdigit() and len(month) <= 2 and year:
-            kw["month"] = f"{year}-{int(month):02d}"
-        elif month.isdigit() and len(month) <= 2:
-            kw["month"] = month                    # 只给 MM → 走 LIKE 'MM-%' 不匹配，退化为 all
-            scope = "all"
-            kw = {}
-        else:
-            kw["year"] = year
-            scope = "all"
-            kw = {}
-    elif scope == "year" and year:
-        kw["year"] = year
-    else:
-        scope = "all"
-
-    rows = _fetch_usage_rows(db_path, entity_ids, **kw)
-    meta = _dev_meta(db_path, entity_ids or [r["entity_id"] for r in rows])
-
-    agg: dict = {}
-    for r in rows:
-        info = _row_running_usage(r, now_dt)
-        if info is None:
-            continue
-        eid = r["entity_id"]
-        b = agg.setdefault(eid, {"count": 0, "dur_s": 0.0, "ene": 0.0,
-                                 "has_ene": False, "running": False})
-        b["count"] += 1
-        b["dur_s"] += info["dur_s"]
-        if info["has_ene"]:
-            b["ene"] += info["ene"]
-            b["has_ene"] = True
-        if info["running"]:
-            b["running"] = True
-
-    entities = []
-    for eid, b in agg.items():
-        m = meta.get(eid, {})
-        entities.append({
-            "entity_id": eid,
-            "name": m.get("name", ""),
-            "room": m.get("room", ""),
-            "count": b["count"],
-            "duration_hour": round(b["dur_s"] / 3600.0, 2),
-            "energy_kwh": round(b["ene"], 4) if b["has_ene"] else None,
-            "running": b["running"],
-        })
-    entities.sort(key=lambda d: (d["duration_hour"], d["energy_kwh"] or 0), reverse=True)
-
-    any_ene = any(e["energy_kwh"] is not None for e in entities)
-    tot_dur = round(sum(float(e["duration_hour"]) for e in entities), 2)
-    tot_cnt = sum(int(e["count"]) for e in entities)
-    tot_ene = round(sum(float(e["energy_kwh"] or 0) for e in entities), 4)
-    return {
-        "scope": scope,
-        "range": {"scope": scope, **kw},
-        "entity_count": len(entities),
-        "totals": {
-            "count": tot_cnt, "duration_hour": tot_dur,
-            "energy_kwh": tot_ene if any_ene else None,
-        },
-        "entities": entities,
-    }
-
-
-def compute_device_usage_history_sync(db_path, entity_ids=None,
-                                      scope="today", now_dt=None) -> dict:
-    """【设备类·接口 3】多实体「历史同期」合计（历史今日 / 历史本月）。
-
-    scope=today → 取往年**同月同日**（不含今年），如 09-11 对应历年 09-11
-    scope=month → 取往年**同月**（不含本月/今年），如 9 月对应历年 9 月
-    另返回今年同期（year_current）便于对比。
-
-    返回：
-      { scope, month_day, current:{label,totals,entity_count},
-        history:{ years:n, totals, entities:[{entity_id,name,room,years,
-                 count,duration_hour,energy_kwh}] },
-        by_year:[{year, totals}] }
-    """
-    entity_ids = [x for x in (entity_ids or []) if x]
-    if now_dt is None:
-        now_dt = datetime.now()
-    scope = (scope or "today").strip().lower()
-    if scope not in ("today", "month"):
-        scope = "today"
-
-    mm = now_dt.strftime("%m")
-    dd = now_dt.strftime("%d")
-    cur_year = str(now_dt.year)
-
-    if scope == "today":
-        like_hist = f"%-{mm}-{dd} %"          # 历年同月同日（时刻前有空格，避免 LIKE 歧义）
-        like_cur = f"{cur_year}-{mm}-{dd} %"
-        month_day = f"{mm}-{dd}"
-    else:
-        like_hist = f"%-{mm}-%"
-        like_cur = f"{cur_year}-{mm}-%"
-        month_day = mm
-
-    def _run(like, exclude_year="", only_year=""):
-        conds = ["dh.on_time LIKE ?"]
-        params: list = [like]
-        if entity_ids:
-            conds.append(f"dh.entity_id IN ({','.join(['?'] * len(entity_ids))})")
-            params.extend(entity_ids)
-        if exclude_year:
-            conds.append("dh.on_time NOT LIKE ?")
-            params.append(f"{exclude_year}-%")
-        if only_year:
-            conds.append("dh.on_time LIKE ?")
-            params.append(f"{only_year}-%")
-        conn = sqlite3.connect(db_path)
-        conn.row_factory = sqlite3.Row
-        try:
-            return conn.execute(
-                f"SELECT dh.entity_id AS entity_id, MAX(dh.name) AS name, "
-                f"  MAX(ec.room) AS room, dh.on_time AS on_time, dh.off_time AS off_time, "
-                f"  dh.duration AS duration, dh.energy_consumed AS energy_consumed, "
-                f"  dh.on_power AS on_power, dh.now_kwh AS now_kwh, "
-                f"  MAX(ec.power_entity) AS power_entity, MAX(ec.power_rating) AS power_rating "
-                f"FROM {TABLE_DEVICE_HISTORY} dh "
-                f"LEFT JOIN {TABLE_ENTITY_CONFIGS} ec ON dh.entity_id = ec.entity_id "
-                f"WHERE {' AND '.join(conds)} "
-                f"GROUP BY dh.entity_id, dh.on_time, dh.off_time, dh.duration, "
-                f"  dh.energy_consumed, dh.on_power, dh.now_kwh "
-                f"ORDER BY dh.on_time ASC",
-                params,
-            ).fetchall()
-        finally:
-            conn.close()
-
-    def _agg(rows):
-        out: dict = {}
-        for r in rows:
-            info = _row_running_usage(r, now_dt)
-            if info is None:
-                continue
-            eid = r["entity_id"]
-            b = out.setdefault(eid, {"count": 0, "dur_s": 0.0, "ene": 0.0,
-                                     "has_ene": False, "name": r["name"] or "",
-                                     "room": r["room"] or "", "years": set()})
-            b["count"] += 1
-            b["dur_s"] += info["dur_s"]
-            if info["has_ene"]:
-                b["ene"] += info["ene"]
-                b["has_ene"] = True
-            if r["name"]:
-                b["name"] = r["name"]
-            if r["room"]:
-                b["room"] = r["room"]
-            ts = str(r["on_time"] or "")[:4]
-            if ts.isdigit():
-                b["years"].add(int(ts))
-        return out
-
-    hist_rows = _run(like_hist, exclude_year=cur_year)
-    cur_rows = _run(like_cur, only_year=cur_year)
-    hist, cur = _agg(hist_rows), _agg(cur_rows)
-
-    def _pack(d):
-        ents = []
-        for eid, b in d.items():
-            ents.append({
-                "entity_id": eid, "name": b["name"], "room": b["room"],
-                "years": sorted(b["years"]),
-                "count": b["count"],
-                "duration_hour": round(b["dur_s"] / 3600.0, 2),
-                "energy_kwh": round(b["ene"], 4) if b["has_ene"] else None,
-            })
-        ents.sort(key=lambda x: (x["duration_hour"], x["energy_kwh"] or 0), reverse=True)
-        any_e = any(e["energy_kwh"] is not None for e in ents)
-        return ents, {
-            "count": sum(e["count"] for e in ents),
-            "duration_hour": round(sum(e["duration_hour"] for e in ents), 2),
-            "energy_kwh": round(sum(float(e["energy_kwh"] or 0) for e in ents), 4) if any_e else None,
-        }
-
-    h_ents, h_tot = _pack(hist)
-    c_ents, c_tot = _pack(cur)
-
-    # 逐年合计
-    year_agg: dict = {}
-    for r in hist_rows:
-        info = _row_running_usage(r, now_dt)
-        if info is None:
-            continue
-        y = str(r["on_time"] or "")[:4]
-        if not y.isdigit():
-            continue
-        b = year_agg.setdefault(int(y), {"count": 0, "dur_s": 0.0, "ene": 0.0, "has_ene": False})
-        b["count"] += 1
-        b["dur_s"] += info["dur_s"]
-        if info["has_ene"]:
-            b["ene"] += info["ene"]
-            b["has_ene"] = True
-    by_year = [{
-        "year": y,
-        "totals": {
-            "count": v["count"],
-            "duration_hour": round(v["dur_s"] / 3600.0, 2),
-            "energy_kwh": round(v["ene"], 4) if v["has_ene"] else None,
-        },
-    } for y, v in sorted(year_agg.items())]
-
-    return {
-        "scope": scope,
-        "month_day": month_day,
-        "current": {"label": cur_year if scope == "month" else f"{cur_year}-{month_day}",
-                    "entity_count": len(c_ents), "totals": c_tot, "entities": c_ents},
-        "history": {"years": len({y for e in h_ents for y in e["years"]}),
-                    "entity_count": len(h_ents), "totals": h_tot,
-                    "entities": h_ents, "by_year": by_year},
-    }
-
-
-def compute_device_usage_avg_sync(db_path, entity_ids=None,
-                                  start="", end="", date="", month="", year="",
-                                  now_dt=None) -> dict:
-    """【设备类·接口 4】多实体平均指标。
-
-    返回每个实体的：
-      avg_daily_count   平均每日使用次数（= 次数 / 有数据天数）
-      avg_daily_hour    平均每日使用时长（小时，对外命名 avg_daily_duration_hour）
-      avg_per_count_hour 平均每次时长（小时，= 总时长 / 次数）
-      days_with_data    参与统计的天数（按实际出现记录的日期数）
-      span_days         首末记录跨越的自然天数（用于对比口径）
-    全局平均按**加权**计算（总时长/总次数、总次数/总天数），而非各实体简单平均。
-
-    返回：
-      { range, entity_count,
-        totals:{count, duration_hour, energy_kwh_days,
-                avg_daily_count, avg_daily_duration_hour, avg_per_count_hour},
-        entities:[{entity_id,name,room,count,active_days,duration_hour,
-                   avg_daily_count,avg_daily_duration_hour,avg_per_count_hour}] }
-    """
-    entity_ids = [x for x in (entity_ids or []) if x]
-    if now_dt is None:
-        now_dt = datetime.now()
-    rows = _fetch_usage_rows(db_path, entity_ids, start=start, end=end,
-                             date=date, month=month, year=year)
-    meta = _dev_meta(db_path, entity_ids or [r["entity_id"] for r in rows])
-
-    agg: dict = {}
-    for r in rows:
-        info = _row_running_usage(r, now_dt)
-        if info is None:
-            continue
-        eid = r["entity_id"]
-        day = str(r["on_time"] or "")[:10]
-        b = agg.setdefault(eid, {"count": 0, "dur_s": 0.0, "ene": 0.0,
-                                 "has_ene": False, "days": set(), "all_days": set()})
-        b["count"] += 1
-        b["dur_s"] += info["dur_s"]
-        if info["has_ene"]:
-            b["ene"] += info["ene"]
-            b["has_ene"] = True
-        if len(day) == 10:
-            b["days"].add(day)
-        if len(day) == 10:
-            b["all_days"].add(day)
-
-    entities = []
-    for eid, b in agg.items():
-        m = meta.get(eid, {})
-        n = b["count"]
-        days = len(b["days"]) or 0
-        dur_h = round(b["dur_s"] / 3600.0, 2)
-        entities.append({
-            "entity_id": eid,
-            "name": m.get("name", ""),
-            "room": m.get("room", ""),
-            "count": n,
-            "active_days": days,
-            "duration_hour": dur_h,
-            "energy_kwh": round(b["ene"], 4) if b["has_ene"] else None,
-            "avg_daily_count": round(n / days, 2) if days else None,
-            "avg_daily_duration_hour": round(dur_h / days, 2) if days else None,
-            "avg_per_count_hour": round(dur_h / n, 2) if n else None,
-        })
-    entities.sort(key=lambda d: (d["duration_hour"], d["count"]), reverse=True)
-
-    # 全局：按天数并集算"平均每日"，按总次数算"平均每次"
-    all_days: set = set()
-    for b in agg.values():
-        all_days |= b["all_days"]
-    t_cnt = sum(e["count"] for e in entities)
-    t_dur = round(sum(e["duration_hour"] for e in entities), 2)
-    t_days = len(all_days)
-    any_e = any(e["energy_kwh"] is not None for e in entities)
-    return {
-        "range": {"start": start, "end": end, "date": date,
-                  "month": month, "year": year,
-                  "label": _usage_range_params([], start, end, date, month, year)[2]},
-        "entity_count": len(entities),
-        "totals": {
-            "count": t_cnt,
-            "duration_hour": t_dur,
-            "active_days": t_days,
-            "energy_kwh": round(sum(float(e["energy_kwh"] or 0) for e in entities), 4) if any_e else None,
-            "avg_daily_count": round(t_cnt / t_days, 2) if t_days else None,
-            "avg_daily_duration_hour": round(t_dur / t_days, 2) if t_days else None,
-            "avg_per_count_hour": round(t_dur / t_cnt, 2) if t_cnt else None,
-        },
-        "entities": entities,
-    }
-
-
-def compute_power_energy_multi_sync(db_path, entity_ids=None,
-                                    bucket="day", view="entity",
-                                    start="", end="", date="", month="", year="",
-                                    include_devices=True) -> dict:
-    """多实体用电量（power_energy_daily）多维聚合，支持两种返回结构。
-
-    数据源：power_energy_daily（按天存储的 kwh），LEFT JOIN power_meter_configs
-    取 device_name / room / id_slug / daily_entity_id（配置缺失时回退日表自带值）。
-
-    参数：
-      entity_ids → 多个实体（逗号分隔已在调用方解析）；为空 = 全部实体
-      bucket     → 聚合维度：day(YYYY-MM-DD) | month(YYYY-MM) | year(YYYY)
-      view       → 返回结构：
-                     entity（默认）→ "实体 → 时间桶"：entities[{entity_id,...,series[],totals}]
-                     date         → "时间桶 → 实体"：dates[{key,...,devices[],totals}]
-      start/end  → 日期区间（可单边）；与 date/month/year 互斥，优先级最高
-      date/month/year → 指定某日 / 某月 / 某年（优先级递减）
-      不传任何时间参数 = 全部时间
-
-    返回：
-      {view, bucket, range:{start,end,date,month,year,label},
-       entity_count, totals:{kwh, day_count, entity_count},
-       entities:[...] 或 dates:[...]}
-    """
-    if bucket not in ("day", "month", "year"):
-        bucket = "day"
-    if view not in ("entity", "date"):
-        view = "entity"
-    entity_ids = [x for x in (entity_ids or []) if x]
-
-    # --- 时间过滤（start/end > date > month > year；全空 = 全部） ---
-    conds: list = []
-    params: list = []
-    label = ""
-    if start or end:
-        if start:
-            conds.append("de.date >= ?")
-            params.append(start)
-        if end:
-            conds.append("de.date <= ?")
-            params.append(end)
-        label = f"{start or ''}~{end or ''}"
-    elif date:
-        conds.append("de.date = ?")
-        params.append(date)
-        label = date
-    elif month:
-        conds.append("de.date LIKE ?")
-        params.append(f"{month}-%")
-        label = month
-    elif year:
-        conds.append("de.date LIKE ?")
-        params.append(f"{year}-%")
-        label = year
-    if entity_ids:
-        conds.append(f"de.entity_id IN ({','.join(['?'] * len(entity_ids))})")
-        params.extend(entity_ids)
-    where = (" WHERE " + " AND ".join(conds)) if conds else ""
-
-    # 时间桶表达式（SQLite substr，uniform 长度便于字符串排序）
-    bucket_expr = {
-        "day": "de.date",
-        "month": "substr(de.date, 1, 7)",
-        "year": "substr(de.date, 1, 4)",
-    }[bucket]
-
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        # 逐条明细：实体 × 时间桶（同时拿到展示用元信息）
-        rows = conn.execute(
-            f"SELECT de.entity_id AS entity_id, "
-            f"  COALESCE(NULLIF(mc.device_name, ''), de.device_name, '') AS device_name, "
-            f"  COALESCE(NULLIF(mc.room, ''), de.room, '') AS room, "
-            f"  COALESCE(mc.id_slug, '') AS id_slug, "
-            f"  COALESCE(NULLIF(de.daily_entity_id, ''), mc.daily_entity_id, '') AS daily_entity_id, "
-            f"  {bucket_expr} AS bucket, "
-            f"  ROUND(SUM(de.kwh), 4) AS kwh, "
-            f"  COUNT(*) AS day_count "
-            f"FROM {TABLE_POWER_ENERGY_DAILY} de "
-            f"LEFT JOIN {TABLE_POWER_METER_CONFIGS} mc ON de.entity_id = mc.entity_id "
-            f"{where} "
-            f"GROUP BY de.entity_id, bucket "
-            f"ORDER BY de.entity_id ASC, bucket ASC",
-            params,
-        ).fetchall()
-        entries = [dict(r) for r in rows]
-    finally:
-        conn.close()
-
-    # --- 汇总 ---
-    grand = round(sum(float(e.get("kwh") or 0.0) for e in entries), 4)
-    all_days = sum(int(e.get("day_count") or 0) for e in entries)
-    range_info = {"start": start, "end": end, "date": date,
-                  "month": month, "year": year, "label": label}
-
-    if view == "date":
-        # 时间桶 → 实体
-        buckets: dict = {}
-        for e in entries:
-            b = buckets.setdefault(e["bucket"], {
-                "key": e["bucket"], "totals": {"kwh": 0.0, "day_count": 0},
-                "devices": [], "_idx": {},
-            })
-            kwh = round(float(e.get("kwh") or 0.0), 4)
-            b["totals"]["kwh"] = round(b["totals"]["kwh"] + kwh, 4)
-            b["totals"]["day_count"] += int(e.get("day_count") or 0)
-            item = {
-                "entity_id": e["entity_id"],
-                "device_name": e.get("device_name", ""),
-                "room": e.get("room", ""),
-                "id_slug": e.get("id_slug", ""),
-                "daily_entity_id": e.get("daily_entity_id", ""),
-                "kwh": kwh,
-                "day_count": int(e.get("day_count") or 0),
-            }
-            b["devices"].append(item)
-            b["_idx"][e["entity_id"]] = len(b["devices"]) - 1
-        dates = []
-        for key in sorted(buckets.keys(), reverse=True):
-            b = buckets.pop(key)
-            b["devices"].sort(key=lambda d: (-float(d.get("kwh") or 0), d["entity_id"]))
-            b["device_count"] = len(b["devices"])
-            b["totals"]["entity_count"] = b["device_count"]
-            b["totals"]["kwh"] = round(b["totals"]["kwh"], 4)
-            b.pop("_idx", None)
-            if not include_devices:
-                b.pop("devices", None)
-            dates.append(b)
-        return {
-            "view": "date", "bucket": bucket, "range": range_info,
-            "entity_count": len({e["entity_id"] for e in entries}),
-            "totals": {"kwh": grand, "day_count": all_days,
-                       "bucket_count": len(dates),
-                       "entity_count": len({e["entity_id"] for e in entries})},
-            "dates": dates,
-        }
-
-    # 实体 → 时间桶（默认）
-    ents: dict = {}
-    for e in entries:
-        it = ents.setdefault(e["entity_id"], {
-            "entity_id": e["entity_id"],
-            "device_name": e.get("device_name", ""),
-            "room": e.get("room", ""),
-            "id_slug": e.get("id_slug", ""),
-            "daily_entity_id": e.get("daily_entity_id", ""),
-            "totals": {"kwh": 0.0, "day_count": 0},
-            "series": [],
-        })
-        kwh = round(float(e.get("kwh") or 0.0), 4)
-        it["totals"]["kwh"] = round(it["totals"]["kwh"] + kwh, 4)
-        it["totals"]["day_count"] += int(e.get("day_count") or 0)
-        # device_name/room 取最新非空值（同一实体在不同日行可能补填过）
-        if e.get("device_name"):
-            it["device_name"] = e["device_name"]
-        if e.get("room"):
-            it["room"] = e["room"]
-        it["series"].append({
-            "key": e["bucket"], "kwh": kwh,
-            "day_count": int(e.get("day_count") or 0),
-        })
-    entities = sorted(ents.values(),
-                      key=lambda d: (-float(d["totals"]["kwh"]), d["entity_id"]))
-    return {
-        "view": "entity", "bucket": bucket, "range": range_info,
-        "entity_count": len(entities),
-        "totals": {"kwh": grand, "day_count": all_days,
-                   "entity_count": len(entities)},
-        "entities": entities,
-    }
-
-
-def compute_entities_period_agg_sync(db_path, entity_ids=None, bucket="day",
-                                     view="entity",
-                                     start="", end="", date="", month="", year="",
-                                     now_dt=None) -> dict:
-    """多实体按 日/月/年 汇聚，含运行中设备，支持两种返回结构。
-
-    运行中设备（on_time 非空 off_time 空）：时长 end=当前时间；
-    用电 ①now_kwh-on_power ②固定功率(W)/1000×A ③无来源 → 该实体系列/合计为空值。
-    bucket: day(YYYY-MM-DD) | month(YYYY-MM) | year(YYYY)。
-    view（返回结构）：
-      entity（默认）→ "实体→日期"：entities[].series[]（向后兼容原结构）
-      date         → "日期→实体"：dates[] 唯一，每个 key 下 devices[] 每实体含
-                     count/duration_hour/energy_kwh/running（running=该段存在运行中设备）
-    时间范围优先级 start/end > date > month > year；entity_ids 为空 = 全部实体。
-    """
-    if bucket not in ("day", "month", "year"):
-        raise ValueError("bucket 需为 day|month|year")
-    if view not in ("entity", "date"):
-        raise ValueError("view 需为 entity|date")
-    if now_dt is None:
-        now_dt = datetime.now()
-    eids = [x.strip() for x in (entity_ids or []) if (x or "").strip()]
-    rows = _fetch_usage_rows(db_path, eids, start, end, date, month, year)
-
-    # 每 (实体,key) 桶（记录 running）+ 实体级别来源/名称
-    buckets: dict[tuple, dict] = {}
-    ent_name: dict[str, str] = {}
-    ent_src: dict[str, bool] = {}
-    for r in rows:
-        eid = (r["entity_id"] or "").strip()
-        if not eid:
-            continue
-        ent_name.setdefault(eid, (r["name"] or "").strip() or eid)
-        use = _row_running_usage(r, now_dt)
-        if use is None:
-            continue
-        on_key = (r["on_time"] or "")[:10]
-        if bucket == "month":
-            on_key = on_key[:7]
-        elif bucket == "year":
-            on_key = on_key[:4]
-        if not on_key:
-            continue
-        if use["has_ene"]:
-            ent_src[eid] = True
-        key = (eid, on_key)
-        b = buckets.get(key)
-        if b is None:
-            b = {"count": 0, "dur_s": 0.0, "ene": 0.0, "running": False}
-            buckets[key] = b
-        b["count"] += 1
-        b["dur_s"] += use["dur_s"]
-        b["ene"] += use["ene"]
-        if use["running"]:
-            b["running"] = True
-
-    # 汇总：实体级聚合 + 日期级聚合
-    ent_data: dict[str, dict] = {}
-    date_data: dict[str, dict] = {}
-    for (eid, on_key), b in buckets.items():
-        ed = ent_data.setdefault(eid, {"count": 0, "dur_s": 0.0, "ene": 0.0,
-                                       "series": {}})
-        ed["count"] += b["count"]
-        ed["dur_s"] += b["dur_s"]
-        ed["ene"] += b["ene"]
-        ed["series"][on_key] = b
-        if view == "date":
-            dd = date_data.setdefault(on_key, {"devices": {}})
-            dev_b = dd["devices"].setdefault(eid, {
-                "count": 0, "dur_s": 0.0, "ene": 0.0, "running": False})
-            dev_b["count"] += b["count"]
-            dev_b["dur_s"] += b["dur_s"]
-            dev_b["ene"] += b["ene"]
-            dev_b["running"] = dev_b["running"] or b["running"]
-
-    t_count = 0
-    t_dur = 0.0
-    t_ene = 0.0
-    t_src = False
-
-    if view == "date":
-        # 日期→实体：日期唯一，其下每个实体含 用电量/时长/条数 + running 标记
-        dates = []
-        for k in sorted(date_data):
-            dd = date_data[k]
-            d_count = 0
-            d_dur = 0.0
-            d_ene = 0.0
-            d_src = False
-            devices = []
-            for eid in sorted(dd["devices"], key=lambda x: (ent_name.get(x, x) or "")):
-                db = dd["devices"][eid]
-                src = ent_src.get(eid, False)
-                d_count += db["count"]
-                d_dur += db["dur_s"]
-                d_ene += db["ene"]
-                if src:
-                    d_src = True
-                devices.append({
-                    "entity_id": eid,
-                    "name": ent_name.get(eid, eid),
-                    "count": db["count"],
-                    "duration_hour": round(db["dur_s"] / 3600.0, 2),
-                    "energy_kwh": round(db["ene"], 4) if src else None,
-                    "running": db["running"],
-                })
-            devices.sort(key=lambda d: d["duration_hour"], reverse=True)
-            if d_src:
-                t_src = True
-            t_count += d_count
-            t_dur += d_dur
-            t_ene += d_ene
-            dates.append({
-                "key": k,
-                "count": d_count,
-                "duration_hour": round(d_dur / 3600.0, 2),
-                "energy_kwh": round(d_ene, 4) if d_src else None,
-                "devices": devices,
-            })
-        _c, _p, label = _usage_range_params(eids, start, end, date, month, year)
-        return {
-            "bucket": bucket,
-            "view": "date",
-            "entity_ids": eids or None,
-            "range": label or None,
-            "totals": {
-                "count": t_count,
-                "duration_hour": round(t_dur / 3600.0, 2),
-                "energy_kwh": round(t_ene, 4) if t_src else None,
-            },
-            "dates": dates,
-        }
-
-    # 实体→日期（默认，结构不变）
-    entities = []
-    for eid in sorted(ent_data, key=lambda x: (ent_name.get(x, x) or "")):
-        ed = ent_data[eid]
-        src = ent_src.get(eid, False)
-        if src:
-            t_src = True
-        t_count += ed["count"]
-        t_dur += ed["dur_s"]
-        t_ene += ed["ene"]
-        series = []
-        for k in sorted(ed["series"]):
-            s = ed["series"][k]
-            series.append({"key": k, "count": s["count"],
-                           "duration_hour": round(s["dur_s"] / 3600.0, 2),
-                           "energy_kwh": round(s["ene"], 4) if src else None})
-        entities.append({
-            "entity_id": eid,
-            "name": ent_name.get(eid, eid),
-            "count": ed["count"],
-            "duration_hour": round(ed["dur_s"] / 3600.0, 2),
-            "energy_kwh": round(ed["ene"], 4) if src else None,
-            "series": series,
-        })
-
-    _c, _p, label = _usage_range_params(eids, start, end, date, month, year)
-    return {
-        "bucket": bucket,
-        "view": "entity",
-        "entity_ids": eids or None,
-        "range": label or None,
-        "totals": {
-            "count": t_count,
-            "duration_hour": round(t_dur / 3600.0, 2),
-            "energy_kwh": round(t_ene, 4) if t_src else None,
-        },
-        "entities": entities,
-    }
-
-
-def compute_entities_dates_sync(db_path, entity_ids=None,
-                                start="", end="", date="", month="", year="",
-                                group="all") -> dict:
-    """多实体：返回哪些日期有开启数据（含运行中设备，其 on_time 即开启日）。
-
-    entity_ids 为空 = 全部实体。
-
-    group 分组方式（5 种）：
-      all    ① 合并返回：去重日期总表 `all_dates` + 每实体日期
-      entity ② 按实体分组：`entities[].dates`（与上一版 group=1 等价）
-      count  ③ **按日期数量返回**：把"当天有数据的实体数"相同的日期聚成一组，
-               返回 `count_groups:[{date_count, dates[], date_total}]`
-               另附 `date_counts`（每个日期 → 当天实体数）速查表
-      both   ④ **按日期数量 + 实体返回**：在 ③ 的基础上，每组日期再带出
-               当天具体是哪些实体（`details[]` / `entities[]`）
-      simple ⑤ **极简返回**：直接给 `[{date, count}]` 扁平数组（`list`），
-               `count` = 当天有数据的实体数，按日期倒序，开箱即用
-
-    注：为向后兼容，group 仍接受布尔式写法 `1`(→entity) / `0`(→all)。
-
-    返回（按 group 逐项出现）：
-      { entity_ids, range, group,
-        all_count, all_dates,                     # all / entity
-        entities:[{entity_id,name,count,dates}],  # all / entity / both
-        date_counts:{date:entity_count},           # count / both
-        count_groups:[{date_count, dates:[], date_total, entities?}],
-        list:[{date, count}] }                     # simple
-    """
-    # 兼容旧的 0/1 写法
-    g = str(group if group is not None else "all").strip().lower()
-    if g in ("1", "true", "yes"):
-        g = "entity"
-    elif g in ("0", "false", "no", ""):
-        g = "all"
-    if g not in ("all", "entity", "count", "both", "simple"):
-        g = "all"
-
-    eids = [x.strip() for x in (entity_ids or []) if (x or "").strip()]
-    rows = _fetch_usage_rows(db_path, eids, start, end, date, month, year)
-
-    # date -> {entity_id: name}
-    date_ents: dict[str, dict] = {}
-    # entity_id -> {name, date_set}
-    ent_map: dict[str, dict] = {}
-    for r in rows:
-        eid = (r["entity_id"] or "").strip()
-        d = (r["on_time"] or "")[:10]
-        if not eid or not d:
-            continue
-        nm = (r["name"] or "").strip() or eid
-        date_ents.setdefault(d, {})[eid] = nm
-        em = ent_map.setdefault(eid, {"entity_id": eid, "name": nm, "date_set": set()})
-        em["date_set"].add(d)
-
-    all_dates = sorted(date_ents.keys())
-    date_counts = {d: len(date_ents[d]) for d in all_dates}
-
-    entities = []
-    for eid in sorted(ent_map):
-        em = ent_map[eid]
-        entities.append({
-            "entity_id": eid,
-            "name": em["name"],
-            "count": len(em["date_set"]),
-            "dates": sorted(em["date_set"]),
-        })
-
-    _c, _p, label = _usage_range_params(eids, start, end, date, month, year)
-    out: dict = {
-        "entity_ids": eids or None,
-        "range": label or None,
-        "group": g,
-    }
-
-    if g in ("all", "entity"):
-        out["all_count"] = len(all_dates)
-        out["all_dates"] = all_dates
-        out["entities"] = entities
-        return out
-
-    # ---- group=simple：极简 [{date, count}]（日期倒序） ----
-    if g == "simple":
-        out["date_count"] = len(all_dates)
-        out["list"] = [{"date": d, "count": date_counts[d]}
-                       for d in sorted(all_dates, reverse=True)]
-        return out
-
-    # ---- group=count / both：按"当天有数据的实体数"分组 ----
-    buckets: dict[int, list] = {}
-    for d in all_dates:
-        buckets.setdefault(date_counts[d], []).append(d)
-
-    count_groups = []
-    for n in sorted(buckets.keys()):          # 数量升序，便于看"只有1台"到"全部"
-        ds = sorted(buckets[n], reverse=True)  # 组内日期倒序（最新在前）
-        g_obj: dict = {
-            "date_count": n,
-            "date_total": len(ds),
-            "dates": ds,
-        }
-        if g == "both":
-            # 该组每个日期对应的实体明细（组内实体集合并集，便于一眼看清涉及哪些设备）
-            per_date = []
-            union: dict = {}
-            for d in ds:
-                ents = [{"entity_id": e, "name": date_ents[d][e]}
-                        for e in sorted(date_ents[d])]
-                per_date.append({"date": d, "entity_count": len(ents), "entities": ents})
-                for e, nm in date_ents[d].items():
-                    union.setdefault(e, {"entity_id": e, "name": nm, "date_count": 0})
-                    union[e]["date_count"] += 1
-            g_obj["details"] = per_date
-            ue = sorted(union.values(), key=lambda x: (-x["date_count"], x["entity_id"]))
-            g_obj["entities"] = ue
-            g_obj["entity_count"] = len(ue)
-        count_groups.append(g_obj)
-
-    out["date_counts"] = date_counts
-    out["count_groups"] = count_groups
-    if g == "both":
-        out["entities"] = entities           # 同时保留按实体的汇总，便于交叉查看
-    return out
-
-
-def compute_entities_hours_sync(db_path, entity_ids=None,
-                                start="", end="", date="", month="", year="",
-                                now_dt=None) -> dict:
-    """多实体：时段(小时 0-23)分布——按实体分组 + 全部合并，两种一起返回。
-
-    复用与单实体 entity_hour_dist 完全一致的行级口径：
-      - 精确拆分到跨越小时；运行中设备 end=当前时间
-      - 用电按各小时实际秒数占比均摊整段（方案 A）；无用电来源实体能源为 None
-    返回：
-      { entity_ids, range,
-        merged: {totals, hours:[{hour,count,duration_hour,energy_kwh}]},
-        entities: [{entity_id, name, totals, hours:[...]}] }
-    """
-    if now_dt is None:
-        now_dt = datetime.now()
-    eids = [x.strip() for x in (entity_ids or []) if (x or "").strip()]
-    rows = _fetch_usage_rows(db_path, eids, start, end, date, month, year)
-    ent_name: dict[str, str] = {}
-
-    # merged / per-entity 小时桶（0-23）与来源标记
-    m_cnt = [0] * 24
-    m_dur = [0.0] * 24
-    m_ene = [0.0] * 24
-    m_src = False
-    per: dict[str, dict] = {}
-
-    for r in rows:
-        eid = (r["entity_id"] or "").strip()
-        if not eid:
-            continue
-        ent_name.setdefault(eid, (r["name"] or "").strip() or eid)
-        on_dt = _parse_dt(r["on_time"] or "")
-        if on_dt is None:
-            continue
-        use = _row_running_usage(r, now_dt)
-        if use is None:
-            continue
-        if use["has_ene"]:
-            m_src = True
-
-        pe = per.setdefault(eid, {
-            "cnt": [0] * 24, "dur": [0.0] * 24, "ene": [0.0] * 24, "src": False,
-        })
-        if use["has_ene"]:
-            pe["src"] = True
-        pe["cnt"][on_dt.hour] += 1
-        m_cnt[on_dt.hour] += 1
-
-        dur_total = use["dur_s"]
-        cur = on_dt
-        while cur < use["end_dt"]:
-            h = cur.hour
-            hour_end = (cur.replace(minute=0, second=0, microsecond=0)
-                        + timedelta(hours=1))
-            if hour_end > use["end_dt"]:
-                hour_end = use["end_dt"]
-            seg = (hour_end - cur).total_seconds()
-            if seg > 0:
-                pe["dur"][h] += seg
-                m_dur[h] += seg
-                if use["has_ene"] and dur_total > 0:
-                    val = use["ene"] * (seg / dur_total)
-                    pe["ene"][h] += val
-                    m_ene[h] += val
-            cur = hour_end
-
-    def _pack(tot_cnt, tot_dur, tot_ene, cnt, dur, ene, src_ok):
-        hours = []
-        for h in range(24):
-            if cnt[h] > 0 or dur[h] > 0:
-                hours.append({"hour": h, "count": cnt[h],
-                              "duration_hour": round(dur[h] / 3600.0, 2),
-                              "energy_kwh": round(ene[h], 4) if src_ok else None})
-        return {
-            "totals": {"count": sum(cnt),
-                       "duration_hour": round(sum(dur) / 3600.0, 2),
-                       "energy_kwh": round(sum(ene), 4) if src_ok else None},
-            "hours": hours,
-        }
-
-    merged = _pack(sum(m_cnt), sum(m_dur), sum(m_ene), m_cnt, m_dur, m_ene, m_src)
-    entities = []
-    for eid in sorted(per, key=lambda x: (ent_name.get(x, x) or "")):
-        p = per[eid]
-        entities.append({
-            "entity_id": eid,
-            "name": ent_name.get(eid, eid),
-            **_pack(sum(p["cnt"]), sum(p["dur"]), sum(p["ene"]),
-                    p["cnt"], p["dur"], p["ene"], p["src"]),
-        })
-
-    _c, _p, label = _usage_range_params(eids, start, end, date, month, year)
-    return {"entity_ids": eids or None, "range": label or None,
-            "merged": merged, "entities": entities}
-
-
-def compute_entities_grid_hours_sync(db_path, entity_ids=None, dim="week",
-                                     start="", end="", date="", month="",
-                                     year="", group=0,
-                                     now_dt=None) -> dict:
-    """多实体 × 时间段 ×「分组维度 × 24 小时」聚合使用情况（通用网格）。
-
-    dim（分组维度）：
-      week  → 星期几（0=周一…6=周日，7 格）
-      month → 月份 1–12（跨年同名月份合并，12 格）
-      day   → 几号 1–31（跨月同号合并，31 格）
-    行级口径与 entity_hour_dist / entities_hours_agg 完全一致：
-      - 逐小时精确拆分（跨小时/跨天按真实时间切段，各段归其自然时刻的维度格+小时）
-      - 运行中设备（on_time 非空 off_time 空）end=当前时间
-      - 用电按各小时实际秒数占比均摊整段（方案 A）；无来源实体能源为 None
-      - count（开启次数）按开机时刻所在的 维度格+小时 归属
-    hours 固定输出 0-23 全部 24 项（无数据为 0），便于前端 N×24 网格直接渲染。
-    group=1 → 每个维度格另含 devices[]（按实体分组的 totals/hours）
-    返回：{entity_ids, range, dim, group, totals,
-           cells: [{index, label, totals, hours:[{hour,count,duration_hour,energy_kwh}], devices?}]}
-    """
-    if now_dt is None:
-        now_dt = datetime.now()
-    dim = (dim or "week").strip().lower()
-    if dim not in ("week", "month", "day"):
-        raise ValueError("dim 需为 week|month|day")
-    eids = [x.strip() for x in (entity_ids or []) if (x or "").strip()]
-    want_group = bool(group)
-
-    if dim == "week":
-        size = 7
-        labels = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
-    elif dim == "month":
-        size = 12
-        labels = tuple(f"{i}月" for i in range(1, 13))
-    else:
-        size = 31
-        labels = tuple(f"{i}号" for i in range(1, 32))
-
-    def _dim_index(dt_obj) -> int:
-        if dim == "week":
-            return dt_obj.weekday()
-        if dim == "month":
-            return dt_obj.month - 1
-        return dt_obj.day - 1
-
-    rows = _fetch_usage_rows(db_path, eids, start, end, date, month, year)
-    ent_name: dict[str, str] = {}
-
-    def _blank():
-        return {"cnt": [0] * 24, "dur": [0.0] * 24, "ene": [0.0] * 24, "src": False}
-
-    grid = [_blank() for _ in range(size)]
-    per: dict[str, list] = {}   # eid → [size 个 blank]
-    all_src = False
-
-    for r in rows:
-        eid = (r["entity_id"] or "").strip()
-        if not eid:
-            continue
-        ent_name.setdefault(eid, (r["name"] or "").strip() or eid)
-        on_dt = _parse_dt(r["on_time"] or "")
-        if on_dt is None:
-            continue
-        use = _row_running_usage(r, now_dt)
-        if use is None:
-            continue
-        if use["has_ene"]:
-            all_src = True
-
-        idx = _dim_index(on_dt)
-        gb = grid[idx]
-        if use["has_ene"]:
-            gb["src"] = True
-        gb["cnt"][on_dt.hour] += 1
-
-        pb = None
-        if want_group:
-            plist = per.setdefault(eid, [_blank() for _ in range(size)])
-            pb = plist[idx]
-            if use["has_ene"]:
-                pb["src"] = True
-            pb["cnt"][on_dt.hour] += 1
-
-        dur_total = use["dur_s"]
-        cur = on_dt
-        while cur < use["end_dt"]:
-            h = cur.hour
-            hour_end = (cur.replace(minute=0, second=0, microsecond=0)
-                        + timedelta(hours=1))
-            if hour_end > use["end_dt"]:
-                hour_end = use["end_dt"]
-            seg = (hour_end - cur).total_seconds()
-            if seg > 0:
-                gi = _dim_index(cur)   # 跨天/跨月段归其自然时刻的维度格
-                gb2 = grid[gi]
-                gb2["dur"][h] += seg
-                if use["has_ene"] and dur_total > 0:
-                    gb2["ene"][h] += use["ene"] * (seg / dur_total)
-                if want_group and pb is not None:
-                    pb2 = per[eid][gi]
-                    pb2["dur"][h] += seg
-                    if use["has_ene"] and dur_total > 0:
-                        pb2["ene"][h] += use["ene"] * (seg / dur_total)
-            cur = hour_end
-
-    def _hours_grid(b):
-        # 固定输出 0-23 全部 24 项（无数据为 0），便于 N×24 网格渲染
-        return [{
-            "hour": h, "count": b["cnt"][h],
-            "duration_hour": round(b["dur"][h] / 3600.0, 2),
-            "energy_kwh": round(b["ene"][h], 4) if b["src"] else None,
-        } for h in range(24)]
-
-    def _totals_of(b):
-        return {
-            "count": sum(b["cnt"]),
-            "duration_hour": round(sum(b["dur"]) / 3600.0, 2),
-            "energy_kwh": round(sum(b["ene"]), 4) if b["src"] else None,
-        }
-
-    cells = []
-    for i in range(size):
-        b = grid[i]
-        item = {
-            "index": i,
-            "label": labels[i],
-            "totals": _totals_of(b),
-            "hours": _hours_grid(b),
-        }
-        if want_group:
-            devices = []
-            for eid in sorted(per, key=lambda x: (ent_name.get(x, x) or "")):
-                pb = per[eid][i]
-                devices.append({
-                    "entity_id": eid,
-                    "name": ent_name.get(eid, eid),
-                    "totals": _totals_of(pb),
-                    "hours": _hours_grid(pb),
-                })
-            item["devices"] = devices
-        cells.append(item)
-
-    t_cnt = sum(sum(m["cnt"]) for m in grid)
-    t_dur = sum(sum(m["dur"]) for m in grid)
-    t_ene = sum(sum(m["ene"]) for m in grid)
-    _c, _p, label = _usage_range_params(eids, start, end, date, month, year)
-    return {
-        "entity_ids": eids or None,
-        "range": label or None,
-        "dim": dim,
-        "group": 1 if want_group else 0,
-        "totals": {
-            "count": t_cnt,
-            "duration_hour": round(t_dur / 3600.0, 2),
-            "energy_kwh": round(t_ene, 4) if all_src else None,
-        },
-        "cells": cells,
-    }
-
-
-def compute_entities_weekday_hours_sync(db_path, entity_ids=None,
-                                        start="", end="", date="", month="",
-                                        year="", group=0,
-                                        now_dt=None) -> dict:
-    """「星期几 × 24 小时」聚合（compute_entities_grid_hours_sync 的 week 维度包装）。
-
-    返回结构保持 v3.6.2 兼容：weekdays[{weekday, weekday_name, totals, hours, devices?}]
-    """
-    data = compute_entities_grid_hours_sync(
-        db_path, entity_ids, dim="week", start=start, end=end, date=date,
-        month=month, year=year, group=group, now_dt=now_dt,
-    )
-    weekdays = []
-    for cell in data["cells"]:
-        item = {
-            "weekday": cell["index"],
-            "weekday_name": cell["label"],
-            "totals": cell["totals"],
-            "hours": cell["hours"],
-        }
-        if "devices" in cell:
-            item["devices"] = cell["devices"]
-        weekdays.append(item)
-    return {
-        "entity_ids": data["entity_ids"],
-        "range": data["range"],
-        "group": data["group"],
-        "totals": data["totals"],
-        "weekdays": weekdays,
-    }
 
 
 _LOGIN_HTML = """<!DOCTYPE html>
@@ -2671,86 +377,6 @@ body{background:#1a1a2e;color:#eaeaea;font-family:-apple-system,sans-serif;displ
 </body></html>"""
 
 
-class _BaseDBView(HomeAssistantView):
-    """所有 API 视图的公共基类，封装线程池数据库操作。"""
-
-    requires_auth = False  # 外部 UI 跨域免鉴权
-    cors_allowed = True    # 允许跨域
-
-    def __init__(self, db_path: str) -> None:
-        self._db_path = db_path
-
-    async def _exec_in_executor(self, hass: HomeAssistant, func, *args):
-        """将阻塞函数提交到 HA 线程池执行。"""
-        return await hass.async_add_executor_job(func, *args)
-
-    def _check_api_enabled(self, request: web.Request) -> web.Response | None:
-        """检查 API 访问开关 + API Key。开关关闭或无有效 Key 返回 403 JSON（带 body，前端可解析）。"""
-        hass: HomeAssistant = request.app["hass"]
-        if not hass.data.get(DOMAIN, {}).get("api_enabled", True):
-            return web.json_response({"success": False, "error": "API 访问未启用"}, status=403)
-        # 检查 API Key
-        key = request.query.get("key", "") or request.headers.get("Authorization", "").replace("Bearer ", "")
-        if not key:
-            return web.json_response({"success": False, "error": "缺少 API Key 参数"}, status=403)
-        def _verify():
-            conn = sqlite3.connect(self._db_path)
-            try:
-                # 确保表存在
-                conn.execute(
-                    f"CREATE TABLE IF NOT EXISTS {TABLE_API_KEYS} ("
-                    "id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE,"
-                    "name TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,"
-                    "created_at TEXT NOT NULL DEFAULT '')"
-                )
-                conn.execute(
-                    f"CREATE TABLE IF NOT EXISTS {TABLE_API_SETTINGS} ("
-                    "skey TEXT PRIMARY KEY, svalue TEXT NOT NULL DEFAULT '')"
-                )
-                conn.execute(
-                    f"INSERT OR IGNORE INTO {TABLE_API_SETTINGS} (skey, svalue) VALUES ('admin_password', 'admin')"
-                )
-                conn.commit()
-                row = conn.execute(
-                    f"SELECT id FROM {TABLE_API_KEYS} WHERE key = ? AND enabled = 1", (key,)
-                ).fetchone()
-                return row is not None
-            except Exception:
-                return False
-            finally:
-                conn.close()
-        if not _verify():
-            return web.json_response({"success": False, "error": "API Key 无效或已禁用"}, status=403)
-        return None
-
-    @staticmethod
-    def _check_master_switch(hass: HomeAssistant) -> web.Response | None:
-        """仅检查主开关（不含 Key），用于 db_viewer 等管理页面。"""
-        if not hass.data.get(DOMAIN, {}).get("api_enabled", True):
-            return web.json_response({"success": False, "error": "API 访问未启用"}, status=403)
-        return None
-
-    @staticmethod
-    def _check_db_viewer_enabled(hass: HomeAssistant) -> web.Response | None:
-        """检查数据库浏览器访问开关，关闭时返回 403 JSON。"""
-        if not hass.data.get(DOMAIN, {}).get("db_viewer_enabled", True):
-            return web.json_response({"success": False, "error": "数据库浏览器访问未启用"}, status=403)
-        return None
-
-    @staticmethod
-    def _check_db_edit_enabled(hass: HomeAssistant) -> web.Response | None:
-        """检查数据库修改开关，关闭时返回 403 JSON。"""
-        if not hass.data.get(DOMAIN, {}).get("db_edit_enabled", True):
-            return web.json_response({"success": False, "error": "数据库修改未启用"}, status=403)
-        return None
-
-    @staticmethod
-    def _check_push_control_enabled(hass: HomeAssistant) -> web.Response | None:
-        """检查「实体网络控制」总开关（默认关闭），关闭时返回 403 JSON。"""
-        if not hass.data.get(DOMAIN, {}).get("push_control_enabled", False):
-            return web.json_response(
-                {"success": False, "error": "「实体网络控制」总开关未开启"}, status=403)
-        return None
 
 
 # ========================================================================== #
@@ -2766,7 +392,7 @@ class EntityConfigListView(_BaseDBView):
         db_path = self._db_path
 
         def _query() -> list[dict]:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.execute(
@@ -2807,7 +433,7 @@ class EntityConfigListView(_BaseDBView):
         """为每个实体查询其在数据库中的最新数据时间。"""
         if not rows:
             return
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             for row in rows:
@@ -2845,8 +471,8 @@ class EntityConfigListView(_BaseDBView):
                             ).fetchone()
                             if r and r["last_time"]:
                                 row["last_data_time"] = r["last_time"]
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("http_api.py:2853 忽略异常: %s", exc)
         finally:
             conn.close()
 
@@ -2891,7 +517,7 @@ class EntityConfigView(_BaseDBView):
         now = _get_local_iso(tz)
 
         def _upsert() -> None:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 # 检查是否已存在，保护 attr_type/collect_mode 不被覆盖
                 row = conn.execute(
@@ -2972,7 +598,7 @@ class EntityConfigView(_BaseDBView):
         now = _get_local_iso(tz)
 
         def _disable() -> None:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(
                     f"UPDATE {TABLE_ENTITY_CONFIGS} SET enabled = 0, updated_at = ? "
@@ -3015,293 +641,24 @@ _BUCKET_EXPRS = {
 }
 
 
-def _is_internal_table(name: str) -> bool:
-    """判断是否为内部/配置表（构造器目录与编译均须排除）。"""
-    if not name:
-        return True
-    low = name.lower()
-    if low.startswith("sqlite_") or low.startswith("_sqlite_"):
-        return True
-    if low.endswith("_configs") or low.endswith("_type_defs"):
-        return True
-    return name in _INTERNAL_TABLES
 
 
-def _sql_literal(value) -> str:
-    """把 Python 值格式化为安全的 SQL 字面量（用于固定条件值，非用户输入拼接）。"""
-    if value is None:
-        return "NULL"
-    if isinstance(value, bool):
-        return "1" if value else "0"
-    if isinstance(value, (int, float)):
-        return repr(value)
-    text = str(value)
-    return "'" + text.replace("'", "''") + "'"
 
 
-def _builder_catalog(db_path: str) -> list[dict]:
-    """返回可查询表目录（分组），供前端查询构造器选表。"""
-    conn = sqlite3.connect(db_path)
-    try:
-        rows = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-        ).fetchall()
-        names = [r[0] for r in rows]
-        groups = {
-            "env": {"key": "env", "label": "🌡️ 环境传感器", "tables": []},
-            "attr": {"key": "attr", "label": "📊 属性提取", "tables": []},
-            "device_history": {"key": "device_history", "label": "📡 设备历史", "tables": []},
-            "other": {"key": "other", "label": "🗂️ 其它/自定义数据", "tables": []},
-        }
-        for name in names:
-            if _is_internal_table(name):
-                continue
-            if name.startswith("env_"):
-                key = "env"
-            elif name.startswith("attr_"):
-                key = "attr"
-            elif name == TABLE_DEVICE_HISTORY:
-                key = "device_history"
-            else:
-                key = "other"
-            try:
-                cnt = conn.execute(
-                    f"SELECT COUNT(*) FROM [{name}]"
-                ).fetchone()[0]
-            except Exception:
-                cnt = 0
-            # 列信息（构造器选字段用）
-            try:
-                col_rows = conn.execute(f'PRAGMA table_info("{name}")').fetchall()
-                columns = [{"name": c[1], "type": c[2]} for c in col_rows]
-            except Exception:
-                columns = []
-            groups[key]["tables"].append({"name": name, "count": cnt, "columns": columns})
-        result = []
-        for g in groups.values():
-            if g["tables"]:
-                result.append(g)
-        return result
-    finally:
-        conn.close()
 
 
-def _table_columns(db_path: str, table: str) -> list[dict]:
-    """返回表的列信息 {name, type}。表不存在返回 []。"""
-    conn = sqlite3.connect(db_path)
-    try:
-        if _is_internal_table(table):
-            return []
-        rows = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
-        return [{"name": r[1], "type": r[2]} for r in rows]
-    except Exception:
-        return []
-    finally:
-        conn.close()
 
 
-def _is_named_param(value) -> str | None:
-    """若 value 是命名占位符(:xxx)则返回 xxx，否则返回 None。"""
-    if isinstance(value, str):
-        m = re.fullmatch(r"[:@$]([A-Za-z_][A-Za-z0-9_]*)", value.strip())
-        if m:
-            return m.group(1)
-    return None
 
 
-def _coerce_param_value(param_type: str, raw_value) -> str:
-    """按参数类型规范化运行时传入的 URL 值。
-
-    对 'list' 类型（IN 条件）把逗号分隔值转成 JSON 数组文本供 json_each 展开。
-    """
-    raw = "" if raw_value is None else str(raw_value)
-    if param_type == "list":
-        if raw == "":
-            return "[]"
-        if raw.strip().startswith("["):
-            return raw
-        parts = [p.strip() for p in raw.split(",") if p.strip()]
-        try:
-            return json.dumps(parts, ensure_ascii=False)
-        except Exception:
-            return "[]"
-    return raw
 
 
-def _compile_condition(field: str, op: str, value) -> str:
-    """把单个条件编译成 SQL 片段。
-
-    value 若为以 ':' 开头的命名占位符（如 :entity_id）则保留占位符（运行时由 URL 绑定）；
-    否则视为固定字面量，内部转义后内嵌。
-    """
-    op = (op or "eq").lower()
-    qfield = f'"{field}"'
-    if op in ("null", "is_null"):
-        return f"{qfield} IS NULL"
-    if op in ("notnull", "is_not_null"):
-        return f"{qfield} IS NOT NULL"
-    if op in ("eq", "neq", "gt", "lt", "gte", "lte"):
-        if _is_named_param(value):
-            placeholder = ":" + _is_named_param(value)
-        else:
-            placeholder = _sql_literal(value)
-        op_sql = {"eq": "=", "neq": "!=", "gt": ">", "lt": "<", "gte": ">=", "lte": "<="}[op]
-        return f"{qfield} {op_sql} {placeholder}"
-    if op in ("like", "not_like"):
-        if _is_named_param(value):
-            placeholder = ":" + _is_named_param(value)
-        else:
-            placeholder = _sql_literal(value)
-        sql_op = "LIKE" if op == "like" else "NOT LIKE"
-        return f"{qfield} {sql_op} {placeholder}"
-    if op == "in":
-        # 命名参数：运行时绑定逗号分隔/JSON 数组，用 json_each 展开为行
-        np = _is_named_param(value)
-        if np:
-            return f"{qfield} IN (SELECT value FROM json_each(:{np}))"
-        items = value if isinstance(value, (list, tuple)) else str(value).split(",")
-        parts = []
-        for it in items:
-            it = str(it).strip()
-            parts.append(_sql_literal(it))
-        if not parts:
-            raise ValueError("IN 条件值不能为空")
-        return f"{qfield} IN ({', '.join(parts)})"
-    if op == "between":
-        if not isinstance(value, (list, tuple)) or len(value) < 2:
-            raise ValueError("BETWEEN 条件需要两个值")
-        lo = str(value[0]).strip()
-        hi = str(value[1]).strip()
-        if lo.startswith(":") or hi.startswith(":"):
-            raise ValueError("BETWEEN 条件暂不支持命名参数，请使用固定值")
-        return f"{qfield} BETWEEN {_sql_literal(lo)} AND {_sql_literal(hi)}"
-    raise ValueError(f"不支持的条件运算符 '{op}'")
 
 
-def _compile_builder_query(query_def: dict, db_path: str, default_limit: int = 1000) -> str:
-    """把构造器提交的 query_def 编译为参数化 SELECT SQL（只读、白名单）。
-
-    返回的 SQL 使用 :name 占位符（供运行时 URL 绑定），无用户字符串直接拼接。
-    """
-    table = (query_def.get("table") or "").strip()
-    if not table:
-        raise ValueError("未指定数据表")
-    if _is_internal_table(table):
-        raise ValueError(f"表 '{table}' 为内部表，不允许通过查询构造器访问")
-
-    columns = {c["name"]: c["type"] for c in _table_columns(db_path, table)}
-    if not columns:
-        raise ValueError(f"数据表 '{table}' 不存在")
-
-    def _check_field(field: str) -> None:
-        if field not in columns:
-            raise ValueError(f"字段 '{field}' 不存在于表 '{table}'")
-
-    conditions = query_def.get("conditions") or []
-    where_sql = []
-    for cond in conditions:
-        field = (cond.get("field") or "").strip()
-        if not field:
-            continue
-        _check_field(field)
-        where_sql.append(_compile_condition(field, cond.get("op"), cond.get("value")))
-    where_clause = (" WHERE " + " AND ".join(where_sql)) if where_sql else ""
-
-    try:
-        limit = int(query_def.get("limit") or default_limit)
-    except (TypeError, ValueError):
-        limit = default_limit
-    limit = max(1, min(limit, 2000))
-
-    mode = query_def.get("mode") or "detail"
-
-    if mode == "aggregate":
-        funcs = query_def.get("aggregate", {}).get("funcs") or []
-        if not funcs:
-            raise ValueError("聚合模式至少需要一个聚合函数")
-        bucket = (query_def.get("aggregate", {}).get("bucket") or "").strip().lower()
-        time_col = (query_def.get("aggregate", {}).get("timeColumn") or "datetime").strip()
-        if bucket and bucket not in _BUCKET_EXPRS:
-            raise ValueError(f"不支持的分桶粒度 '{bucket}'，可选: " + "/".join(_BUCKET_EXPRS.keys()))
-        if bucket:
-            _check_field(time_col)
-
-        sel_parts = []
-        group_parts = []
-        if bucket:
-            n = _BUCKET_EXPRS[bucket]
-            expr = f"substr([{time_col}],1,{n})"
-            sel_parts.append(f"{expr} AS bucket")
-            group_parts.append(expr)
-        for f in funcs:
-            col = (f.get("col") or "").strip()
-            fn = (f.get("fn") or "").strip().lower()
-            if not col or not fn:
-                raise ValueError("聚合函数缺少字段或函数名")
-            _check_field(col)
-            if fn not in _BUILDER_AGGS:
-                raise ValueError(f"不支持的聚合函数 '{fn}'，可选: " + "/".join(sorted(_BUILDER_AGGS)))
-            ctype = (columns.get(col) or "TEXT").upper()
-            if fn in ("avg", "sum") and "INT" not in ctype and "REAL" not in ctype and "NUM" not in ctype and "BOOL" not in ctype and ctype != "DOUBLE":
-                raise ValueError(f"字段 '{col}' 类型 {ctype} 不支持 {fn.upper()} 聚合，仅数值字段可用")
-            alias = (f.get("alias") or f"{fn}_{col}")
-            alias = re.sub(r"[^A-Za-z0-9_]", "_", alias) or "v"
-            sel_parts.append(f"{fn.upper()}([{col}]) AS [{alias}]")
-        # 排序
-        order = ""
-        order_by = query_def.get("orderBy") or []
-        for ob in order_by[:1]:
-            if (ob.get("field") or "").strip() == "bucket" and bucket:
-                direction = "ASC" if str(ob.get("dir", "ASC")).upper() != "DESC" else "DESC"
-                order = f" ORDER BY bucket {direction}"
-                break
-        if not order and bucket:
-            order = " ORDER BY bucket ASC"
-        group_sql = (f" GROUP BY {', '.join(group_parts)}") if group_parts else ""
-        return f"SELECT {', '.join(sel_parts)} FROM [{table}]{where_clause}{group_sql}{order}"
-    # detail 明细模式
-    fields = query_def.get("fields") or []
-    fields = [str(x).strip() for x in fields if str(x).strip()]
-    if not fields:
-        raise ValueError("明细模式至少选择一个字段")
-    for f in fields:
-        _check_field(f)
-    sel = ", ".join(f"[{f}]" for f in fields)
-    order = ""
-    order_by = query_def.get("orderBy") or []
-    if order_by:
-        parts = []
-        for ob in order_by[:2]:
-            field = (ob.get("field") or "").strip()
-            if not field:
-                continue
-            _check_field(field)
-            direction = "DESC" if str(ob.get("dir", "DESC")).upper() == "DESC" else "ASC"
-            parts.append(f"[{field}] {direction}")
-        if parts:
-            order = " ORDER BY " + ", ".join(parts)
-    return f"SELECT {sel} FROM [{table}]{where_clause}{order} LIMIT {limit}"
 
 
-def _collect_route_params(sql: str) -> list[str]:
-    """从 SQL 提取命名占位符（:name/@name/$name），去重保序。"""
-    tokens = re.findall(r"[:@$]([A-Za-z_][A-Za-z0-9_]*)", sql or "")
-    names = []
-    for t in tokens:
-        if t not in names:
-            names.append(t)
-    return names
 
 
-def _route_sql_limit_guard(sql: str, max_rows: int) -> str:
-    """若 SQL 顶层没有 LIMIT，则追加安全上限（仅用于防御性兜底）。"""
-    if not sql:
-        return sql
-    stripped = sql.rstrip().rstrip(";").strip()
-    tail_match = re.search(r"\bLIMIT\s+\d+\s*$", stripped, re.IGNORECASE)
-    if tail_match:
-        return stripped + ";"
-    return f"{stripped} LIMIT {max_rows};"
 
 
 # ========================================================================== #
@@ -3322,209 +679,16 @@ _CTRL_TYPE_MAP = {
 _AGG_WHITELIST = {"sum", "avg", "max", "min", "count"}
 
 
-def _bv2_columns(db_path: str, table: str) -> dict[str, str]:
-    if _is_internal_table(table):
-        raise ValueError(f"表 '{table}' 为内部表，不允许访问")
-    cols = {c["name"]: c["type"] for c in _table_columns(db_path, table)}
-    if not cols:
-        raise ValueError(f"数据表 '{table}' 不存在")
-    return cols
 
 
-def _bv2_check_field(cols: dict[str, str], field: str) -> str:
-    if not field or field not in cols:
-        raise ValueError(f"字段 '{field}' 不存在于当前数据表")
-    return field
 
 
-def _bv2_is_numeric_type(ctype: str) -> bool:
-    up = (ctype or "").upper()
-    return any(t in up for t in ("INT", "REAL", "NUM", "DOUBLE", "BOOL"))
 
 
-def _bv2_resolve(values: dict, param: str, default: str, required: bool) -> str | None:
-    """返回参数实际值（URL 传入 > 默认值）；None=应跳过；空且必填会由调用方报错。"""
-    if param:
-        raw = values.get(param)
-        if raw is not None and raw != "":
-            return str(raw)
-    if default not in (None, ""):
-        return str(default)
-    if required:
-        raise ValueError(f"缺少必填参数 '{param}'（未传且无默认值）")
-    return None
 
 
-def _bv2_build(qd: dict, db_path: str, values: dict, max_rows: int) -> dict:
-    """构造 rev2 查询的全部 SQL 与绑定参数。返回:
-        {main, binds, count_sql, aggs:[(label, sql)]}
-    只校验与生成，不执行。
-    """
-    table = str(qd.get("table") or "").strip()
-    if not table:
-        raise ValueError("未指定数据表")
-    cols = _bv2_columns(db_path, table)
-
-    # 输出列
-    select_def = qd.get("select")
-    if select_def:
-        sel_parts = [_bv2_check_field(cols, str(c)) for c in select_def if str(c).strip()]
-        if not sel_parts:
-            raise ValueError("输出字段列表为空")
-        sel_sql = ", ".join(f'[{c}]' for c in sel_parts)
-    else:
-        sel_sql = "*"
-
-    # 过滤
-    wheres: list[str] = []
-    binds: dict[str, str] = {}
-    bind_idx = 0
-
-    def _bind(raw_value: str) -> str:
-        nonlocal bind_idx
-        bind_idx += 1
-        pn = f"p{bind_idx}"
-        binds[pn] = raw_value
-        return f":{pn}"
-
-    for f in qd.get("filters") or []:
-        if not isinstance(f, dict):
-            continue
-        col = _bv2_check_field(cols, str(f.get("column") or ""))
-        qfield = f"[{col}]"
-        op = str(f.get("op") or "eq").strip().lower()
-        control = str(f.get("control") or "text").lower()
-        fixed = bool(f.get("fixed", False))
-        value = str(f.get("value") or "")
-
-        if op in ("null", "is_null", "empty"):
-            wheres.append(f"{qfield} IS NULL")
-            continue
-        if op in ("notnull", "is_not_null", "notempty"):
-            wheres.append(f"{qfield} IS NOT NULL")
-            continue
-
-        if fixed:
-            if op in ("in",):
-                items = [i.strip() for i in value.split(",") if i.strip()]
-                if not items:
-                    continue
-                wheres.append(f"{qfield} IN ({', '.join(_sql_literal(i) for i in items)})")
-                continue
-            if op == "between":
-                parts = [p.strip() for p in value.split(",") if p.strip()]
-                if len(parts) < 2:
-                    continue
-                wheres.append(f"{qfield} BETWEEN {_sql_literal(parts[0])} AND {_sql_literal(parts[1])}")
-                continue
-            if not value:
-                continue
-            if op in ("like", "not_like"):
-                sqlop = "LIKE" if op == "like" else "NOT LIKE"
-                wheres.append(f"{qfield} {sqlop} {_sql_literal(value)}")
-                continue
-            opr = {"eq": "=", "neq": "!=", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}.get(op)
-            if opr:
-                wheres.append(f"{qfield} {opr} {_sql_literal(value)}")
-            continue
-
-        # 动态传参
-        param = str(f.get("param") or "").strip()
-        if not param:
-            continue
-        if op == "between":
-            p1 = _bv2_resolve(values, param, str(f.get("default") or ""), bool(f.get("required")))
-            p2 = _bv2_resolve(
-                values,
-                str(f.get("param2") or param + "_to"),
-                str(f.get("default2") or ""),
-                bool(f.get("required")),
-            )
-            if p1 is None or p2 is None:
-                continue  # 非必填缺值 → 该区间条件自动跳过
-            b1, b2 = _bind(p1), _bind(p2)
-            wheres.append(f"{qfield} BETWEEN {b1} AND {b2}")
-            continue
-        raw_v = _bv2_resolve(values, param, str(f.get("default") or ""), bool(f.get("required")))
-        if raw_v is None:
-            continue
-        if op in ("like", "not_like"):
-            sqlop = "LIKE" if op == "like" else "NOT LIKE"
-            wheres.append(f"{qfield} {sqlop} {_bind(raw_v)}")
-            continue
-        if op == "in":
-            json_list = _coerce_param_value("list", raw_v)
-            wheres.append(f"{qfield} IN (SELECT value FROM json_each({_bind(json_list)}))")
-            continue
-        opr = {"eq": "=", "neq": "!=", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}.get(op)
-        if opr:
-            wheres.append(f"{qfield} {opr} {_bind(raw_v)}")
-    where_sql = (" WHERE " + " AND ".join(wheres)) if wheres else ""
-
-    # 排序
-    order_sql = ""
-    order_def = qd.get("order")
-    if isinstance(order_def, dict) and order_def.get("column"):
-        oc = _bv2_check_field(cols, str(order_def["column"]))
-        odir = "DESC" if str(order_def.get("dir", "ASC")).upper() == "DESC" else "ASC"
-        order_sql = f" ORDER BY [{oc}] {odir}"
-
-    # 上限
-    try:
-        limit = int(qd.get("limit") or max_rows)
-    except (TypeError, ValueError):
-        limit = max_rows
-    limit = max(1, min(limit, max_rows))
-
-    main = f"SELECT {sel_sql} FROM [{table}]{where_sql}{order_sql} LIMIT {limit}"
-
-    # 汇总
-    summary = qd.get("summary") or {}
-    count_sql = None
-    aggs: list[tuple[str, str]] = []
-    if summary.get("count"):
-        count_sql = f"SELECT COUNT(*) FROM [{table}]{where_sql}"
-    for a in summary.get("aggs") or []:
-        if not isinstance(a, dict):
-            continue
-        agg = str(a.get("agg") or "").lower()
-        col = str(a.get("column") or "")
-        if agg not in _AGG_WHITELIST:
-            continue
-        _bv2_check_field(cols, col)
-        if agg in ("sum", "avg") and not _bv2_is_numeric_type(cols[col]):
-            raise ValueError(f"字段 '{col}' 非数值列，不支持 {agg.upper()}")
-        label = re.sub(r"[^A-Za-z0-9_]", "_", f"{agg}_{col}") or "agg"
-        aggs.append((label, f"{agg.upper()}([{col}])"))
-    return {"main": main, "binds": binds, "count_sql": count_sql,
-            "aggs": aggs, "where": where_sql}
 
 
-def _bv2_execute(db_path: str, qd: dict, values: dict, max_rows: int = 2000) -> dict:
-    """编译并执行 rev2 构造定义（executor 内调用）。返回查询结果与汇总。"""
-    plan = _bv2_build(qd, db_path, values, max_rows=max_rows)
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.row_factory = sqlite3.Row
-        cursor = conn.execute(plan["main"], plan["binds"])
-        rows = cursor.fetchall()
-        columns = [d[0] for d in cursor.description] if cursor.description else []
-        count = None
-        agg_vals = {}
-        if plan["count_sql"]:
-            cnt = conn.execute(plan["count_sql"], plan["binds"]).fetchone()
-            count = cnt[0] if cnt else 0
-        for label, agg_sql in plan["aggs"]:
-            sql = f"SELECT {agg_sql} AS v FROM [{qd['table']}]{plan['where']}"
-            row = conn.execute(sql, plan["binds"]).fetchone()
-            agg_vals[label] = row["v"] if row is not None else None
-        return {
-            "sql": plan["main"], "columns": columns,
-            "rows": [dict(r) for r in rows], "count": count,
-            "aggs": agg_vals,
-        }
-    finally:
-        conn.close()
 
 
 _BV2_OPS = {
@@ -3534,83 +698,8 @@ _BV2_OPS = {
 }
 
 
-def _bv2_validate(qd: dict, db_path: str) -> None:
-    """保存前严格校验 v2 定义（表/列/操作符/聚合白名单），不解析参数。"""
-    table = str(qd.get("table") or "").strip()
-    if not table:
-        raise ValueError("未指定数据表")
-    cols = _bv2_columns(db_path, table)
-    for c in (qd.get("select") or []):
-        if str(c).strip():
-            _bv2_check_field(cols, str(c))
-    for f in qd.get("filters") or []:
-        if not isinstance(f, dict):
-            raise ValueError("过滤条件格式错误")
-        col = str(f.get("column") or "").strip()
-        if not col:
-            raise ValueError("过滤条件缺少字段")
-        _bv2_check_field(cols, col)
-        op = str(f.get("op") or "eq").lower()
-        if op not in _BV2_OPS:
-            raise ValueError(f"字段 '{col}' 使用了不支持的操作符 '{op}'")
-        fixed = bool(f.get("fixed", False))
-        if not fixed:
-            param = str(f.get("param") or "").strip()
-            if not param or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", param):
-                raise ValueError(f"字段 '{col}' 的动态参数名非法")
-            p2 = str(f.get("param2") or param + "_to").strip()
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", p2):
-                raise ValueError(f"字段 '{col}' 的区间止参数名非法")
-    order_def = qd.get("order")
-    if isinstance(order_def, dict) and order_def.get("column"):
-        _bv2_check_field(cols, str(order_def["column"]))
-    for a in (qd.get("summary") or {}).get("aggs") or []:
-        if not isinstance(a, dict):
-            continue
-        agg = str(a.get("agg") or "").lower()
-        col = str(a.get("column") or "").strip()
-        if not col or not agg:
-            raise ValueError("汇总指标缺少字段或聚合方式")
-        if agg not in _AGG_WHITELIST:
-            raise ValueError(f"不支持的聚合方式 '{agg}'")
-        _bv2_check_field(cols, col)
-        if agg in ("sum", "avg") and not _bv2_is_numeric_type(cols[col]):
-            raise ValueError(f"字段 '{col}' 非数值列，不支持 {agg.upper()}")
 
 
-def _bv2_param_schema(qd: dict) -> list[dict]:
-    """从 filters 汇总调用参数描述（供 API 地址生成器渲染与运行时默认值）。"""
-    out: list[dict] = []
-    for f in qd.get("filters") or []:
-        if not isinstance(f, dict) or f.get("fixed"):
-            continue
-        param = str(f.get("param") or "").strip()
-        if not param:
-            continue
-        op = str(f.get("op") or "").lower()
-        ctype = _CTRL_TYPE_MAP.get(str(f.get("control") or "text"), "text")
-        desc = str(f.get("desc") or "")
-        column = str(f.get("column") or "")
-        if op == "between":
-            out.append({
-                "name": param,
-                "type": ctype, "default": str(f.get("default") or ""),
-                "required": 1 if f.get("required") else 0,
-                "desc": (desc or column) + " 起",
-            })
-            out.append({
-                "name": str(f.get("param2") or param + "_to"),
-                "type": ctype, "default": str(f.get("default2") or ""),
-                "required": 1 if f.get("required") else 0,
-                "desc": (desc or column) + " 止",
-            })
-            continue
-        out.append({
-            "name": param, "type": ctype, "default": str(f.get("default") or ""),
-            "required": 1 if f.get("required") else 0,
-            "desc": (desc or column) + (f" [{op}]" if op not in ("eq",) else ""),
-        })
-    return out
 
 
 # ========================================================================== #
@@ -3636,7 +725,7 @@ class CustomRoutesListView(_BaseDBView):
         is_session = bool(session_token and session_token == _make_auth_token(db_path))
 
         def _query() -> list[dict]:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.execute(
@@ -3720,7 +809,7 @@ class CustomRoutesView(_BaseDBView):
             now = _get_local_iso(tz)
 
             def _toggle() -> None:
-                conn = sqlite3.connect(db_path)
+                conn = sqlite3.connect(db_path, timeout=30)
                 try:
                     cur = conn.execute(
                         f"UPDATE {TABLE_CUSTOM_ROUTES} SET enabled = ?, updated_at = ? WHERE route_path = ?",
@@ -3809,7 +898,7 @@ class CustomRoutesView(_BaseDBView):
         now = _get_local_iso(tz)
 
         def _upsert() -> None:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(
                     f"""
@@ -3862,7 +951,7 @@ class CustomRoutesView(_BaseDBView):
             return self.json({"success": False, "error": "route_path 不能为空"}, status_code=400)
 
         def _del() -> int:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 cur = conn.execute(
                     f"DELETE FROM {TABLE_CUSTOM_ROUTES} WHERE route_path = ?",
@@ -3913,7 +1002,7 @@ class DynamicRouterView(_BaseDBView):
         db_path = self._db_path
 
         def _lookup_sql() -> dict | None:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.execute(
@@ -4042,7 +1131,7 @@ class DynamicRouterView(_BaseDBView):
             ]
 
         def _execute_sql() -> list[dict]:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.execute(sql_statement, bind_params)
@@ -4183,7 +1272,7 @@ class RoutesTestView(_BaseDBView):
                 bind_params = []
 
             def _run() -> dict:
-                conn = sqlite3.connect(db_path)
+                conn = sqlite3.connect(db_path, timeout=30)
                 try:
                     conn.row_factory = sqlite3.Row
                     cursor = conn.execute(sql, bind_params)
@@ -4322,7 +1411,7 @@ class CreateTableView(_BaseDBView):
             return self.json({"success": False, "error": str(exc)}, status_code=400)
 
         def _create() -> None:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 exists = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name = ?", (table,)
@@ -4629,7 +1718,7 @@ class QueryView(_BaseDBView):
         detail = params["detail"]
         limit = params["limit"] or 1000
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
 
@@ -4792,7 +1881,7 @@ class QueryView(_BaseDBView):
         elif has_power == "0":
             having = " HAVING COALESCE(MAX(ec.power_entity), '') = ''"
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
@@ -5275,7 +2364,7 @@ class QueryView(_BaseDBView):
         )
         order_sql = f"de.date {order.upper()}, de.entity_id ASC"
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             total = conn.execute(f"SELECT COUNT(*) {base_sql}", params).fetchone()[0]
@@ -5329,7 +2418,7 @@ class QueryView(_BaseDBView):
         start = params["start"]
         end = params["end"]
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row   # 汇总结果按字段名取值（避免 tuple 索引报错）
         try:
             conditions = []
@@ -5415,7 +2504,7 @@ class QueryView(_BaseDBView):
         conditions, sql_params, pattern = self._build_device_user_where(params, "", "none")
         where_clause = " AND ".join(conditions) if conditions else "1=1"
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             rows = conn.execute(
                 f"SELECT user, "
@@ -5463,7 +2552,7 @@ class QueryView(_BaseDBView):
         sql_params.append(pattern)
         where_clause = " AND ".join(conditions)
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -5498,7 +2587,7 @@ class QueryView(_BaseDBView):
         conditions, sql_params, pattern = self._build_device_user_where(params, user_name, "both")
         where_clause = " AND ".join(conditions) if conditions else "1=1"
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -5546,7 +2635,7 @@ class QueryView(_BaseDBView):
         sql_params.append(pattern)
         where_clause = " AND ".join(conditions)
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -5578,7 +2667,7 @@ class QueryView(_BaseDBView):
         sql_params.append(pattern)
         where_clause = " AND ".join(conditions)
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -5635,7 +2724,7 @@ class QueryView(_BaseDBView):
         if room:
             conds.append("room = ?")
             cond_params.append(room)
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -5693,7 +2782,7 @@ class QueryView(_BaseDBView):
         if room:
             conds.append("room = ?")
             cond_params.append(room)
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -5749,7 +2838,7 @@ class QueryView(_BaseDBView):
         if room:
             conds.append("room = ?")
             cond_params.append(room)
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
@@ -5822,7 +2911,7 @@ class QueryView(_BaseDBView):
             datetime_conditions.append("datetime LIKE ?")
             datetime_params.append(f"{year}-%")
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
 
@@ -5884,7 +2973,7 @@ class QueryView(_BaseDBView):
         if invalid:
             raise ValueError(f"无效的 metric: {', '.join(invalid)}，可选: {', '.join(VALID_METRICS)}")
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             conditions = []
@@ -5921,7 +3010,7 @@ class QueryView(_BaseDBView):
         category = params["category"]
         room = params["room"]
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             sql = (
@@ -6030,7 +3119,7 @@ class QueryView(_BaseDBView):
         used_tables: list[str] = []
         skipped_tables: list[str] = []
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             for _label, table in targets:
                 if not self._sqlite_table_exists(conn, table):
@@ -6124,7 +3213,7 @@ class QueryView(_BaseDBView):
 
         date_field = request.query.get("date_field", "").strip()
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             # 如果未指定 date_field，则自动检测
             if not date_field:
@@ -6275,7 +3364,7 @@ class QueryView(_BaseDBView):
 
         pattern = f"{month}-%"
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             # 按类别收集 (表名, 日期字段) 列表
             tables_to_query: list[tuple[str, str]] = []
@@ -6368,7 +3457,7 @@ class QueryView(_BaseDBView):
 
         pattern = f"{month}-%"
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             # 按类别收集 (表名, 日期字段) 列表
             tables_to_query: list[tuple[str, str]] = []
@@ -6446,7 +3535,7 @@ class QueryView(_BaseDBView):
 
         date_field = request.query.get("date_field", "").strip()
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             # 自动检测 date_field
@@ -6544,7 +3633,7 @@ class QueryView(_BaseDBView):
 
         date_field = request.query.get("date_field", "").strip()
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             # 自动检测 date_field
@@ -6629,7 +3718,7 @@ class QueryView(_BaseDBView):
 
         date_field = request.query.get("date_field", "").strip()
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             # 自动检测 date_field
@@ -6729,7 +3818,7 @@ class QueryView(_BaseDBView):
         else:
             raise ValueError(f"未知的排行榜类型: {query_type}")
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             cursor = conn.execute(
@@ -7124,7 +4213,7 @@ class QueryView(_BaseDBView):
         if invalid:
             raise ValueError(f"category 参数无效: {', '.join(invalid)}，可选: device, environment, attribute")
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             summaries = self._aggregate_room_by_period(
@@ -7164,7 +4253,7 @@ class QueryView(_BaseDBView):
         if invalid:
             raise ValueError(f"category 参数无效: {', '.join(invalid)}，可选: device, environment, attribute")
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             summaries = self._aggregate_room_by_period(
@@ -7204,7 +4293,7 @@ class QueryView(_BaseDBView):
         if invalid:
             raise ValueError(f"category 参数无效: {', '.join(invalid)}，可选: device, environment, attribute")
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             summaries = self._aggregate_room_by_period(
@@ -7231,8 +4320,8 @@ class QueryView(_BaseDBView):
                 col_names = self._get_table_columns(conn, TABLE_DEVICE_HISTORY)
                 if "on_time" in col_names:
                     return (TABLE_DEVICE_HISTORY, "on_time")
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("http_api.py:7239 忽略异常: %s", exc)
         elif date_field == "datetime":
             # 需要确定具体的环境/属性表
             cursor = conn.execute(
@@ -7247,15 +4336,15 @@ class QueryView(_BaseDBView):
                     try:
                         conn.execute(f"SELECT 1 FROM {tbl} LIMIT 1")
                         return (tbl, "datetime")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("http_api.py:7255 忽略异常: %s", exc)
                 elif category == CATEGORY_ATTRIBUTE and attr_type:
                     tbl = get_attr_table_name(attr_type)
                     try:
                         conn.execute(f"SELECT 1 FROM {tbl} LIMIT 1")
                         return (tbl, "datetime")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("http_api.py:7262 忽略异常: %s", exc)
             return (None, None)
         else:
             # 自定义 date_field，尝试所有表
@@ -7384,7 +4473,7 @@ class QueryView(_BaseDBView):
         # 支持逗号分隔的多类型
         attr_types = [a.strip() for a in attr_type_raw.split(",") if a.strip()]
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
 
@@ -7504,7 +4593,7 @@ class QueryView(_BaseDBView):
         attr_type = attr_type_raw.strip()
         tbl = get_attr_table_name(attr_type)
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
 
@@ -7594,7 +4683,7 @@ class QueryView(_BaseDBView):
         # 支持逗号分隔的多类型
         attr_types = [a.strip() for a in attr_type_raw.split(",") if a.strip()]
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             results: dict = {}
@@ -7628,7 +4717,7 @@ class QueryView(_BaseDBView):
             raise ValueError("attr_latest 需要 attr_type 参数")
 
         tbl = get_attr_table_name(attr_type)
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             table_info = conn.execute(f"PRAGMA table_info({tbl})").fetchall()
@@ -7671,7 +4760,7 @@ class QueryView(_BaseDBView):
         if not date:
             raise ValueError("rooms_daily 需要 date 参数（YYYY-MM-DD 格式）")
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         pattern = f"{date}%"
         try:
             conn.row_factory = sqlite3.Row
@@ -7865,7 +4954,7 @@ class QueryView(_BaseDBView):
             limit = 500
 
         pattern = f"{date}%"
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
 
         try:
             conn.row_factory = sqlite3.Row
@@ -7941,7 +5030,7 @@ class QueryView(_BaseDBView):
         if not vacuum_id:
             raise ValueError("vacuum_history 需要 vacuum_id 参数")
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
 
@@ -8012,7 +5101,7 @@ class QueryView(_BaseDBView):
 
         debug = request.query.get("debug", "").strip().lower() in ("true", "1", "yes")
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
 
@@ -8066,8 +5155,8 @@ class QueryView(_BaseDBView):
                     billing_row = cursor.fetchone()
                     if billing_row:
                         billing_latest = dict(billing_row)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("http_api.py:8074 忽略异常: %s", exc)
 
             # 如果找到了有计费标准的记录，用它覆盖计费标准相关字段
             billing_source = billing_latest if billing_latest else latest
@@ -8083,8 +5172,8 @@ class QueryView(_BaseDBView):
                     iso = dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
                     last_changed = iso
                     last_updated = iso
-                except (ValueError, TypeError):
-                    pass
+                except (ValueError, TypeError) as exc:
+                    _LOGGER.debug("http_api.py:8091 忽略异常: %s", exc)
 
             # ---- 4. 构建 daylist ----
             daylist = []
@@ -8100,8 +5189,8 @@ class QueryView(_BaseDBView):
                 cursor = conn.execute(day_sql, day_params)
                 for row in cursor.fetchall():
                     daylist.append(dict(row))
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("http_api.py:8108 忽略异常: %s", exc)
 
             # ---- 5. 构建 monthlist ----
             monthlist = []
@@ -8192,8 +5281,8 @@ class QueryView(_BaseDBView):
                             billing_val = extra_json_data["计费标准"]
                             if isinstance(billing_val, dict):
                                 billing_standard = billing_val
-                    except (json.JSONDecodeError, TypeError):
-                        pass
+                    except (json.JSONDecodeError, TypeError) as exc:
+                        _LOGGER.debug("http_api.py:8200 忽略异常: %s", exc)
 
             # 如果最新行无计费标准，查找有 extra_json 计费标准数据的最新记录
             if not billing_standard:
@@ -8215,10 +5304,10 @@ class QueryView(_BaseDBView):
                                     billing_val = extra_json_data["计费标准"]
                                     if isinstance(billing_val, dict):
                                         billing_standard = billing_val
-                            except (json.JSONDecodeError, TypeError):
-                                pass
-                except Exception:
-                    pass
+                            except (json.JSONDecodeError, TypeError) as exc:
+                                _LOGGER.debug("http_api.py:8223 忽略异常: %s", exc)
+                except Exception as exc:
+                    _LOGGER.debug("http_api.py:8225 忽略异常: %s", exc)
 
             # ---- 8. 构建返回结果（直接返回扁平 attributes，不嵌套 state/attributes） ----
             result = {
@@ -8264,8 +5353,8 @@ class QueryView(_BaseDBView):
                 if extra_json_val:
                     try:
                         extra_json_parsed = list(json.loads(extra_json_val).keys()) if extra_json_val else None
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("http_api.py:8272 忽略异常: %s", exc)
                 result["_debug"] = {
                     "day_table": day_table,
                     "day_columns": day_columns,
@@ -8460,7 +5549,7 @@ class QueryView(_BaseDBView):
             offset = 0
         order_by = request.query.get("order_by", "").strip()
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             where_clauses: list[str] = []
@@ -8515,7 +5604,7 @@ class QueryView(_BaseDBView):
         if not name:
             raise ValueError("health_latest 需要 name 参数")
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             row = conn.execute(
@@ -8558,7 +5647,7 @@ class QueryView(_BaseDBView):
             raise ValueError("printer_* 查询需要 stats_entity 参数（打印机统计数据实体）")
 
         # 根据统计实体定位打印机名称 name
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             row = conn.execute(
                 f"SELECT name FROM {TABLE_PRINTER_CONFIGS} WHERE stats_entity = ?",
@@ -8616,7 +5705,7 @@ class QueryView(_BaseDBView):
         except ValueError:
             limit = 200
 
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             # 1) 指定日期（entity_id 可选过滤）
@@ -8751,7 +5840,7 @@ class DBViewerDataView(_BaseDBView):
         per_page = 100
 
         def _query() -> dict:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
 
@@ -8942,7 +6031,7 @@ class DBViewerUpdateView(_BaseDBView):
             value = '[]'
 
         def _update() -> None:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             local_log = _log_local()
             try:
                 # 安全校验：表名必须在 sqlite_master 中
@@ -9029,7 +6118,7 @@ class DBViewerUpdateView(_BaseDBView):
                 return self.json({"success": False, "error": "row_ids 为空"}, status_code=400)
 
             def _batch_delete() -> int:
-                conn = sqlite3.connect(db_path)
+                conn = sqlite3.connect(db_path, timeout=30)
                 local_log = _log_local()
                 deleted = 0
                 try:
@@ -9080,7 +6169,7 @@ class DBViewerUpdateView(_BaseDBView):
             return self.json({"success": False, "error": "缺少 row_id 参数"}, status_code=400)
 
         def _delete() -> None:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             local_log = _log_local()
             try:
                 tables = [r[0] for r in conn.execute(
@@ -9163,7 +6252,7 @@ class DBViewerSQLView(_BaseDBView):
             page_size = 100
 
         def _exec_sql() -> dict:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 sql_upper = sql.strip().upper()
@@ -9285,7 +6374,7 @@ class RecentEntitiesView(_BaseDBView):
             return resp
 
         def _load() -> list[dict]:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             conn.row_factory = sqlite3.Row
             try:
                 try:
@@ -9403,7 +6492,7 @@ class OnThisDayEntitiesView(_BaseDBView):
             return resp
 
         def _load() -> list[dict]:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             conn.row_factory = sqlite3.Row
             out: list[dict] = []
             seen: set[str] = set()
@@ -9437,8 +6526,8 @@ class OnThisDayEntitiesView(_BaseDBView):
                             "room": str(r["room"] or ""),
                             "table": tbl,
                         })
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                _LOGGER.debug("http_api.py:9445 忽略异常: %s", exc)
             finally:
                 conn.close()
             out.sort(key=lambda x: x["entity_id"])
@@ -9638,8 +6727,8 @@ class MetricsSyncView(_BaseDBView):
             body = await request.json()
             if isinstance(body, dict):
                 reset = str(body.get("reset", "")).strip().lower() in ("1", "true", "yes")
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("http_api.py:9646 忽略异常: %s", exc)
         changed = await self._exec_in_executor(hass, sync_builtin_metrics_sync, db_path, reset)
         count = len(await self._exec_in_executor(hass, list_metrics_sync, db_path))
         return self.json({"success": True, "changed": changed, "count": count})
@@ -9682,8 +6771,8 @@ class DBViewerView(_BaseDBView):
                 ).fetchone()
                 if row: first_key = row[0]
                 conn.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("http_api.py:9690 忽略异常: %s", exc)
             # 注入第一个 API Key + 集成版本号到 JS 全局变量
             inject = 'window.__HDS_VERSION__="' + VERSION + '";\n'
             if first_key:
@@ -9728,14 +6817,14 @@ class DBViewerLoginView(_BaseDBView):
         # 校验密码
         stored = ""
         try:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             row = conn.execute(
                 f"SELECT svalue FROM {TABLE_API_SETTINGS} WHERE skey='admin_password'"
             ).fetchone()
             if row: stored = row[0]
             conn.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("http_api.py:9742 忽略异常: %s", exc)
         if pw and pw == stored:
             token = _make_auth_token(db_path)
             resp = web.Response(status=302, headers={"Location": "/api/ha_data_store/db_viewer"})
@@ -9823,8 +6912,8 @@ class LogDataView(_BaseDBView):
                 try:
                     _os.remove(f)
                     count += 1
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _LOGGER.debug("http_api.py:9831 忽略异常: %s", exc)
             return count
 
         try:
@@ -9853,7 +6942,7 @@ class EntityMonitorView(_BaseDBView):
         db_path = self._db_path
 
         def _query() -> dict:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.execute(
@@ -9936,7 +7025,7 @@ class EntityMonitorView(_BaseDBView):
 
             # -- 查询属性类型定义（补 array_path / key_field）--
             attr_defs_lookup: dict = {}
-            conn3 = sqlite3.connect(db_path)
+            conn3 = sqlite3.connect(db_path, timeout=30)
             try:
                 conn3.row_factory = sqlite3.Row
                 ad_rows = conn3.execute(
@@ -9989,15 +7078,15 @@ class EntityMonitorView(_BaseDBView):
                                 ).fetchone()
                                 if row and row["last_time"]:
                                     ent["last_updated"] = row["last_time"]
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("http_api.py:9997 忽略异常: %s", exc)
             finally:
                 conn3.close()
 
             # -- 实体导出 --
             exports = []
             try:
-                conn2 = sqlite3.connect(db_path)
+                conn2 = sqlite3.connect(db_path, timeout=30)
                 conn2.row_factory = sqlite3.Row
                 exp_rows = conn2.execute(
                     f"SELECT * FROM {TABLE_EXPORT_CONFIGS} WHERE enabled = 1 ORDER BY entity_id"
@@ -10015,21 +7104,21 @@ class EntityMonitorView(_BaseDBView):
                         if os.path.isfile(fpath):
                             mtime = os.path.getmtime(fpath)
                             export_last_time = (datetime.fromtimestamp(mtime) + timedelta(hours=tz)).strftime("%Y-%m-%d %H:%M:%S")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("http_api.py:10023 忽略异常: %s", exc)
                     exports.append(dict(
                         entity_id=eid, file_name=r["file_name"],
                         state=st.state if st else "unavailable",
                         status="在线" if (st and st.state not in ("unavailable","unknown")) else "不可用",
                         updated_at=export_last_time,
                     ))
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("http_api.py:10031 忽略异常: %s", exc)
 
             # -- 文件源 --
             file_sources = []
             try:
-                conn2 = sqlite3.connect(db_path)
+                conn2 = sqlite3.connect(db_path, timeout=30)
                 conn2.row_factory = sqlite3.Row
                 fs_rows = conn2.execute(
                     f"SELECT * FROM {TABLE_FILE_SOURCE_CONFIGS} WHERE enabled = 1 ORDER BY id"
@@ -10043,21 +7132,21 @@ class EntityMonitorView(_BaseDBView):
                         lm = r.get("last_mtime")
                         if lm:
                             fs_last_time = (datetime.fromtimestamp(float(lm)) + timedelta(hours=tz)).strftime("%Y-%m-%d %H:%M:%S")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("http_api.py:10051 忽略异常: %s", exc)
                     file_sources.append(dict(
                         id=r["id"], name=r.get("name",""), file_path=r["file_path"],
                         entity_prefix=r["entity_prefix"], poll_interval=r["poll_interval"],
                         last_mtime=r["last_mtime"],
                         updated_at=fs_last_time,
                     ))
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("http_api.py:10059 忽略异常: %s", exc)
 
             # -- API 源 --
             api_sources = []
             try:
-                conn2 = sqlite3.connect(db_path)
+                conn2 = sqlite3.connect(db_path, timeout=30)
                 conn2.row_factory = sqlite3.Row
                 as_rows = conn2.execute(
                     f"SELECT * FROM {TABLE_API_SOURCE_CONFIGS} WHERE enabled = 1 ORDER BY id"
@@ -10071,8 +7160,8 @@ class EntityMonitorView(_BaseDBView):
                         fail_count=r["fail_count"],
                         updated_at=r.get("updated_at",""),
                     ))
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("http_api.py:10079 忽略异常: %s", exc)
 
             # 构建类型健康度
             types = {}
@@ -10170,7 +7259,7 @@ class EntityMonitorView(_BaseDBView):
             # -- 实体→网络 推送目标 --
             push_targets = []
             try:
-                conn2 = sqlite3.connect(db_path)
+                conn2 = sqlite3.connect(db_path, timeout=30)
                 conn2.row_factory = sqlite3.Row
                 pt_rows = conn2.execute(
                     f"SELECT * FROM {TABLE_PUSH_TARGETS} WHERE enabled = 1 ORDER BY entity_id"
@@ -10197,8 +7286,8 @@ class EntityMonitorView(_BaseDBView):
                         state=st.state if st else "N/A",
                         updated_at=r.get("updated_at",""),
                     ))
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("http_api.py:10205 忽略异常: %s", exc)
             pt_bad = sum(1 for p in push_targets if p["status"] != "在线")
             types["push_target"] = dict(
                 count=len(push_targets), bad=pt_bad, ok=len(push_targets)-pt_bad,
@@ -10209,7 +7298,7 @@ class EntityMonitorView(_BaseDBView):
             xiaoai_info = []
             try:
                 from .xiaoai import TABLE_XIAOAI_CONFIGS, TABLE_XIAOAI_CONVERSATIONS
-                conn2 = sqlite3.connect(db_path)
+                conn2 = sqlite3.connect(db_path, timeout=30)
                 conn2.row_factory = sqlite3.Row
                 x_rows = conn2.execute(
                     f"SELECT * FROM {TABLE_XIAOAI_CONFIGS} WHERE enabled = 1 ORDER BY id"
@@ -10234,8 +7323,8 @@ class EntityMonitorView(_BaseDBView):
                         updated_at=r.get("updated_at", ""),
                     ))
                 conn2.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("http_api.py:10242 忽略异常: %s", exc)
             x_bad = sum(1 for x in xiaoai_info if x["status"] != "在线")
             types["xiaoai"] = dict(
                 count=len(xiaoai_info), bad=x_bad, ok=len(xiaoai_info)-x_bad,
@@ -10246,7 +7335,7 @@ class EntityMonitorView(_BaseDBView):
             printer_info = []
             try:
                 from .printer import TABLE_PRINTER_CONFIGS, TABLE_PRINTER_DAILY
-                conn3 = sqlite3.connect(db_path)
+                conn3 = sqlite3.connect(db_path, timeout=30)
                 conn3.row_factory = sqlite3.Row
                 p_rows = conn3.execute(
                     f"SELECT * FROM {TABLE_PRINTER_CONFIGS} WHERE enabled = 1 ORDER BY id"
@@ -10274,8 +7363,8 @@ class EntityMonitorView(_BaseDBView):
                             f"COALESCE(SUM(jam_printer),0) j FROM {TABLE_PRINTER_DAILY} WHERE name = ?",
                             (pname,),
                         ).fetchone()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("http_api.py:10282 忽略异常: %s", exc)
                     td = dict(today_row) if today_row else {}
                     printer_info.append(dict(
                         name=pname,
@@ -10299,8 +7388,8 @@ class EntityMonitorView(_BaseDBView):
                         updated_at=r.get("updated_at", ""),
                     ))
                 conn3.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("http_api.py:10307 忽略异常: %s", exc)
             types["printer"] = dict(
                 count=len(printer_info),
                 ok=sum(1 for p in printer_info if p["status"] == "在线"),
@@ -10491,7 +7580,7 @@ class AttrTypesView(_BaseDBView):
         db_path = self._db_path
 
         def _query() -> list[dict]:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.execute(
@@ -10619,7 +7708,7 @@ class TableColumnsView(_BaseDBView):
 
         import sqlite3
         try:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 cursor = conn.execute(f"PRAGMA table_info(`{table}`)")
                 columns = [{"cid": r[0], "name": r[1], "type": r[2]} for r in cursor.fetchall()]
@@ -10719,7 +7808,7 @@ class AttrConfigView(_BaseDBView):
         extra_json_nodes_json = json.dumps(extra_json_nodes, ensure_ascii=False) if isinstance(extra_json_nodes, list) and extra_json_nodes else ""
 
         def _do_config() -> str:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 # 1. 检查该 entity 是否已关联此 type（防止重复）
                 existing = conn.execute(
@@ -10911,7 +8000,7 @@ class AttrConfigView(_BaseDBView):
         type_name = request.query.get("type_name", "").strip()
 
         def _do_delete() -> str:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 if entity_id:
                     conn.execute(
@@ -10959,7 +8048,7 @@ class ExportConfigView(_BaseDBView):
         db_path = self._db_path
 
         def _query() -> list[dict]:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 return [dict(row) for row in conn.execute(
@@ -10996,7 +8085,7 @@ class ExportConfigView(_BaseDBView):
         file_name = body.get("file_name", "").strip() or f"{entity_id.replace('.', '_')}.json"
 
         def _upsert():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(
                     f"INSERT INTO {TABLE_EXPORT_CONFIGS} (entity_id, file_name, enabled, created_at, updated_at) "
@@ -11047,7 +8136,7 @@ class ExportConfigView(_BaseDBView):
             return self.json({"success": False, "error": "缺少 entity_id"}, status_code=400)
 
         def _del():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(f"UPDATE {TABLE_EXPORT_CONFIGS} SET enabled = 0 WHERE entity_id = ?", (entity_id,))
                 conn.commit()
@@ -11073,7 +8162,7 @@ class FileSourceConfigView(_BaseDBView):
         db_path = self._db_path
 
         def _query() -> list[dict]:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 return [dict(row) for row in conn.execute(
@@ -11113,7 +8202,7 @@ class FileSourceConfigView(_BaseDBView):
         poll_interval = int(body.get("poll_interval", 10))
 
         def _upsert():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(
                     f"INSERT INTO {TABLE_FILE_SOURCE_CONFIGS} "
@@ -11140,7 +8229,7 @@ class FileSourceConfigView(_BaseDBView):
             return self.json({"success": False, "error": "缺少 id"}, status_code=400)
 
         def _del() -> str:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 row = conn.execute(
                     f"SELECT device_id FROM {TABLE_FILE_SOURCE_CONFIGS} WHERE id = ?",
@@ -11187,7 +8276,7 @@ class ApiSourceConfigView(_BaseDBView):
         db_path = self._db_path
 
         def _query() -> list[dict]:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 return [dict(row) for row in conn.execute(
@@ -11237,7 +8326,7 @@ class ApiSourceConfigView(_BaseDBView):
                 return self.json({"success": False, "error": "请求头不是合法的 JSON"}, status_code=400)
 
         def _upsert():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(
                     f"INSERT INTO {TABLE_API_SOURCE_CONFIGS} "
@@ -11264,7 +8353,7 @@ class ApiSourceConfigView(_BaseDBView):
             return self.json({"success": False, "error": "缺少 id"}, status_code=400)
 
         def _del() -> str:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 row = conn.execute(
                     f"SELECT device_id FROM {TABLE_API_SOURCE_CONFIGS} WHERE id = ?",
@@ -11320,7 +8409,7 @@ class StatsView(_BaseDBView):
         db_path = self._db_path
 
         def _stats() -> dict:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 # 所有用户表
                 tables = [
@@ -11347,8 +8436,8 @@ class StatsView(_BaseDBView):
                             r = conn.execute(f"SELECT MAX(on_time) FROM [{tbl}]").fetchone()
                             if r and r[0]:
                                 last_dt = str(r[0])
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("http_api.py:11355 忽略异常: %s", exc)
                     table_stats.append({"name": tbl, "rows": cnt, "last_datetime": last_dt})
                     total_rows += cnt
 
@@ -11387,7 +8476,7 @@ class ApiKeyView(_BaseDBView):
     async def get(self, request: web.Request) -> web.Response:
         db_path = self._db_path
         def _query():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 keys = [dict(r) for r in conn.execute(
@@ -11426,7 +8515,7 @@ class ApiKeyView(_BaseDBView):
             return self.json({"success": False, "error": "请求体不是合法的 JSON"}, status_code=400)
         name = body.get("name", "").strip()
         def _create():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 nk = secrets.token_hex(16)
                 conn.execute(
@@ -11452,7 +8541,7 @@ class ApiKeyView(_BaseDBView):
         if not kid:
             return self.json({"success": False, "error": "缺少 id"}, status_code=400)
         def _del():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(f"DELETE FROM {TABLE_API_KEYS} WHERE id = ?", (kid,))
                 conn.commit()
@@ -11482,7 +8571,7 @@ class ApiSettingsView(_BaseDBView):
             return self.json({"success": False, "error": "需要旧密码和新密码"}, status_code=400)
         # 校验旧密码
         def _check():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 row = conn.execute(
                     f"SELECT svalue FROM {TABLE_API_SETTINGS} WHERE skey='admin_password'"
@@ -11493,7 +8582,7 @@ class ApiSettingsView(_BaseDBView):
         if not _check():
             return self.json({"success": False, "error": "旧密码错误"}, status_code=403)
         def _update():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(
                     f"UPDATE {TABLE_API_SETTINGS} SET svalue=? WHERE skey='admin_password'",
@@ -11592,7 +8681,7 @@ class AttrEntityMappingView(_BaseDBView):
             )
 
         def _load() -> dict:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 row = conn.execute(
@@ -11694,7 +8783,7 @@ class AttrEntityMappingView(_BaseDBView):
             def _rename() -> dict:
                 if hass.states.get(new_id) is None:
                     raise ValueError(f"实体「{new_id}」不存在或不可用（未在 Home Assistant 中注册）")
-                conn = sqlite3.connect(db_path)
+                conn = sqlite3.connect(db_path, timeout=30)
                 try:
                     old = conn.execute(
                         f"SELECT 1 FROM {TABLE_ENTITY_CONFIGS} "
@@ -11804,7 +8893,7 @@ class AttrEntityMappingView(_BaseDBView):
         )
 
         def _save() -> dict:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 type_row = conn.execute(
                     f"SELECT mode FROM {TABLE_ATTR_TYPE_DEFS} WHERE type_name = ?", (attr_type,),
@@ -11924,8 +9013,9 @@ class DbMaintainView(_BaseDBView):
         def _vacuum() -> dict:
             size_before = os.path.getsize(db_path)
             try:
-                conn = sqlite3.connect(db_path)
-                conn.execute("PRAGMA journal_mode=DELETE")
+                conn = sqlite3.connect(db_path, timeout=30)
+                # 保持 WAL：先收缩 -wal 再 VACUUM，避免把库永久切回 DELETE 模式
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 conn.execute("VACUUM")
                 conn.close()
             except Exception as e:
@@ -11976,7 +9066,7 @@ class DbMaintainView(_BaseDBView):
             return self.json({"success": False, "error": "管理员密码错误"}, status_code=403)
 
         def _drop():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(f"DROP TABLE IF EXISTS [{table}]")
                 conn.commit()
@@ -11994,7 +9084,7 @@ def _verify_admin(db_path: str, password: str) -> bool:
     """验证管理员密码。"""
     if not password:
         return False
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute(
             f"CREATE TABLE IF NOT EXISTS {TABLE_API_SETTINGS} ("
@@ -12053,8 +9143,8 @@ class ClearTableView(_BaseDBView):
                 table = str(body.get("table") or table).strip()
                 admin_pw = str(body.get("admin_password") or admin_pw).strip()
                 want_vacuum = bool(body.get("vacuum"))
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("http_api.py:12062 忽略异常: %s", exc)
 
         if not table:
             return self.json({"success": False, "error": "缺少 table 参数"}, status_code=400)
@@ -12068,7 +9158,7 @@ class ClearTableView(_BaseDBView):
             return self.json({"success": False, "error": "管理员密码错误"}, status_code=403)
 
         def _clear() -> dict:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 exists = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
@@ -12089,20 +9179,20 @@ class ClearTableView(_BaseDBView):
                     if has_seq:
                         cur = conn.execute("DELETE FROM sqlite_sequence WHERE name = ?", (table,))
                         reset_id = bool(cur.rowcount and cur.rowcount > 0)
-                except sqlite3.Error:
-                    pass
+                except sqlite3.Error as exc:
+                    _LOGGER.debug("http_api.py:12098 忽略异常: %s", exc)
 
                 conn.commit()
             finally:
                 conn.close()
 
             if want_vacuum:
-                vac = sqlite3.connect(db_path)
+                vac = sqlite3.connect(db_path, timeout=30)
                 try:
-                    vac.execute("PRAGMA journal_mode=DELETE")
+                    vac.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                     vac.execute("VACUUM")
-                except sqlite3.Error:
-                    pass
+                except sqlite3.Error as exc:
+                    _LOGGER.debug("http_api.py:12110 忽略异常: %s", exc)
                 finally:
                     vac.close()
 
@@ -12203,7 +9293,7 @@ class DbAlterTableView(_BaseDBView):
             return self.json({"success": False, "error": "字段名非法"}, status_code=400)
 
         def _alter() -> str:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 info = self._list_columns(conn, table)
                 if not info:
@@ -12301,7 +9391,7 @@ class PushTargetsView(_BaseDBView):
             return resp
 
         def _query():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 rows = [dict(r) for r in conn.execute(
@@ -12396,7 +9486,7 @@ class PushTargetsView(_BaseDBView):
         )
 
         def _upsert() -> dict:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 if target_id:
@@ -12486,7 +9576,7 @@ class PushTargetsView(_BaseDBView):
             param = (target_id,)
 
         def _delete() -> int:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 cursor = conn.execute(f"DELETE FROM {TABLE_PUSH_TARGETS} WHERE {where}", param)
                 conn.commit()
@@ -12525,7 +9615,7 @@ class PushDataView(_BaseDBView):
                 return web.Response(status=403)
 
             def _get_target():
-                conn = sqlite3.connect(db_path)
+                conn = sqlite3.connect(db_path, timeout=30)
                 try:
                     conn.row_factory = sqlite3.Row
                     row = conn.execute(
@@ -12612,7 +9702,7 @@ def _load_push_target_by_token(db_path: str, column: str, token: str,
     sql = f"SELECT * FROM {TABLE_PUSH_TARGETS} WHERE {column} = ? AND enabled = 1"
     if need_control:
         sql += " AND control_enabled = 1"
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         row = conn.execute(sql, (token,)).fetchone()
@@ -12805,7 +9895,7 @@ class PushControlLogsView(_BaseDBView):
         params.append(limit)
 
         def _query():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 return [dict(r) for r in conn.execute(
@@ -12817,7 +9907,7 @@ class PushControlLogsView(_BaseDBView):
                 conn.close()
 
         def _clear():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 cursor = conn.execute(f"DELETE FROM {TABLE_CONTROL_LOGS}")
                 conn.commit()
@@ -12859,7 +9949,7 @@ class VacuumTypeDefsView(_BaseDBView):
             return resp
 
         def _query():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 rows = [dict(r) for r in conn.execute(
@@ -12902,7 +9992,7 @@ class VacuumTypeDefsView(_BaseDBView):
         now = _get_local_iso(DEFAULT_TIMEZONE)
 
         def _upsert():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(
                     f"""
@@ -12938,7 +10028,7 @@ class VacuumTypeDefsView(_BaseDBView):
             return self.json({"success": False, "error": "缺少 type_name 参数"}, status_code=400)
 
         def _delete():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(
                     f"DELETE FROM {TABLE_VACUUM_TYPE_DEFS} WHERE type_name = ?",
@@ -12971,7 +10061,7 @@ class VacuumConfigsView(_BaseDBView):
             return resp
 
         def _query():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 rows = [dict(r) for r in conn.execute(
@@ -13009,7 +10099,7 @@ class VacuumConfigsView(_BaseDBView):
         now = _get_local_iso(DEFAULT_TIMEZONE)
 
         def _upsert():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(
                     f"""
@@ -13046,7 +10136,7 @@ class VacuumConfigsView(_BaseDBView):
             return self.json({"success": False, "error": "缺少 vacuum_id 参数"}, status_code=400)
 
         def _delete():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(
                     f"DELETE FROM {TABLE_VACUUM_CONFIGS} WHERE vacuum_id = ?",
@@ -13081,7 +10171,7 @@ class BridgeConnectionsView(_BaseDBView):
             return check
 
         def _list():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             conn.row_factory = sqlite3.Row
             try:
                 rows = [dict(r) for r in conn.execute(
@@ -13120,7 +10210,7 @@ class BridgeConnectionsView(_BaseDBView):
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         def _add():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(
                     f"INSERT INTO {TABLE_BRIDGE_CONNECTIONS} (name, remote_url, access_token, verify_ssl, enabled, created_at, updated_at) "
@@ -13156,7 +10246,7 @@ class BridgeConnectionsView(_BaseDBView):
 
         # 先查出该连接下所有桥接实体的 entity_id
         def _query_entity_ids() -> list[str]:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 rows = conn.execute(
                     f"SELECT entity_id FROM {TABLE_BRIDGE_ENTITIES} WHERE connection_id = ?",
@@ -13181,7 +10271,7 @@ class BridgeConnectionsView(_BaseDBView):
                 instances.pop(eid, None)
 
         def _delete():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(f"DELETE FROM {TABLE_BRIDGE_ENTITIES} WHERE connection_id = ?", (cid,))
                 conn.execute(f"DELETE FROM {TABLE_BRIDGE_CONNECTIONS} WHERE id = ?", (cid,))
@@ -13216,7 +10306,7 @@ class BridgeEntitiesView(_BaseDBView):
         conn_id_str = request.query.get("connection_id", "")
 
         def _list():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             conn.row_factory = sqlite3.Row
             try:
                 if conn_id_str:
@@ -13262,7 +10352,7 @@ class BridgeEntitiesView(_BaseDBView):
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         def _add():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 count = 0
                 for eid in entity_ids:
@@ -13304,7 +10394,7 @@ class BridgeEntitiesView(_BaseDBView):
 
         # 先查出该桥接实体的 entity_id
         def _query_entity_id() -> str:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 row = conn.execute(
                     f"SELECT entity_id FROM {TABLE_BRIDGE_ENTITIES} WHERE id = ?",
@@ -13328,7 +10418,7 @@ class BridgeEntitiesView(_BaseDBView):
             instances.pop(ent_id, None)
 
         def _delete():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(f"DELETE FROM {TABLE_BRIDGE_ENTITIES} WHERE id = ?", (eid,))
                 conn.commit()
@@ -13647,8 +10737,8 @@ class VirtualDeviceStateView(_BaseDBView):
                 return
             try:
                 data[key] = max(low, min(high, int(round(float(raw)))))
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                _LOGGER.debug("http_api.py:13656 忽略异常: %s", exc)
 
         def _seq(key: str, size: int, cast) -> None:
             raw = body.get(key)
@@ -13656,8 +10746,8 @@ class VirtualDeviceStateView(_BaseDBView):
                 return
             try:
                 data[key] = [cast(x) for x in list(raw)[:size]]
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                _LOGGER.debug("http_api.py:13665 忽略异常: %s", exc)
 
         _int_range("brightness", 1, 255)
         _int_range("color_temp_kelvin", 1000, 12000)
@@ -14242,7 +11332,7 @@ class PowerEnergyView(_BaseDBView):
     @staticmethod
     def _query_rows(db_path: str, date: str, filters: str, args: list) -> list:
         import sqlite3
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
@@ -14257,7 +11347,7 @@ class PowerEnergyView(_BaseDBView):
     @staticmethod
     def _query_rows_like(db_path: str, prefix: str, filters: str, args: list) -> list:
         import sqlite3
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
@@ -14272,7 +11362,7 @@ class PowerEnergyView(_BaseDBView):
     @staticmethod
     def _query_rows_range(db_path: str, start: str, end: str, filters: str, args: list) -> list:
         import sqlite3
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
@@ -14287,7 +11377,7 @@ class PowerEnergyView(_BaseDBView):
     @staticmethod
     def _query_latest(db_path: str, filters: str, args: list) -> dict | None:
         import sqlite3
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             row = conn.execute(
@@ -14435,8 +11525,8 @@ class DeviceCleanView(_BaseDBView):
                         continue
                     try:
                         registry.async_remove_device(d["id"])
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("http_api.py:14444 忽略异常: %s", exc)
                     # 以最终状态判定成功/失败
                     if registry.async_get(d["id"]) is None:
                         removed.append(d)
@@ -14494,7 +11584,7 @@ class HealthAddView(_BaseDBView):
             date_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         def _insert() -> int:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 cursor = conn.execute(
                     f"""INSERT INTO {TABLE_HEALTH_RECORDS}
@@ -14548,7 +11638,7 @@ class HealthTypesView(_BaseDBView):
             return resp
 
         def _load():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 # 从 api_settings 读取预定义类型
                 row = conn.execute(
@@ -14604,7 +11694,7 @@ class HealthTypesView(_BaseDBView):
             return self.json({"success": False, "error": "type 必填"}, status_code=400)
 
         def _add():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 row = conn.execute(
                     f"SELECT svalue FROM {TABLE_API_SETTINGS} WHERE skey = 'health_types'"
@@ -14658,7 +11748,7 @@ class HealthDeleteView(_BaseDBView):
             return self.json({"success": False, "error": "id 必须为整数"}, status_code=400)
 
         def _delete():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(f"DELETE FROM {TABLE_HEALTH_RECORDS} WHERE id = ?", (record_id,))
                 conn.commit()
@@ -14675,650 +11765,21 @@ class HealthDeleteView(_BaseDBView):
 # ===========================================================================
 #  媒体播放列表管理 API（子表 media_songs）                                    #
 # ===========================================================================
-class MediaPlaylistView(_BaseDBView):
-    """播放列表集合操作。
-    GET    /api/ha_data_store/media/playlists?user=xxx       → 列出用户播放列表（含 songs 元数据，不含 lyrics）
-    GET    /api/ha_data_store/media/playlists?users=true     → 列出所有用户
-    POST   /api/ha_data_store/media/playlists               → 新建播放列表
-    """
-
-    url = "/api/ha_data_store/media/playlists"
-    name = "api:ha_data_store:media_playlists"
-
-    async def get(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        db_path = self._db_path
-        user = request.query.get("user", "").strip()
-        list_users = request.query.get("users", "").strip().lower() in ("true", "1")
-
-        def _list_users():
-            conn = sqlite3.connect(db_path)
-            try:
-                rows = conn.execute(
-                    f"SELECT DISTINCT user_name FROM {TABLE_MEDIA_PLAYLISTS} ORDER BY user_name"
-                ).fetchall()
-                return [{"user_name": r[0]} for r in rows]
-            finally:
-                conn.close()
-
-        def _list_playlists():
-            conn = sqlite3.connect(db_path)
-            try:
-                conn.row_factory = sqlite3.Row
-                if user:
-                    rows = conn.execute(
-                        f"SELECT * FROM {TABLE_MEDIA_PLAYLISTS} WHERE user_name = ? ORDER BY name",
-                        (user,),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        f"SELECT * FROM {TABLE_MEDIA_PLAYLISTS} ORDER BY user_name, name"
-                    ).fetchall()
-                playlists = []
-                for r in rows:
-                    d = dict(r)
-                    # 查子表歌曲（不带 lyrics 列，列表轻量化）
-                    songs = conn.execute(
-                        f"SELECT id, playlist_id, sort_order, media_content_id, media_type, "
-                        f"title, artist, album, duration, has_cover, has_lyrics, extra, "
-                        f"created_at, updated_at FROM {TABLE_MEDIA_SONGS} "
-                        f"WHERE playlist_id = ? ORDER BY sort_order",
-                        (d["id"],),
-                    ).fetchall()
-                    d["songs"] = [dict(s) for s in songs]
-                    d["song_count"] = len(songs)
-                    playlists.append(d)
-                return {"playlists": playlists, "total": len(rows)}
-            finally:
-                conn.close()
-
-        try:
-            if list_users:
-                data = await self._exec_in_executor(hass, _list_users)
-                return self.json({"success": True, "data": data})
-            data = await self._exec_in_executor(hass, _list_playlists)
-            return self.json({"success": True, "data": data})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
-
-    async def post(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        db_path = self._db_path
-        try:
-            body = await request.json()
-        except Exception:
-            return self.json({"success": False, "error": "请求体需为 JSON"}, status_code=400)
-
-        user_name = (body.get("user_name") or "").strip()
-        name = (body.get("name") or "").strip()
-        if not user_name:
-            return self.json({"success": False, "error": "user_name 必填"}, status_code=400)
-        if not name:
-            return self.json({"success": False, "error": "name 必填"}, status_code=400)
-
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        def _save():
-            conn = sqlite3.connect(db_path)
-            try:
-                cur = conn.execute(
-                    f"INSERT OR IGNORE INTO {TABLE_MEDIA_PLAYLISTS} (user_name, name, created_at, updated_at) "
-                    f"VALUES (?, ?, ?, ?)",
-                    (user_name, name, now, now),
-                )
-                conn.commit()
-                if cur.rowcount == 0:
-                    return {"success": False, "error": f"播放列表 '{name}' 已存在"}
-                return {"success": True, "id": cur.lastrowid, "message": f"播放列表 '{name}' 已创建"}
-            except Exception as exc:
-                return {"success": False, "error": str(exc)}
-            finally:
-                conn.close()
-
-        result = await self._exec_in_executor(hass, _save)
-        return self.json(result)
 
 
-class MediaPlaylistItemView(_BaseDBView):
-    """单个播放列表操作。
-    GET    /api/ha_data_store/media/playlists/{playlist_id}                  → 获取单个播放列表详情
-    PUT    /api/ha_data_store/media/playlists/{playlist_id}                  → 重命名（body: {name}）
-    PUT    /api/ha_data_store/media/playlists/{playlist_id}?refresh_meta=1   → 整列刷新元数据
-    DELETE /api/ha_data_store/media/playlists/{playlist_id}                  → 删除播放列表（级联删歌曲）
-    """
-
-    url = "/api/ha_data_store/media/playlists/{playlist_id}"
-    name = "api:ha_data_store:media_playlist_item"
-
-    async def get(self, request: web.Request, playlist_id: str = "") -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        db_path = self._db_path
-        playlist_id = request.match_info["playlist_id"]
-
-        def _get():
-            conn = sqlite3.connect(db_path)
-            try:
-                conn.row_factory = sqlite3.Row
-                row = conn.execute(
-                    f"SELECT * FROM {TABLE_MEDIA_PLAYLISTS} WHERE id = ?", (playlist_id,)
-                ).fetchone()
-                if not row:
-                    return {"success": False, "error": "播放列表不存在"}
-                d = dict(row)
-                songs = conn.execute(
-                    f"SELECT id, playlist_id, sort_order, media_content_id, media_type, "
-                    f"title, artist, album, duration, has_cover, has_lyrics, extra, "
-                    f"created_at, updated_at FROM {TABLE_MEDIA_SONGS} "
-                    f"WHERE playlist_id = ? ORDER BY sort_order",
-                    (playlist_id,),
-                ).fetchall()
-                d["songs"] = [dict(s) for s in songs]
-                d["song_count"] = len(songs)
-                return {"success": True, "data": d}
-            finally:
-                conn.close()
-
-        try:
-            result = await self._exec_in_executor(hass, _get)
-            status = 404 if not result.get("success") else 200
-            return self.json(result, status_code=status)
-        except Exception as exc:
-            _LOGGER.exception("[media] GET playlist/%s 异常", playlist_id)
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
-
-    async def put(self, request: web.Request, playlist_id: str = "") -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        db_path = self._db_path
-        playlist_id = request.match_info["playlist_id"]
-        refresh_meta = request.query.get("refresh_meta", "").strip().lower() in ("true", "1")
-
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        if refresh_meta:
-            # 整列刷新元数据
-            from .media_meta import resolve_media_path, probe_media_meta
-
-            def _refresh():
-                conn = sqlite3.connect(db_path)
-                try:
-                    rows = conn.execute(
-                        f"SELECT id, media_content_id FROM {TABLE_MEDIA_SONGS} "
-                        f"WHERE playlist_id = ? ORDER BY sort_order",
-                        (playlist_id,),
-                    ).fetchall()
-                    refreshed = 0
-                    failed = []
-                    for song_id, media_content_id in rows:
-                        full = resolve_media_path(hass, media_content_id or "")
-                        if not full:
-                            failed.append({"id": song_id, "media_content_id": media_content_id,
-                                           "reason": "路径解析失败(文件未找到)"})
-                            continue
-                        try:
-                            meta = probe_media_meta(full)
-                            conn.execute(
-                                f"UPDATE {TABLE_MEDIA_SONGS} SET title=?, artist=?, album=?, duration=?, "
-                                f"has_cover=?, has_lyrics=?, lyrics=?, updated_at=? WHERE id=?",
-                                (meta["title"], meta["artist"], meta["album"], meta["duration"],
-                                 1 if meta["has_cover"] else 0, 1 if meta["has_lyrics"] else 0,
-                                 meta["lyrics"], now, song_id),
-                            )
-                            refreshed += 1
-                        except Exception as exc:
-                            failed.append({"id": song_id, "media_content_id": media_content_id,
-                                           "reason": f"探测异常: {exc}"})
-                    conn.execute(
-                        f"UPDATE {TABLE_MEDIA_PLAYLISTS} SET updated_at = ? WHERE id = ?",
-                        (now, playlist_id),
-                    )
-                    conn.commit()
-                    _LOGGER.info("[media] 刷新元数据 playlist=%s refreshed=%d failed=%d",
-                                 playlist_id, refreshed, len(failed))
-                    return {"success": True,
-                            "message": f"已刷新 {refreshed} 首，失败 {len(failed)} 首",
-                            "refreshed": refreshed, "failed_count": len(failed),
-                            "failed": failed[:20]}
-                finally:
-                    conn.close()
-
-            try:
-                result = await self._exec_in_executor(hass, _refresh)
-                return self.json(result)
-            except Exception as exc:
-                _LOGGER.exception("[media] PUT refresh playlist/%s 异常", playlist_id)
-                return self.json({"success": False, "error": str(exc)}, status_code=500)
-
-        # 普通重命名
-        try:
-            body = await request.json()
-        except Exception:
-            return self.json({"success": False, "error": "请求体需为 JSON"}, status_code=400)
-        name = (body.get("name") or "").strip()
-        if not name:
-            return self.json({"success": False, "error": "缺少 name 字段"}, status_code=400)
-
-        def _rename():
-            conn = sqlite3.connect(db_path)
-            try:
-                conn.execute(
-                    f"UPDATE {TABLE_MEDIA_PLAYLISTS} SET name = ?, updated_at = ? WHERE id = ?",
-                    (name, now, playlist_id),
-                )
-                conn.commit()
-                return {"success": True, "message": f"已重命名为 '{name}'"}
-            finally:
-                conn.close()
-
-        result = await self._exec_in_executor(hass, _rename)
-        return self.json(result)
-
-    async def delete(self, request: web.Request, playlist_id: str = "") -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        db_path = self._db_path
-        playlist_id = request.match_info["playlist_id"]
-
-        def _delete():
-            conn = sqlite3.connect(db_path)
-            try:
-                # SQLite 默认未开启外键约束，手动删子表
-                conn.execute(f"DELETE FROM {TABLE_MEDIA_SONGS} WHERE playlist_id = ?", (playlist_id,))
-                conn.execute(f"DELETE FROM {TABLE_MEDIA_PLAYLISTS} WHERE id = ?", (playlist_id,))
-                conn.commit()
-                return {"success": True, "message": "播放列表已删除"}
-            finally:
-                conn.close()
-
-        try:
-            result = await self._exec_in_executor(hass, _delete)
-            return self.json(result)
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
-class MediaSongsView(_BaseDBView):
-    """向播放列表添加歌曲。
-    POST /api/ha_data_store/media/playlists/{playlist_id}/songs
-    Body: { "media_content_id": "...", "media_type": "music", "sort_order": 0, "title": "..." }
-    """
-
-    url = "/api/ha_data_store/media/playlists/{playlist_id}/songs"
-    name = "api:ha_data_store:media_songs"
-
-    async def post(self, request: web.Request, playlist_id: str = "") -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        db_path = self._db_path
-        playlist_id = request.match_info["playlist_id"]
-        try:
-            body = await request.json()
-        except Exception:
-            return self.json({"success": False, "error": "请求体需为 JSON"}, status_code=400)
-
-        media_content_id = (body.get("media_content_id") or "").strip()
-        if not media_content_id:
-            return self.json({"success": False, "error": "media_content_id 必填"}, status_code=400)
-        media_type = body.get("media_type", "music")
-        title = body.get("title", "")
-        extra_raw = body.get("extra", {})
-        extra = json.dumps(extra_raw, ensure_ascii=False) if isinstance(extra_raw, (dict, list)) else "{}"
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        def _add():
-            conn = sqlite3.connect(db_path)
-            try:
-                # 校验播放列表存在
-                row = conn.execute(
-                    f"SELECT id FROM {TABLE_MEDIA_PLAYLISTS} WHERE id = ?", (playlist_id,)
-                ).fetchone()
-                if not row:
-                    return {"success": False, "error": "播放列表不存在"}
-                # sort_order 未传则取当前最大值+1
-                sort_order = body.get("sort_order")
-                if sort_order is None:
-                    max_row = conn.execute(
-                        f"SELECT MAX(sort_order) FROM {TABLE_MEDIA_SONGS} WHERE playlist_id = ?",
-                        (playlist_id,),
-                    ).fetchone()
-                    sort_order = (max_row[0] or -1) + 1
-                cur = conn.execute(
-                    f"INSERT INTO {TABLE_MEDIA_SONGS} "
-                    f"(playlist_id, sort_order, media_content_id, media_type, title, "
-                    f"has_cover, has_lyrics, extra, created_at, updated_at) "
-                    f"VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)",
-                    (playlist_id, int(sort_order), media_content_id, media_type, title,
-                     extra, now, now),
-                )
-                conn.commit()
-                return {"success": True, "id": cur.lastrowid, "sort_order": int(sort_order)}
-            except Exception as exc:
-                return {"success": False, "error": str(exc)}
-            finally:
-                conn.close()
-
-        result = await self._exec_in_executor(hass, _add)
-        status = 404 if "不存在" in str(result.get("error", "")) else 200
-        return self.json(result, status_code=status)
 
 
-class MediaSongItemView(_BaseDBView):
-    """单首歌曲操作。
-    PUT    /api/ha_data_store/media/songs/{song_id}                  → 调序（body: {sort_order}）
-    PUT    /api/ha_data_store/media/songs/{song_id}?refresh_meta=1   → 单首刷新元数据
-    DELETE /api/ha_data_store/media/songs/{song_id}                  → 删除单首
-    """
-
-    url = "/api/ha_data_store/media/songs/{song_id}"
-    name = "api:ha_data_store:media_song_item"
-
-    async def put(self, request: web.Request, song_id: str = "") -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        db_path = self._db_path
-        song_id = request.match_info["song_id"]
-        refresh_meta = request.query.get("refresh_meta", "").strip().lower() in ("true", "1")
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        if refresh_meta:
-            from .media_meta import resolve_media_path, probe_media_meta
-
-            def _refresh():
-                conn = sqlite3.connect(db_path)
-                try:
-                    row = conn.execute(
-                        f"SELECT media_content_id FROM {TABLE_MEDIA_SONGS} WHERE id = ?", (song_id,)
-                    ).fetchone()
-                    if not row:
-                        return {"success": False, "error": "歌曲不存在"}
-                    media_content_id = row[0] or ""
-                    full = resolve_media_path(hass, media_content_id)
-                    if not full:
-                        return {"success": False,
-                                "error": f"无法解析音乐文件路径: {media_content_id}（详见 HA 日志 [media_meta]）"}
-                    meta = probe_media_meta(full)
-                    conn.execute(
-                        f"UPDATE {TABLE_MEDIA_SONGS} SET title=?, artist=?, album=?, duration=?, "
-                        f"has_cover=?, has_lyrics=?, lyrics=?, updated_at=? WHERE id=?",
-                        (meta["title"], meta["artist"], meta["album"], meta["duration"],
-                         1 if meta["has_cover"] else 0, 1 if meta["has_lyrics"] else 0,
-                         meta["lyrics"], now, song_id),
-                    )
-                    conn.commit()
-                    return {"success": True, "message": "元数据已刷新", "meta": meta}
-                finally:
-                    conn.close()
-
-            try:
-                result = await self._exec_in_executor(hass, _refresh)
-                status = 404 if "不存在" in str(result.get("error", "")) else 200
-                return self.json(result, status_code=status)
-            except Exception as exc:
-                return self.json({"success": False, "error": str(exc)}, status_code=500)
-
-        # 普通调序
-        try:
-            body = await request.json()
-        except Exception:
-            return self.json({"success": False, "error": "请求体需为 JSON"}, status_code=400)
-        sort_order = body.get("sort_order")
-        if sort_order is None:
-            return self.json({"success": False, "error": "缺少 sort_order 字段"}, status_code=400)
-
-        def _reorder():
-            conn = sqlite3.connect(db_path)
-            try:
-                conn.execute(
-                    f"UPDATE {TABLE_MEDIA_SONGS} SET sort_order = ?, updated_at = ? WHERE id = ?",
-                    (int(sort_order), now, song_id),
-                )
-                conn.commit()
-                return {"success": True, "message": "顺序已更新"}
-            finally:
-                conn.close()
-
-        result = await self._exec_in_executor(hass, _reorder)
-        return self.json(result)
-
-    async def delete(self, request: web.Request, song_id: str = "") -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        db_path = self._db_path
-        song_id = request.match_info["song_id"]
-
-        def _delete():
-            conn = sqlite3.connect(db_path)
-            try:
-                conn.execute(f"DELETE FROM {TABLE_MEDIA_SONGS} WHERE id = ?", (song_id,))
-                conn.commit()
-                return {"success": True, "message": "歌曲已删除"}
-            finally:
-                conn.close()
-
-        result = await self._exec_in_executor(hass, _delete)
-        return self.json(result)
 
 
-class MediaLyricsView(_BaseDBView):
-    """获取单首歌词。
-    GET /api/ha_data_store/media/songs/{song_id}/lyrics → { "lyrics": "...", "has_lyrics": true }
-    """
-
-    url = "/api/ha_data_store/media/songs/{song_id}/lyrics"
-    name = "api:ha_data_store:media_lyrics"
-
-    async def get(self, request: web.Request, song_id: str = "") -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        db_path = self._db_path
-        song_id = request.match_info["song_id"]
-
-        def _get():
-            conn = sqlite3.connect(db_path)
-            try:
-                row = conn.execute(
-                    f"SELECT lyrics, has_lyrics FROM {TABLE_MEDIA_SONGS} WHERE id = ?", (song_id,)
-                ).fetchone()
-                if not row:
-                    return {"success": False, "error": "歌曲不存在"}
-                return {"success": True, "lyrics": row[0] or "", "has_lyrics": bool(row[1])}
-            finally:
-                conn.close()
-
-        try:
-            result = await self._exec_in_executor(hass, _get)
-            status = 404 if not result.get("success") else 200
-            return self.json(result, status_code=status)
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
-class MediaCoverView(_BaseDBView):
-    """获取单首封面图（二进制）。
-    GET /api/ha_data_store/media/songs/{song_id}/cover → image/jpeg|png
-    """
-
-    url = "/api/ha_data_store/media/songs/{song_id}/cover"
-    name = "api:ha_data_store:media_cover"
-
-    async def get(self, request: web.Request, song_id: str = "") -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        db_path = self._db_path
-        song_id = request.match_info["song_id"]
-
-        def _get_path():
-            conn = sqlite3.connect(db_path)
-            try:
-                row = conn.execute(
-                    f"SELECT media_content_id, has_cover FROM {TABLE_MEDIA_SONGS} WHERE id = ?",
-                    (song_id,),
-                ).fetchone()
-                if not row:
-                    return None, "歌曲不存在"
-                if not row[1]:
-                    return None, "无内嵌封面"
-                return row[0], None
-            finally:
-                conn.close()
-
-        try:
-            media_content_id, err = await self._exec_in_executor(hass, _get_path)
-            if err:
-                status = 404 if "不存在" in err else 404
-                return self.json({"success": False, "error": err}, status_code=status)
-            # 解析路径 + 提取封面
-            from .media_meta import resolve_media_path, extract_cover
-
-            def _extract():
-                full = resolve_media_path(hass, media_content_id or "")
-                if not full:
-                    return None
-                return extract_cover(full)
-
-            cover = await self._exec_in_executor(hass, _extract)
-            if not cover:
-                return self.json({"success": False, "error": "无法提取封面"}, status_code=404)
-            mime, data = cover
-            return web.Response(
-                body=data,
-                content_type=mime,
-                headers={"Cache-Control": "public, max-age=86400"},
-            )
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
 # ===========================================================================
 #  媒体播放队列 API — 后端列表播放                                             #
 # ===========================================================================
-class MediaQueueView(_BaseDBView):
-    """管理后端列表播放队列。
-    GET    /api/ha_data_store/media/queue?entity_id=xxx&key=xxx        → 查询队列状态
-    POST   /api/ha_data_store/media/queue?key=xxx                      → 设置队列
-    DELETE /api/ha_data_store/media/queue?entity_id=xxx&key=xxx        → 停止队列
-    """
-
-    url = "/api/ha_data_store/media/queue"
-    name = "api:ha_data_store:media_queue"
-
-    async def get(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        entity_id = request.query.get("entity_id", "").strip()
-        if not entity_id:
-            return self.json({"success": False, "error": "缺少 entity_id 参数"}, status_code=400)
-
-        def _query():
-            conn = sqlite3.connect(self._db_path)
-            try:
-                conn.row_factory = sqlite3.Row
-                row = conn.execute(
-                    f"SELECT * FROM {TABLE_MEDIA_QUEUE} WHERE entity_id = ?",
-                    (entity_id,),
-                ).fetchone()
-                if not row:
-                    return None
-                d = dict(row)
-                if isinstance(d.get("tracks"), str):
-                    d["tracks"] = json.loads(d["tracks"])
-                return d
-            finally:
-                conn.close()
-
-        try:
-            data = await self._exec_in_executor(hass, _query)
-            return self.json({"success": True, "data": data})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
-
-    async def post(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        try:
-            body = await request.json()
-        except Exception:
-            return self.json({"success": False, "error": "请求体需为 JSON"}, status_code=400)
-
-        entity_id = (body.get("entity_id") or "").strip()
-        tracks = body.get("tracks", [])
-        current_index = int(body.get("current_index", 0))
-        is_active = 1 if body.get("is_active", True) else 0
-
-        if not entity_id:
-            return self.json({"success": False, "error": "entity_id 必填"}, status_code=400)
-
-        _mq_log = _log_local()
-        if _mq_log:
-            _mq_log.info("[media_queue] POST 设置队列 entity=%s tracks=%d current_index=%d is_active=%d",
-                     entity_id, len(tracks) if isinstance(tracks, list) else 0, current_index, is_active)
-
-        now = __import__('datetime').datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        tracks_json = json.dumps(tracks, ensure_ascii=False)
-
-        def _save():
-            conn = sqlite3.connect(self._db_path)
-            try:
-                conn.execute(
-                    f"INSERT OR REPLACE INTO {TABLE_MEDIA_QUEUE} "
-                    f"(entity_id, tracks, current_index, is_active, created_at, updated_at) "
-                    f"VALUES (?, ?, ?, ?, ?, ?)",
-                    (entity_id, tracks_json, current_index, is_active, now, now),
-                )
-                conn.commit()
-                return {"success": True, "message": "队列已设置"}
-            finally:
-                conn.close()
-
-        try:
-            result = await self._exec_in_executor(hass, _save)
-            return self.json(result)
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
-
-    async def delete(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        entity_id = request.query.get("entity_id", "").strip()
-        if not entity_id:
-            return self.json({"success": False, "error": "缺少 entity_id 参数"}, status_code=400)
-
-        _mq_log = _log_local()
-        if _mq_log:
-            _mq_log.info("[media_queue] DELETE 停止队列 entity=%s", entity_id)
-
-        def _stop():
-            conn = sqlite3.connect(self._db_path)
-            try:
-                conn.execute(
-                    f"UPDATE {TABLE_MEDIA_QUEUE} SET is_active = 0, updated_at = ? WHERE entity_id = ?",
-                    (__import__('datetime').datetime.now().strftime("%Y-%m-%d %H:%M:%S"), entity_id),
-                )
-                conn.commit()
-            finally:
-                conn.close()
-
-        try:
-            await self._exec_in_executor(hass, _stop)
-            return self.json({"success": True, "message": "队列已停止"})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
 # ===========================================================================
@@ -15327,107 +11788,6 @@ class MediaQueueView(_BaseDBView):
 #  POST   /api/ha_data_store/media/now_playing                 → 上报（点歌/切歌）#
 #  DELETE /api/ha_data_store/media/now_playing?entity_id=xxx  → 清除          #
 # ===========================================================================
-class MediaNowPlayingView(_BaseDBView):
-    """记录前端正在播放的歌曲上下文（entity_id → song_id, playlist_id, user）。
-    前端点歌/切歌时 POST 上报；打开弹窗时 GET 查询恢复；停止时 DELETE 清除。
-    updated_at 由后端写入，不接收前端传入。
-    """
-
-    url = "/api/ha_data_store/media/now_playing"
-    name = "api:ha_data_store:media_now_playing"
-
-    async def get(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        entity_id = request.query.get("entity_id", "").strip()
-        if not entity_id:
-            return self.json({"success": False, "error": "缺少 entity_id 参数"}, status_code=400)
-
-        def _query():
-            conn = sqlite3.connect(self._db_path)
-            try:
-                conn.row_factory = sqlite3.Row
-                row = conn.execute(
-                    f"SELECT entity_id, song_id, playlist_id, user, updated_at "
-                    f"FROM {TABLE_MEDIA_NOW_PLAYING} WHERE entity_id = ?",
-                    (entity_id,),
-                ).fetchone()
-                return dict(row) if row else None
-            finally:
-                conn.close()
-
-        try:
-            data = await self._exec_in_executor(hass, _query)
-            return self.json({"success": True, "data": data})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
-
-    async def post(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        try:
-            body = await request.json()
-        except Exception:
-            return self.json({"success": False, "error": "请求体需为 JSON"}, status_code=400)
-
-        entity_id = (body.get("entity_id") or "").strip()
-        if not entity_id:
-            return self.json({"success": False, "error": "entity_id 必填"}, status_code=400)
-        song_id = body.get("song_id")
-        playlist_id = body.get("playlist_id")
-        user = (body.get("user") or "").strip()
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        _np_log = _log_local()
-        if _np_log:
-            _np_log.info("[media_now_playing] POST entity=%s song_id=%s playlist_id=%s user=%s",
-                     entity_id, song_id, playlist_id, user)
-
-        def _save():
-            conn = sqlite3.connect(self._db_path)
-            try:
-                conn.execute(
-                    f"INSERT OR REPLACE INTO {TABLE_MEDIA_NOW_PLAYING} "
-                    f"(entity_id, song_id, playlist_id, user, updated_at) "
-                    f"VALUES (?, ?, ?, ?, ?)",
-                    (entity_id, song_id, playlist_id, user, now),
-                )
-                conn.commit()
-                return {"success": True, "message": "已记录正在播放"}
-            finally:
-                conn.close()
-
-        try:
-            result = await self._exec_in_executor(hass, _save)
-            return self.json(result)
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
-
-    async def delete(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        entity_id = request.query.get("entity_id", "").strip()
-        if not entity_id:
-            return self.json({"success": False, "error": "缺少 entity_id 参数"}, status_code=400)
-
-        def _delete():
-            conn = sqlite3.connect(self._db_path)
-            try:
-                conn.execute(
-                    f"DELETE FROM {TABLE_MEDIA_NOW_PLAYING} WHERE entity_id = ?",
-                    (entity_id,),
-                )
-                conn.commit()
-            finally:
-                conn.close()
-
-        try:
-            await self._exec_in_executor(hass, _delete)
-            return self.json({"success": True, "message": "已清除播放记录"})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
 async def _load_db_viewer_html(hass: HomeAssistant) -> str:
@@ -15463,117 +11823,6 @@ async def _load_db_viewer_html(hass: HomeAssistant) -> str:
 #  用途：接收 room-elves-card 等前端卡片提取的实体（entity_id/name/icon/room）， #
 #        按 entity_id 去重存储；多房间共用实体时保留 name/icon 数据最全的一份。   #
 # =========================================================================== #
-class ReportEntitiesView(_BaseDBView):
-    """前端卡片实体上报与查询。
-
-    POST /api/ha_data_store/report  Body: { key, room_name, entities:[{entity_id,name,icon}] }
-      → 按 entity_id 去重 upsert（保留 name/icon 数据最全的）
-    GET  /api/ha_data_store/report?key=xxx
-      → 返回全部上报实体
-    """
-
-    url = "/api/ha_data_store/report"
-    name = "api:ha_data_store:report_entities"
-
-    async def post(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-
-        try:
-            body = await request.json()
-        except Exception:
-            return self.json({"success": False, "error": "请求体需为 JSON"}, status_code=400)
-
-        raw_entities = body.get("entities")
-        if not isinstance(raw_entities, list) or not raw_entities:
-            return self.json({"success": False, "error": "entities 数组为空"}, status_code=400)
-
-        db_path = self._db_path
-
-        def _reset() -> dict:
-            """全量重置：清空整表，再插入本次上报的全部实体（不去重，允许 entity_id 重复）。
-
-            说明：entity_id 是否重复由前端决定（前端可去重可不去重），后端不做去重，
-            直接存储所有上报行；表主键为自增 id，同一 entity_id 可存在多行。
-            """
-            now = _get_local_iso(DEFAULT_TIMEZONE)
-            conn = sqlite3.connect(db_path)
-            try:
-                conn.execute(f"DELETE FROM {TABLE_REPORT_ENTITIES}")
-                inserted = 0
-                for item in raw_entities:
-                    if not isinstance(item, dict):
-                        continue
-                    eid = (item.get("entity_id") or "").strip()
-                    if not eid or "." not in eid:
-                        continue
-                    name = (item.get("name") or "").strip()
-                    icon = (item.get("icon") or "").strip() if isinstance(item.get("icon"), str) else ""
-                    room_name = (item.get("room_name") or "").strip()
-                    # source：上报来源标识，默认 room_elves；可被前端覆盖（兼容旧前端不传）
-                    source = (item.get("source") or "room_elves").strip() or "room_elves"
-                    # rooms：前端去重后合并的"使用房间"列表（多房间逗号连接），可为空
-                    rooms = (item.get("rooms") or "").strip()
-                    # 实体来源/设备/区域/卡片类型：前端从 hass 注册表映射后上报，可为空
-                    entity_type = (item.get("entity_type") or "").strip()
-                    entity_device = (item.get("entity_device") or "").strip()
-                    entity_area = (item.get("entity_area") or "").strip()
-                    # card_type：该实体所属卡片的类型（如 ac/sensor/switch...），前端自行组织上报
-                    card_type = (item.get("card_type") or "").strip()
-                    conn.execute(
-                        f"INSERT INTO {TABLE_REPORT_ENTITIES} "
-                        f"(entity_id, name, icon, room_name, source, rooms, "
-                        f"entity_type, entity_device, entity_area, card_type, last_report_time) "
-                        f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (eid, name, icon, room_name, source, rooms,
-                         entity_type, entity_device, entity_area, card_type, now),
-                    )
-                    inserted += 1
-                conn.commit()
-                total = conn.execute(f"SELECT COUNT(*) FROM {TABLE_REPORT_ENTITIES}").fetchone()[0]
-                return {"inserted": inserted, "total": total}
-            finally:
-                conn.close()
-
-        try:
-            result = await self._exec_in_executor(hass, _reset)
-            # report_entities 表已变化 → 触发「全屋实体」传感器刷新（表不变时不会走到这里）
-            try:
-                sensor_ref = hass.data.get(DOMAIN, {}).get("all_entities_sensor")
-                if sensor_ref is not None:
-                    await sensor_ref._async_refresh()
-            except Exception as exc:
-                _LOGGER.warning("[report] 刷新全屋实体 sensor 失败: %s", exc)
-            return self.json({"success": True, "data": result})
-        except Exception as exc:
-            _LOGGER.exception("[report] 全量重置失败")
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
-
-    async def get(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        db_path = self._db_path
-
-        def _load() -> list[dict]:
-            conn = sqlite3.connect(db_path)
-            try:
-                conn.row_factory = sqlite3.Row
-                cursor = conn.execute(
-                    f"SELECT entity_id, name, icon, room_name, source, rooms, "
-                    f"entity_type, entity_device, entity_area, card_type, last_report_time "
-                    f"FROM {TABLE_REPORT_ENTITIES} ORDER BY room_name, entity_id"
-                )
-                return [dict(r) for r in cursor.fetchall()]
-            finally:
-                conn.close()
-
-        try:
-            rows = await self._exec_in_executor(hass, _load)
-            return self.json({"success": True, "data": rows})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
 # =========================================================================== #
@@ -15581,43 +11830,6 @@ class ReportEntitiesView(_BaseDBView):
 #  用途：查询 report_entities 表中 entity_id 以 automation. 开头的自动化实体， #
 #        返回全部字段（供 db_viewer API 工具"实体上报"组使用）。                  #
 # =========================================================================== #
-class ReportAutoEntitiesView(_BaseDBView):
-    """查询上报实体中的自动化实体。
-
-    GET /api/ha_data_store/report/auto_entities?key=xxx
-      → 返回 entity_id 以 automation. 开头的全部上报实体
-        （id/entity_id/name/icon/room_name/source/rooms/last_report_time）
-    """
-
-    url = "/api/ha_data_store/report/auto_entities"
-    name = "api:ha_data_store:report_auto_entities"
-
-    async def get(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        db_path = self._db_path
-
-        def _load() -> list[dict]:
-            conn = sqlite3.connect(db_path)
-            try:
-                conn.row_factory = sqlite3.Row
-                cursor = conn.execute(
-                    f"SELECT id, entity_id, name, icon, room_name, source, rooms, "
-                    f"entity_type, entity_device, entity_area, card_type, last_report_time "
-                    f"FROM {TABLE_REPORT_ENTITIES} "
-                    f"WHERE entity_id LIKE 'automation.%' "
-                    f"ORDER BY entity_id, name"
-                )
-                return [dict(r) for r in cursor.fetchall()]
-            finally:
-                conn.close()
-
-        try:
-            rows = await self._exec_in_executor(hass, _load)
-            return self.json({"success": True, "total": len(rows), "data": rows})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
 # =========================================================================== #
@@ -15625,129 +11837,8 @@ class ReportAutoEntitiesView(_BaseDBView):
 #  按字段对 report_entities 做多条件（精确 eq / 模糊 like）查询，条件之间支持       #
 #  AND / OR 自由组合，可选 limit/offset 与排序。                                  #
 # =========================================================================== #
-_REPORT_SEARCH_FIELDS = ("entity_id", "name", "icon", "room_name", "source",
-                         "rooms", "entity_type", "entity_device",
-                         "entity_area", "card_type")
 
 
-class ReportSearchView(_BaseDBView):
-    """按给定值对 report_entities 进行复合条件查询（精确/模糊）。
-
-    GET /api/ha_data_store/report/search?key=xxx&f=<字段>&op=<eq|like>&v=<值>&c=<and|or>&...
-      f/op/v/c 可重复出现形成多个条件（每个条件一组），条件按出现顺序
-      用 c（and/or，第一条忽略，默认 and）线性组合并加括号（严格从左到右）。
-      支持字段见 _REPORT_SEARCH_FIELDS。
-      可选：limit=<n>（默认不限）&offset=<n>（默认0）
-            order_by=<字段>&order=<asc|desc>（默认 room_name, entity_id 升序）
-    返回：{success, data: {count, limit, offset, order, rows: [...]}}
-    """
-
-    url = "/api/ha_data_store/report/search"
-    name = "api:ha_data_store:report_search"
-
-    async def get(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        db_path = self._db_path
-
-        q = request.query
-        fields = q.getall("f", [])
-        ops = q.getall("op", [])
-        vals = q.getall("v", [])
-        conns = q.getall("c", [])
-        try:
-            limit = int(q.get("limit", "") or 0)
-            offset = int(q.get("offset", "") or 0)
-        except (TypeError, ValueError):
-            return self.json({"success": False, "error": "limit/offset 需为整数"}, status_code=400)
-        if limit < 0 or offset < 0:
-            return self.json({"success": False, "error": "limit/offset 不能为负"}, status_code=400)
-        order_by = (q.get("order_by", "") or "").strip() or None
-        order = (q.get("order", "") or "").strip().lower() or "asc"
-        if order not in ("asc", "desc"):
-            return self.json({"success": False, "error": "order 需为 asc|desc"}, status_code=400)
-
-        # 收集有效条件（跳过空值条件）；同下标字段/操作/值/连接符为一组
-        conds = []
-        n = max(len(fields), len(ops), len(vals))
-        for i in range(n):
-            f = (fields[i] if i < len(fields) else "").strip()
-            op = (ops[i] if i < len(ops) else "").strip().lower()
-            v = (vals[i] if i < len(vals) else "").strip()
-            if not f or not v:
-                continue
-            if f not in _REPORT_SEARCH_FIELDS:
-                return self.json(
-                    {"success": False,
-                     "error": f"不支持的字段: {f}（可选 {', '.join(_REPORT_SEARCH_FIELDS)}）"},
-                    status_code=400,
-                )
-            if op not in ("eq", "like"):
-                return self.json({"success": False, "error": "op 需为 eq|like"}, status_code=400)
-            if i < len(conns):
-                c = conns[i].strip().lower()
-            else:
-                c = ""
-            conds.append({"field": f, "op": op, "value": v, "conn": c})
-
-        def _query() -> dict:
-            conn = sqlite3.connect(db_path)
-            try:
-                conn.row_factory = sqlite3.Row
-                where_sql = ""
-                params: list = []
-                for idx, cd in enumerate(conds):
-                    if cd["op"] == "like":
-                        piece = f"{cd['field']} LIKE ?"
-                        params.append(f"%{cd['value']}%")
-                    else:
-                        piece = f"{cd['field']} = ?"
-                        params.append(cd["value"])
-                    if idx == 0:
-                        where_sql = piece
-                    else:
-                        rel = cd["conn"] if cd["conn"] in ("and", "or") else "and"
-                        where_sql = f"({where_sql}) {rel.upper()} ({piece})"
-                where_sql = (" WHERE " + where_sql) if where_sql else ""
-
-                sel_fields = ", ".join(_REPORT_SEARCH_FIELDS)
-                if order_by is not None:
-                    if order_by not in _REPORT_SEARCH_FIELDS:
-                        return {"error": f"order_by 不支持字段: {order_by}"}
-                    order_sql = f"{order_by} {order.upper()}"
-                else:
-                    order_sql = "room_name ASC, entity_id ASC"
-
-                total = conn.execute(
-                    f"SELECT COUNT(*) FROM {TABLE_REPORT_ENTITIES}{where_sql}", params
-                ).fetchone()[0]
-
-                sql = (f"SELECT id, {sel_fields}, last_report_time "
-                       f"FROM {TABLE_REPORT_ENTITIES}{where_sql} "
-                       f"ORDER BY {order_sql}")
-                if limit > 0:
-                    sql += " LIMIT ? OFFSET ?"
-                    params = params + [limit, offset]
-                rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
-                return {"total": total, "rows": rows}
-            finally:
-                conn.close()
-
-        try:
-            result = await self._exec_in_executor(hass, _query)
-            if "error" in result:
-                return self.json({"success": False, "error": result["error"]}, status_code=400)
-            return self.json({"success": True, "data": {
-                "count": result["total"],
-                "limit": limit or None,
-                "offset": offset,
-                "order": order_by or "room_name,entity_id",
-                "order_dir": order,
-                "rows": result["rows"],
-            }})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
 # =========================================================================== #
@@ -15766,7 +11857,7 @@ def _ext_valid_name(name: str) -> bool:
 
 def _ext_load_def(db_path: str, name: str) -> dict | None:
     """读取并解析接口定义（executor 内调用）。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
@@ -15835,8 +11926,8 @@ class ExtApiView(_BaseDBView):
                 if isinstance(body, dict):
                     for k, v in body.items():
                         values[k] = v
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("http_api.py:15844 忽略异常: %s", exc)
         # 排除控制参数
         for ctrl in ("key", "_debug", "include_sql", "_", "limit", "offset"):
             values.pop(ctrl, None)
@@ -15887,7 +11978,7 @@ class ExtApiManageView(_BaseDBView):
         db_path = self._db_path
 
         def _load():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute(
@@ -15949,7 +12040,7 @@ class ExtApiManageView(_BaseDBView):
                 return self.json({"success": False, "error": "enabled 必须为 0/1"}, status_code=400)
 
             def _toggle():
-                conn = sqlite3.connect(db_path)
+                conn = sqlite3.connect(db_path, timeout=30)
                 try:
                     cur = conn.execute(
                         f"UPDATE {TABLE_API_ENDPOINTS} SET enabled = ?, updated_at = ? WHERE name = ?",
@@ -15997,7 +12088,7 @@ class ExtApiManageView(_BaseDBView):
             return self.json({"success": False, "error": str(exc)}, status_code=500)
 
         def _save():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 now = _get_local_iso(tz)
                 exists = conn.execute(
@@ -16051,7 +12142,7 @@ class ExtApiDeleteView(_BaseDBView):
             return self.json({"success": False, "error": "name 不能为空"}, status_code=400)
 
         def _delete():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 cur = conn.execute(
                     f"DELETE FROM {TABLE_API_ENDPOINTS} WHERE name = ?", (name,)
@@ -16132,339 +12223,14 @@ class ExtApiTestView(_BaseDBView):
 #        追加写入 user_actions 表（不去重，保留每次操作以便统计使用习惯）。         #
 #        写入成功后立即触发 user_actions_sensor 实时刷新（近30天聚合）。           #
 # =========================================================================== #
-_LINK_TOLERANCE_SECONDS = 2  # 关联容差（秒）：覆盖历史数据/旧版写入的 on/off 时间与 ts 之间的 1-2 秒偏差
 
 
-def _ts_diff_seconds(a: str, b: str) -> float:
-    """两个 'YYYY-MM-DD HH:MM:SS' 字符串的绝对差值（秒）；解析失败返回无穷。"""
-    try:
-        da = datetime.strptime(a, "%Y-%m-%d %H:%M:%S")
-        db = datetime.strptime(b, "%Y-%m-%d %H:%M:%S")
-        return abs((da - db).total_seconds())
-    except Exception:
-        return float("inf")
 
 
-def _stamp_card_source(conn, record_id, side: str, user: str, action: str, ua_id) -> None:
-    """把「卡片操作」来源写到 device_history（旁路，异常吞掉）。
-
-    只覆盖 **空值 / external** —— automation / timer 由引擎侧在写入时就盖好了，
-    优先级更高，回填不允许把它们改回 card。
-
-    @param side 'on' | 'off'
-    """
-    try:
-        if not record_id:
-            return
-        st = f"{side}_source_type"
-        sid = f"{side}_source_id"
-        sn = f"{side}_source_name"
-        sname = " · ".join(
-            [x for x in ((user or "").strip(), (action or "").strip()) if x]
-        ) or "卡片操作"
-        conn.execute(
-            f"UPDATE {TABLE_DEVICE_HISTORY} "
-            f"SET {st} = ?, {sid} = ?, {sn} = ? "
-            f"WHERE id = ? AND ({st} = '' OR {st} = ?)",
-            (
-                SOURCE_TYPE_CARD,
-                "" if ua_id is None else str(ua_id),
-                sname,
-                record_id,
-                SOURCE_TYPE_EXTERNAL,
-            ),
-        )
-    except Exception:
-        pass
 
 
-def _link_device_history_to_actions(db_path: str, items: list) -> None:
-    """把新写入 user_actions 的用户/快照关联回填到 device_history。
-
-    关联规则：device_history.entity_id == user_actions.entity_id 且
-      on_time  == ts_text → 该操作视为开启，回填 on_user / on_snapshot；
-      off_time == ts_text → 该操作视为关闭，回填 off_user / off_snapshot。
-    时间权威源已统一为实体 last_changed（正常写入同秒精确匹配）；若精确匹配
-    未命中，再按 ±_LINK_TOLERANCE_SECONDS 秒容差窗口查找最接近的一条兜底
-    （覆盖历史数据/旧版写入的 1-2 秒偏差）。
-
-    items: [{entity_id, ts_text, user_name, action_snapshot}]（本次新写入的操作）。
-    同一条 device_history 记录的 on_time 与 off_time 可分别由不同操作匹配，
-    互不影响。ts_text 为空或 entity_id 为空则跳过。
-    """
-    valid = [it for it in items if it and it.get("entity_id") and it.get("ts_text")]
-    if not valid:
-        return
-    try:
-        conn = sqlite3.connect(db_path)
-        try:
-            for it in valid:
-                eid = it["entity_id"]
-                ts_text = it["ts_text"]
-                user = (it.get("user_name") or "").strip()
-                snap = it.get("action_snapshot") or ""
-                # ① 精确匹配：on_time == ts_text / off_time == ts_text（权威时间源同秒必然命中）
-                rows = conn.execute(
-                    f"SELECT id, on_time, off_time, on_user, off_user FROM {TABLE_DEVICE_HISTORY} "
-                    f"WHERE entity_id = ? AND (on_time = ? OR off_time = ?)",
-                    (eid, ts_text, ts_text),
-                ).fetchall()
-                if not rows:
-                    # ② 容差兜底：±2 秒窗口内选时间差最小的一条，回填最接近的 on/off 字段
-                    try:
-                        ts_dt = datetime.strptime(ts_text, "%Y-%m-%d %H:%M:%S")
-                        lo = (ts_dt - timedelta(seconds=_LINK_TOLERANCE_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
-                        hi = (ts_dt + timedelta(seconds=_LINK_TOLERANCE_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
-                    except Exception:
-                        lo = hi = None
-                    if lo:
-                        candidates = conn.execute(
-                            f"SELECT id, on_time, off_time, on_user, off_user FROM {TABLE_DEVICE_HISTORY} "
-                            f"WHERE entity_id = ? AND ((on_time BETWEEN ? AND ?) OR (off_time BETWEEN ? AND ?))",
-                            (eid, lo, hi, lo, hi),
-                        ).fetchall()
-                        best = None  # (diff, record_id, field)  field: 'on' | 'off'
-                        for row in candidates:
-                            for field, t in (("on", row[1]), ("off", row[2])):
-                                if not t:
-                                    continue
-                                diff = _ts_diff_seconds(t, ts_text)
-                                if diff <= _LINK_TOLERANCE_SECONDS and (best is None or diff < best[0]):
-                                    best = (diff, row[0], field)
-                        if best:
-                            col_user = "on_user" if best[2] == "on" else "off_user"
-                            col_snap = "on_snapshot" if best[2] == "on" else "off_snapshot"
-                            if user:
-                                conn.execute(
-                                    f"UPDATE {TABLE_DEVICE_HISTORY} SET {col_user} = ? WHERE id = ?",
-                                    (user, best[1]),
-                                )
-                            if snap:
-                                conn.execute(
-                                    f"UPDATE {TABLE_DEVICE_HISTORY} SET {col_snap} = ? WHERE id = ?",
-                                    (snap, best[1]),
-                                )
-                            # 控制来源：card（只覆盖 空/external，不动 automation/timer）
-                            _stamp_card_source(
-                                conn, best[1], best[2], user,
-                                it.get("action"), it.get("user_action_id"),
-                            )
-                        continue
-                for row in rows:
-                    record_id = row[0]
-                    # 命中 on_time → 开启用户（用户/快照非空才覆盖）
-                    if row[1] == ts_text:
-                        if user:
-                            conn.execute(
-                                f"UPDATE {TABLE_DEVICE_HISTORY} SET on_user = ? WHERE id = ?",
-                                (user, record_id),
-                            )
-                        if snap:
-                            conn.execute(
-                                f"UPDATE {TABLE_DEVICE_HISTORY} SET on_snapshot = ? WHERE id = ?",
-                                (snap, record_id),
-                            )
-                        _stamp_card_source(
-                            conn, record_id, "on", user,
-                            it.get("action"), it.get("user_action_id"),
-                        )
-                    # 命中 off_time → 关闭用户
-                    if row[2] == ts_text:
-                        if user:
-                            conn.execute(
-                                f"UPDATE {TABLE_DEVICE_HISTORY} SET off_user = ? WHERE id = ?",
-                                (user, record_id),
-                            )
-                        if snap:
-                            conn.execute(
-                                f"UPDATE {TABLE_DEVICE_HISTORY} SET off_snapshot = ? WHERE id = ?",
-                                (snap, record_id),
-                            )
-                        _stamp_card_source(
-                            conn, record_id, "off", user,
-                            it.get("action"), it.get("user_action_id"),
-                        )
-            conn.commit()
-        finally:
-            conn.close()
-    except Exception as exc:
-        _LOGGER.warning("[action_log] 关联 device_history 用户失败: %s", exc)
 
 
-class ActionLogView(_BaseDBView):
-    """前端操作记录上报。
-
-    POST /api/ha_data_store/action_log  Body: { key, actions:[{...}] }
-      → 追加写入 user_actions（不去重），返回写入条数
-    GET  /api/ha_data_store/action_log?key=xxx&days=30
-      → 返回近 N 天按 action_snapshot 聚合的设备列表（与 sensor 属性一致，方便调试）
-    """
-
-    url = "/api/ha_data_store/action_log"
-    name = "api:ha_data_store:action_log"
-
-    async def post(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        try:
-            body = await request.json()
-        except Exception:
-            return self.json({"success": False, "error": "请求体需为 JSON"}, status_code=400)
-
-        raw_actions = body.get("actions")
-        if not isinstance(raw_actions, list) or not raw_actions:
-            return self.json({"success": False, "error": "actions 数组为空"}, status_code=400)
-
-        # ── 优先走"收件箱"：先写本地 JSON 临时文件、立即返回成功，后台再迁入 SQLite ──
-        # 避免 SQLite 瞬时锁库/写入慢导致前端（尤其 sendBeacon 无响应投递）丢数据。
-        inbox = hass.data.get(DOMAIN, {}).get("action_log_inbox")
-        if inbox is not None and hasattr(inbox, "enqueue"):
-            try:
-                queued = await inbox.enqueue(raw_actions)
-                return self.json({"success": True, "inserted": queued, "queued": True})
-            except Exception as exc:
-                # 收件箱异常：回退到下方直写 SQLite 兜底，尽量不拒绝
-                _LOGGER.exception("[action_log] 收件箱写入失败，回退直写: %s", exc)
-
-        db_path = self._db_path
-        now = _get_local_iso(DEFAULT_TIMEZONE)
-
-        def _insert() -> tuple[int, list]:
-            conn = sqlite3.connect(db_path, timeout=20.0)
-            try:
-                conn.execute("PRAGMA busy_timeout=20000")
-                inserted = 0
-                # 收集本次成功写入的记录，用于后续关联 device_history（on_user/off_user 等）
-                matched_items: list = []
-                for item in raw_actions:
-                    if not isinstance(item, dict):
-                        continue
-                    eid = (item.get("entity_id") or "").strip()
-                    action = (item.get("action") or "").strip()
-                    try:
-                        ts = int(item.get("ts") or 0)
-                    except (TypeError, ValueError):
-                        ts = 0
-                    ts_text = _format_ts_ms(ts, DEFAULT_TIMEZONE)
-                    if not action:
-                        continue
-                    # 幂等键：前端每条记录自带 _id（形如 "<时间戳>_<随机>"），
-                    # 后端以 op_id 唯一约束去重，重复上报（beacon 重发/页面重开补报）不会写两遍
-                    op_id = (item.get("_id") or item.get("op_id") or "").strip()
-                    # user_name 兼容两种字段名：后端规范为 user_name，前端旧版上报 user
-                    user_name = (item.get("user_name") or item.get("user") or "").strip()
-                    snap = (item.get("action_snapshot") or "")
-                    # config_id：优先取前端显式上报字段，其次从 action_snapshot JSON 中解析
-                    config_id = ""
-                    for ck in ("config_id", "device_config_id"):
-                        cv = item.get(ck)
-                        if isinstance(cv, str) and cv.strip():
-                            config_id = cv.strip()
-                            break
-                    if not config_id and snap:
-                        try:
-                            snap_obj = json.loads(snap)
-                            if isinstance(snap_obj, dict) and isinstance(snap_obj.get("config_id"), str):
-                                config_id = snap_obj["config_id"].strip()
-                        except Exception:
-                            pass
-                    # device_type：设备类型，由前端上报（如 light/socket/ac 等）
-                    device_type = (item.get("device_type") or "").strip() if isinstance(item.get("device_type"), str) else ""
-                    cur = conn.execute(
-                        f"INSERT OR IGNORE INTO {TABLE_USER_ACTIONS} "
-                        f"(op_id, user_name, entity_id, action, name, icon, room_name, source, service, "
-                        f"card_type, other, state_log, ts, ts_text, action_snapshot, config_id, device_type, created_at) "
-                        f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            op_id,
-                            user_name,
-                            eid,
-                            action,
-                            (item.get("name") or "").strip(),
-                            (item.get("icon") or "").strip() if isinstance(item.get("icon"), str) else "",
-                            (item.get("room_name") or "").strip(),
-                            (item.get("source") or "").strip(),
-                            (item.get("service") or "").strip() if isinstance(item.get("service"), str) else "",
-                            (item.get("card_type") or "").strip() if isinstance(item.get("card_type"), str) else "",
-                            (item.get("other") or "").strip() if isinstance(item.get("other"), str) else "",
-                            (item.get("state_log") or "").strip() if isinstance(item.get("state_log"), str) else "",
-                            ts,
-                            ts_text,
-                            snap,
-                            config_id,
-                            device_type,
-                            now,
-                        ),
-                    )
-                    if cur.rowcount <= 0:
-                        # 该 op_id 已存在（幂等去重命中），跳过，不重复统计/关联
-                        continue
-                    inserted += 1
-                    # 收集本次插入记录，用于 device_history 关联（含可能的空用户/空快照）
-                    matched_items.append({
-                        "entity_id": eid,
-                        "ts_text": ts_text,
-                        "user_name": user_name,
-                        "action_snapshot": snap,
-                    })
-                conn.commit()
-                return (inserted, matched_items)
-            finally:
-                conn.close()
-
-        try:
-            inserted, matched_items = await self._exec_in_executor(hass, _insert)
-        except Exception as exc:
-            _LOGGER.exception("[action_log] 写入失败")
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
-
-        # 关联 device_history：把本次操作的用户/快照回填到对应 on_time/off_time 记录
-        if matched_items:
-            try:
-                await self._exec_in_executor(hass, _link_device_history_to_actions, db_path, matched_items)
-            except Exception as exc:
-                _LOGGER.warning("[action_log] 关联 device_history 用户失败: %s", exc)
-
-        # 写入成功后实时刷新常用设备统计 sensor
-        try:
-            ua_sensor = hass.data.get(DOMAIN, {}).get("user_actions_sensor")
-            if ua_sensor is not None and hasattr(ua_sensor, "_async_refresh"):
-                await ua_sensor._async_refresh()
-        except Exception as exc:
-            _LOGGER.warning("[action_log] 刷新常用设备 sensor 失败: %s", exc)
-
-        return self.json({"success": True, "inserted": inserted})
-
-    async def get(self, request: web.Request) -> web.Response:
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        try:
-            days = max(1, min(365, int(request.query.get("days", 30))))
-        except Exception:
-            days = 30
-        db_path = self._db_path
-
-        def _load() -> list[dict]:
-            conn = sqlite3.connect(db_path)
-            try:
-                cutoff = int(time.time() * 1000) - days * 24 * 3600 * 1000
-                conn.row_factory = sqlite3.Row
-                rows = [dict(r) for r in conn.execute(
-                    f"SELECT user_name, entity_id, action, name, icon, room_name, "
-                    f"service, card_type, other, state_log, ts, ts_text, action_snapshot, config_id, device_type FROM {TABLE_USER_ACTIONS} "
-                    f"WHERE ts >= ? ORDER BY ts ASC", (cutoff,)
-                ).fetchall()]
-                return rows
-            finally:
-                conn.close()
-
-        try:
-            rows = await self._exec_in_executor(hass, _load)
-            return self.json({"success": True, "count": len(rows), "actions": rows})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -16481,632 +12247,18 @@ class ActionLogView(_BaseDBView):
 # ─────────────────────────────────────────────────────────────
 
 
-def _json_field(raw, default):
-    """兼容「对象」与「JSON 字符串」两种传入形态的字段解析。"""
-    if isinstance(raw, (list, dict)):
-        return raw
-    if raw is None or raw == "":
-        return default
-    try:
-        return json.loads(raw)
-    except Exception:
-        return default
 
 
-class AutomationsView(_BaseDBView):
-    """自动化配置：列表查询 + 新增。"""
-
-    url = "/api/ha_data_store/automations"
-    name = "api:ha_data_store:automations"
-
-    async def get(self, request):
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        try:
-            page = max(1, int(request.query.get("page", 1) or 1))
-        except Exception:
-            page = 1
-        try:
-            size = max(1, min(200, int(request.query.get("size", 50) or 50)))
-        except Exception:
-            size = 50
-        keyword = (request.query.get("keyword") or "").strip()
-        db_path = self._db_path
-
-        def _load() -> tuple[int, list[dict]]:
-            conn = sqlite3.connect(db_path)
-            try:
-                conn.row_factory = sqlite3.Row
-                where, params = "", []
-                if keyword:
-                    where = "WHERE name LIKE ?"
-                    params.append(f"%{keyword}%")
-                total = conn.execute(
-                    f"SELECT COUNT(*) AS c FROM {TABLE_AUTOMATIONS} {where}", params
-                ).fetchone()["c"]
-                rows = [dict(r) for r in conn.execute(
-                    f"SELECT * FROM {TABLE_AUTOMATIONS} {where} "
-                    f"ORDER BY id DESC LIMIT ? OFFSET ?",
-                    params + [size, (page - 1) * size],
-                ).fetchall()]
-                return total, rows
-            finally:
-                conn.close()
-
-        try:
-            total, rows = await self._exec_in_executor(hass, _load)
-            for row in rows:
-                row["trigger_config"] = _json_field(row.get("trigger_config"), {})
-                row["conditions"] = _json_field(row.get("conditions"), [])
-                row["actions"] = _json_field(row.get("actions"), [])
-            return self.json({
-                "success": True, "total": total, "page": page, "size": size, "items": rows,
-            })
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
-
-    async def post(self, request):
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        db_path = self._db_path
-        try:
-            name = str(body.get("name") or "").strip()
-            if not name:
-                return self.json({"success": False, "error": "name 不能为空"}, status_code=400)
-            trigger_type = str(body.get("trigger_type") or "time").strip()
-            # 【v6.14.80】加入 state（状态触发）——
-            #   v6.14.76 实现了状态触发，但漏改了这两处入参校验，
-            #   保存时被 400 拒绝（前端提示 "trigger_type 仅支持 time / interval"）。
-            if trigger_type not in AUTOMATION_TRIGGER_TYPES:
-                return self.json(
-                    {"success": False, "error": "trigger_type 仅支持 time / interval / state"},
-                    status_code=400,
-                )
-            trigger_config = _json_field(body.get("trigger_config"), {})
-            if not isinstance(trigger_config, dict):
-                trigger_config = {}
-            # 【v6.14.82】状态触发必须有 entity_id —— 前端有拦截，但绕过前端直接调 API
-            #   时（或旧版前端缓存）会建出"永远不会被触发"的规则（entity_id 为空 →
-            #   reload_state_watch 跳过订阅），列表里还显示「（未设置实体）」。
-            if trigger_type == "state" and not str(trigger_config.get("entity_id") or "").strip():
-                return self.json(
-                    {"success": False, "error": "状态触发（state）必须填写 trigger_config.entity_id"},
-                    status_code=400,
-                )
-                trigger_config = {}
-            conditions = _json_field(body.get("conditions"), [])
-            if not isinstance(conditions, list):
-                conditions = []
-            logic = str(body.get("logic") or "all").strip()
-            if logic not in ("all", "any"):
-                logic = "all"
-            # 【v6.14.93】条件分组树：新数据专用。不是 dict → 存空串（走老平铺求值）
-            tree = _json_field(body.get("condition_tree"), None)
-            tree_json = json.dumps(tree, ensure_ascii=False) if isinstance(tree, dict) and tree.get("items") else ""
-            actions = _json_field(body.get("actions"), [])
-            if not isinstance(actions, list):
-                actions = []
-            stop_on_error = 1 if body.get("stop_on_error") else 0
-            enabled = 1 if body.get("enabled", True) else 0
-            now = _get_local_iso(DEFAULT_TIMEZONE)
-
-            def _insert() -> int:
-                conn = sqlite3.connect(db_path)
-                try:
-                    cur = conn.execute(
-                        f"INSERT INTO {TABLE_AUTOMATIONS} "
-                        f"(name, enabled, trigger_type, trigger_config, conditions, logic, "
-                        f"condition_tree, actions, stop_on_error, created_at, updated_at) "
-                        f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (name, enabled, trigger_type,
-                         json.dumps(trigger_config, ensure_ascii=False),
-                         json.dumps(conditions, ensure_ascii=False),
-                         logic, tree_json, json.dumps(actions, ensure_ascii=False),
-                         stop_on_error, now, now),
-                    )
-                    conn.commit()
-                    return cur.lastrowid
-                finally:
-                    conn.close()
-
-            new_id = await self._exec_in_executor(hass, _insert)
-            next_run = None
-            manager = hass.data.get(DOMAIN, {}).get("automation_manager")
-            if manager:
-                next_run = await manager.recompute_next_run(new_id)
-                # 【v6.14.76】规则变了 → 重建状态监听（状态触发型靠它才会被订阅）
-                await manager.reload_state_watch()
-            return self.json({"success": True, "id": new_id, "next_run": next_run})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
-class AutomationItemView(_BaseDBView):
-    """自动化配置：修改（部分更新）+ 删除。"""
-
-    url = "/api/ha_data_store/automations/{auto_id}"
-    name = "api:ha_data_store:automations_item"
-
-    async def put(self, request, auto_id: str = ""):
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        try:
-            auto_id = int(auto_id)
-        except Exception:
-            return self.json({"success": False, "error": "auto_id 无效"}, status_code=400)
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        db_path = self._db_path
-        try:
-            fields: list[str] = []
-            params: list = []
-            if "name" in body:
-                fields.append("name = ?")
-                params.append(str(body["name"] or "").strip())
-            if "enabled" in body:
-                fields.append("enabled = ?")
-                params.append(1 if body["enabled"] else 0)
-            if "trigger_type" in body:
-                ttype = str(body["trigger_type"] or "").strip()
-                # 【v6.14.80】与新增路径同步加入 state
-                if ttype not in AUTOMATION_TRIGGER_TYPES:
-                    return self.json(
-                        {"success": False, "error": "trigger_type 仅支持 time / interval / state"},
-                        status_code=400,
-                    )
-                fields.append("trigger_type = ?")
-                params.append(ttype)
-            if "trigger_config" in body:
-                cfg = _json_field(body["trigger_config"], {})
-                if not isinstance(cfg, dict):
-                    cfg = {}
-                fields.append("trigger_config = ?")
-                params.append(json.dumps(cfg, ensure_ascii=False))
-            if "conditions" in body:
-                conds = _json_field(body["conditions"], [])
-                if not isinstance(conds, list):
-                    conds = []
-                fields.append("conditions = ?")
-                params.append(json.dumps(conds, ensure_ascii=False))
-            if "logic" in body:
-                logic = str(body["logic"] or "all").strip()
-                if logic not in ("all", "any"):
-                    logic = "all"
-                fields.append("logic = ?")
-                params.append(logic)
-            # 【v6.14.93】条件分组树（新数据）。传 null / 空 dict = 清空，回到老平铺模式
-            if "condition_tree" in body:
-                tree = _json_field(body["condition_tree"], None)
-                tree_json = (json.dumps(tree, ensure_ascii=False)
-                             if isinstance(tree, dict) and tree.get("items") else "")
-                fields.append("condition_tree = ?")
-                params.append(tree_json)
-            if "actions" in body:
-                acts = _json_field(body["actions"], [])
-                if not isinstance(acts, list):
-                    acts = []
-                fields.append("actions = ?")
-                params.append(json.dumps(acts, ensure_ascii=False))
-            if "stop_on_error" in body:
-                fields.append("stop_on_error = ?")
-                params.append(1 if body["stop_on_error"] else 0)
-            if not fields:
-                return self.json({"success": False, "error": "没有可更新的字段"}, status_code=400)
-            # 修改后强制重新计算 next_run（旧值作废，避免过期立即触发）
-            fields.append("next_run = ''")
-            fields.append("updated_at = ?")
-            params.append(_get_local_iso(DEFAULT_TIMEZONE))
-            params.append(auto_id)
-
-            def _update() -> int:
-                conn = sqlite3.connect(db_path)
-                try:
-                    cur = conn.execute(
-                        f"UPDATE {TABLE_AUTOMATIONS} SET {', '.join(fields)} WHERE id = ?",
-                        params,
-                    )
-                    conn.commit()
-                    return cur.rowcount
-                finally:
-                    conn.close()
-
-            affected = await self._exec_in_executor(hass, _update)
-            if not affected:
-                return self.json({"success": False, "error": "自动化不存在"}, status_code=404)
-            next_run = None
-            manager = hass.data.get(DOMAIN, {}).get("automation_manager")
-            if manager:
-                next_run = await manager.recompute_next_run(auto_id)
-                # 【v6.14.76】改过的规则要重新订阅（实体可能换了、可能从定时改成状态触发）
-                await manager.reload_state_watch()
-            return self.json({"success": True, "id": auto_id, "next_run": next_run})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
-
-    async def delete(self, request, auto_id: str = ""):
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        try:
-            auto_id = int(auto_id)
-        except Exception:
-            return self.json({"success": False, "error": "auto_id 无效"}, status_code=400)
-        db_path = self._db_path
-
-        def _delete() -> int:
-            conn = sqlite3.connect(db_path)
-            try:
-                cur = conn.execute(
-                    f"DELETE FROM {TABLE_AUTOMATIONS} WHERE id = ?", (auto_id,)
-                )
-                conn.commit()
-                return cur.rowcount
-            finally:
-                conn.close()
-
-        try:
-            affected = await self._exec_in_executor(hass, _delete)
-            if not affected:
-                return self.json({"success": False, "error": "自动化不存在"}, status_code=404)
-            # 【v6.14.76】删掉的规则必须解绑 —— 否则状态监听还留着它，
-            #   下次状态变化会执行一条用户以为已经删掉的规则。
-            manager = hass.data.get(DOMAIN, {}).get("automation_manager")
-            if manager:
-                await manager.reload_state_watch()
-            return self.json({"success": True, "id": auto_id})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
-class AutomationRunView(_BaseDBView):
-    """手动触发自动化（?force=1 跳过条件直接执行）。"""
-
-    url = "/api/ha_data_store/automations/{auto_id}/run"
-    name = "api:ha_data_store:automations_run"
-
-    async def post(self, request, auto_id: str = ""):
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        try:
-            auto_id = int(auto_id)
-        except Exception:
-            return self.json({"success": False, "error": "auto_id 无效"}, status_code=400)
-        force = request.query.get("force", "") in ("1", "true", "True", "yes", "on")
-        # 【v6.14.92】?dry=1 → 只算条件、不执行动作
-        dry = request.query.get("dry", "") in ("1", "true", "True", "yes", "on")
-        manager = hass.data.get(DOMAIN, {}).get("automation_manager")
-        if not manager:
-            return self.json({"success": False, "error": "自动化引擎未运行"}, status_code=500)
-        try:
-            result = await manager.run_by_id(auto_id, force=force, dry_run=dry)
-            return self.json(result)
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
-class AutomationLogsView(_BaseDBView):
-    """自动化执行记录：分页查询 + 清理。"""
-
-    url = "/api/ha_data_store/automation_logs"
-    name = "api:ha_data_store:automation_logs"
-
-    async def get(self, request):
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        auto_id = (request.query.get("automation_id") or "").strip()
-        status = (request.query.get("status") or "").strip()
-        keyword = (request.query.get("keyword") or "").strip()
-        date = (request.query.get("date") or "").strip()
-        try:
-            page = max(1, int(request.query.get("page", 1) or 1))
-        except Exception:
-            page = 1
-        try:
-            size = max(1, min(200, int(request.query.get("limit", 0) or 0)))
-        except Exception:
-            size = 0
-        if not size:
-            try:
-                size = max(1, min(200, int(request.query.get("size", 20) or 20)))
-            except Exception:
-                size = 20
-        try:
-            offset = max(0, int(request.query.get("offset", 0) or 0))
-        except Exception:
-            offset = 0
-        offset_val = offset if offset else (page - 1) * size
-        db_path = self._db_path
-
-        def _load() -> tuple[int, list[dict]]:
-            conn = sqlite3.connect(db_path)
-            try:
-                conn.row_factory = sqlite3.Row
-                where, params = [], []
-                if auto_id:
-                    where.append("automation_id = ?")
-                    params.append(auto_id)
-                if keyword:
-                    where.append("automation_name LIKE ?")
-                    params.append(f"%{keyword}%")
-                if status:
-                    where.append("status = ?")
-                    params.append(status)
-                if date:
-                    where.append("substr(trigger_time,1,10) = ?")
-                    params.append(date)
-                where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-                total = conn.execute(
-                    f"SELECT COUNT(*) AS c FROM {TABLE_AUTOMATION_LOGS} {where_sql}", params
-                ).fetchone()["c"]
-                stats_row = conn.execute(
-                    f"SELECT COUNT(*) AS run_count, "
-                    f"SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS success_count, "
-                    f"SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count, "
-                    f"SUM(CASE WHEN status = 'partial_failed' THEN 1 ELSE 0 END) AS partial_failed_count, "
-                    f"SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped_count, "
-                    f"AVG(duration_ms) AS avg_duration_ms, "
-                    f"MIN(duration_ms) AS min_duration_ms, "
-                    f"MAX(duration_ms) AS max_duration_ms, "
-                    f"MAX(trigger_time) AS last_run, "
-                    f"MIN(trigger_time) AS first_run "
-                    f"FROM {TABLE_AUTOMATION_LOGS} {where_sql}",
-                    params,
-                ).fetchone()
-                stats = {k: (v or 0) for k, v in dict(stats_row).items()}
-                stats["avg_duration_ms"] = round(stats["avg_duration_ms"], 1) if stats["avg_duration_ms"] else 0
-                stats["min_duration_ms"] = stats["min_duration_ms"] or 0
-                stats["max_duration_ms"] = stats["max_duration_ms"] or 0
-                stats["success_rate"] = round(stats["success_count"] / stats["run_count"] * 100, 1) if stats["run_count"] else 0.0
-                rows = [dict(r) for r in conn.execute(
-                    f"SELECT * FROM {TABLE_AUTOMATION_LOGS} {where_sql} "
-                    f"ORDER BY id DESC LIMIT ? OFFSET ?",
-                    params + [size, offset_val],
-                ).fetchall()]
-                return total, stats, rows
-            finally:
-                conn.close()
-
-        try:
-            total, stats, rows = await self._exec_in_executor(hass, _load)
-            for row in rows:
-                row["conditions_checked"] = _json_field(row.get("conditions_checked"), [])
-                row["actions_result"] = _json_field(row.get("actions_result"), [])
-            return self.json({
-                "success": True, "total": total, "page": page, "size": size,
-                "run_count": stats.get("run_count", 0),
-                "success_count": stats.get("success_count", 0),
-                "stats": stats, "items": rows,
-            })
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
-
-    async def delete(self, request):
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        try:
-            days = max(1, int(request.query.get("days", 0) or 0))
-        except Exception:
-            days = 0
-        auto_id = (request.query.get("automation_id") or "").strip()
-        db_path = self._db_path
-
-        def _clean() -> int:
-            conn = sqlite3.connect(db_path)
-            try:
-                if auto_id:
-                    cur = conn.execute(
-                        f"DELETE FROM {TABLE_AUTOMATION_LOGS} WHERE automation_id = ?",
-                        (auto_id,),
-                    )
-                elif days > 0:
-                    # 与引擎写入格式保持一致（YYYY-MM-DD HH:MM:SS，空格分隔）
-                    cutoff_str = (
-                        datetime.utcnow()
-                        + timedelta(hours=DEFAULT_TIMEZONE, days=-days)
-                    ).strftime("%Y-%m-%d %H:%M:%S")
-                    cur = conn.execute(
-                        f"DELETE FROM {TABLE_AUTOMATION_LOGS} WHERE created_at < ?",
-                        (cutoff_str,),
-                    )
-                else:
-                    return -1
-                conn.commit()
-                return cur.rowcount
-            finally:
-                conn.close()
-
-        try:
-            affected = await self._exec_in_executor(hass, _clean)
-            if affected < 0:
-                return self.json(
-                    {"success": False, "error": "需要 days 或 automation_id 参数"}, status_code=400
-                )
-            return self.json({"success": True, "deleted": affected})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
-class AutomationLookupView(_BaseDBView):
-    """按名称查询指定自动化的详细信息（完整配置 + 执行统计 + 最近执行记录）。
-
-    GET /api/ha_data_store/automation_lookup?name=自动化名称[&fuzzy=1][&date=YYYY-MM-DD][&limit=5]
-    - 默认精确匹配（name = ?）；传 fuzzy=1 时改为 LIKE 模糊匹配
-    - date 可选：recent_logs 仅返回指定日期的执行记录（按 trigger_time 日期过滤）
-    - limit 可选：recent_logs 条数限制（默认 5，上限 50）
-    - 返回 items 数组（按 id 倒序，同名/模糊匹配的全部返回），每项含：
-        trigger_config / conditions / actions（JSON 已解析）
-        run_count / success_count / failed_count / skipped_count 统计
-        recent_logs：最近执行记录（含 conditions_checked / actions_result 已解析）
-    """
-
-    url = "/api/ha_data_store/automation_lookup"
-    name = "api:ha_data_store:automation_lookup"
-
-    async def get(self, request):
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        name = (request.query.get("name") or "").strip()
-        if not name:
-            return self.json({"success": False, "error": "name 不能为空"}, status_code=400)
-        fuzzy = (request.query.get("fuzzy") or "").strip() in ("1", "true", "True", "yes", "on")
-        date = (request.query.get("date") or "").strip()
-        try:
-            log_limit = max(1, min(50, int(request.query.get("limit", 5) or 5)))
-        except Exception:
-            log_limit = 5
-        db_path = self._db_path
-
-        def _load() -> list[dict]:
-            conn = sqlite3.connect(db_path)
-            try:
-                conn.row_factory = sqlite3.Row
-                if fuzzy:
-                    rows = conn.execute(
-                        f"SELECT * FROM {TABLE_AUTOMATIONS} WHERE name LIKE ? ORDER BY id DESC",
-                        (f"%{name}%",),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        f"SELECT * FROM {TABLE_AUTOMATIONS} WHERE name = ? ORDER BY id DESC",
-                        (name,),
-                    ).fetchall()
-                items = []
-                for r in rows:
-                    item = dict(r)
-                    stats = conn.execute(
-                        f"SELECT COUNT(*) AS run_count, "
-                        f"SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS success_count, "
-                        f"SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count, "
-                        f"SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped_count "
-                        f"FROM {TABLE_AUTOMATION_LOGS} WHERE automation_id = ?",
-                        (item["id"],),
-                    ).fetchone()
-                    item.update({k: (v or 0) for k, v in dict(stats).items()})
-                    logs = conn.execute(
-                        f"SELECT * FROM {TABLE_AUTOMATION_LOGS} WHERE automation_id = ? "
-                        f"AND substr(trigger_time,1,10) = ? "
-                        f"ORDER BY id DESC LIMIT ?",
-                        (item["id"], date, log_limit),
-                    ).fetchall() if date else conn.execute(
-                        f"SELECT * FROM {TABLE_AUTOMATION_LOGS} WHERE automation_id = ? "
-                        f"ORDER BY id DESC LIMIT ?",
-                        (item["id"], log_limit),
-                    ).fetchall()
-                    item["recent_logs"] = [dict(l) for l in logs]
-                    items.append(item)
-                return items
-            finally:
-                conn.close()
-
-        try:
-            items = await self._exec_in_executor(hass, _load)
-            if not items:
-                return self.json(
-                    {"success": False, "error": f"未找到自动化: {name}"}, status_code=404
-                )
-            for item in items:
-                item["trigger_config"] = _json_field(item.get("trigger_config"), {})
-                item["conditions"] = _json_field(item.get("conditions"), [])
-                item["actions"] = _json_field(item.get("actions"), [])
-                for log in item.get("recent_logs") or []:
-                    log["conditions_checked"] = _json_field(log.get("conditions_checked"), [])
-                    log["actions_result"] = _json_field(log.get("actions_result"), [])
-            return self.json({"success": True, "total": len(items), "items": items})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
-class AutomationStatsView(_BaseDBView):
-    """自动化运行统计汇总（日常使用）。
-
-    GET /api/ha_data_store/automation_stats?[date=YYYY-MM-DD][&limit=20]
-    - date 可选：指定"今日统计"的日期（默认系统当前日期，东八区）
-    - limit 可选：排行条数（默认 20，上限 50）
-    - 返回三部分：
-        today    : 指定日期执行统计（run_count/success/failed/skipped + date）
-        total    : 全部累计统计（同上 + automation_count 自动化总数）
-        ranking  : 各自动化执行排行（run_count DESC，含 success_rate 成功率）
-    """
-
-    url = "/api/ha_data_store/automation_stats"
-    name = "api:ha_data_store:automation_stats"
-
-    async def get(self, request):
-        hass: HomeAssistant = request.app["hass"]
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        date = (request.query.get("date") or "").strip()
-        try:
-            limit = max(1, min(50, int(request.query.get("limit", 20) or 20)))
-        except Exception:
-            limit = 20
-        db_path = self._db_path
-
-        def _load() -> dict:
-            conn = sqlite3.connect(db_path)
-            try:
-                conn.row_factory = sqlite3.Row
-                if not date:
-                    date = (datetime.utcnow() + timedelta(hours=DEFAULT_TIMEZONE)).strftime("%Y-%m-%d")
-
-                def _stat(where_sql: str = "", params: tuple = ()) -> dict:
-                    row = conn.execute(
-                        f"SELECT COUNT(*) AS run_count, "
-                        f"SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS success_count, "
-                        f"SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count, "
-                        f"SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped_count "
-                        f"FROM {TABLE_AUTOMATION_LOGS} {where_sql}",
-                        params,
-                    ).fetchone()
-                    return {k: (v or 0) for k, v in dict(row).items()}
-
-                today = _stat("WHERE substr(trigger_time,1,10) = ?", (date,))
-                today["date"] = date
-                total = _stat()
-                total["automation_count"] = conn.execute(
-                    f"SELECT COUNT(*) AS c FROM {TABLE_AUTOMATIONS}"
-                ).fetchone()["c"]
-                ranking = [dict(r) for r in conn.execute(
-                    f"SELECT automation_id, automation_name, "
-                    f"COUNT(*) AS run_count, "
-                    f"SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS success_count, "
-                    f"SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count, "
-                    f"SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped_count, "
-                    f"MAX(trigger_time) AS last_run "
-                    f"FROM {TABLE_AUTOMATION_LOGS} "
-                    f"GROUP BY automation_id, automation_name "
-                    f"ORDER BY run_count DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()]
-                for r in ranking:
-                    r["run_count"] = r.get("run_count") or 0
-                    r["success_count"] = r.get("success_count") or 0
-                    r["failed_count"] = r.get("failed_count") or 0
-                    r["skipped_count"] = r.get("skipped_count") or 0
-                    rate = (r["success_count"] / r["run_count"] * 100) if r["run_count"] else 0.0
-                    r["success_rate"] = round(rate, 1)
-                return {"today": today, "total": total, "ranking": ranking}
-            finally:
-                conn.close()
-
-        try:
-            result = await self._exec_in_executor(hass, _load)
-            return self.json({"success": True, **result})
-        except Exception as exc:
-            return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
 # =========================================================================== #
@@ -17118,337 +12270,19 @@ class AutomationStatsView(_BaseDBView):
 #    · 鉴权复用 _check_api_enabled（?key=），不新增开关。                       #
 # =========================================================================== #
 
-def _notification_manager(hass: HomeAssistant):
-    """取 NotificationManager（集成未就绪时返回 None）。"""
-    return hass.data.get(DOMAIN, {}).get("notification_manager")
 
 
-def _parse_id_list(raw: Any) -> list[int]:
-    """把 "1,2,3" / [1,2] / [1,"2"] 统一成去重后的 int 列表。"""
-    items: list[int] = []
-    if isinstance(raw, str):
-        raw = raw.replace("，", ",").split(",")
-    if not isinstance(raw, (list, tuple)):
-        return items
-    for x in raw:
-        s = str(x).strip()
-        if s.isdigit():
-            v = int(s)
-            if v not in items:
-                items.append(v)
-    return items
 
 
-class NotificationsView(_BaseDBView):
-    """通知列表 / 发送 / 批量删除。
-
-    GET    /api/ha_data_store/notifications?key=..&limit=20&offset=0
-             &unread_only=1&category=..&level=..&since=<毫秒>
-    POST   /api/ha_data_store/notifications?key=..[&dry=1]   Body 即载荷契约
-    DELETE /api/ha_data_store/notifications?key=..&ids=1,2  或  &mode=read|all
-    """
-
-    url = "/api/ha_data_store/notifications"
-    name = "api:ha_data_store:notifications"
-
-    async def get(self, request: web.Request) -> web.Response:
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        hass: HomeAssistant = request.app["hass"]
-        manager = _notification_manager(hass)
-        if manager is None:
-            return self.json({"success": False, "error": "通知模块未就绪"}, status_code=503)
-        q = request.query
-        try:
-            limit = int(q.get("limit", 20))
-            offset = int(q.get("offset", 0))
-            since = int(q.get("since", 0) or 0)
-        except (TypeError, ValueError):
-            return self.json({"success": False, "error": "分页参数非法"}, status_code=400)
-        result = await manager.list_notifications(
-            limit=limit,
-            offset=offset,
-            unread_only=str(q.get("unread_only", "")).lower() in ("1", "true", "yes"),
-            category=str(q.get("category", "") or ""),
-            level=str(q.get("level", "") or ""),
-            since=since,
-            user_id=str(q.get("user", "") or ""),
-        )
-        return self.json(result)
-
-    async def post(self, request: web.Request) -> web.Response:
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        hass: HomeAssistant = request.app["hass"]
-        manager = _notification_manager(hass)
-        if manager is None:
-            return self.json({"success": False, "error": "通知模块未就绪"}, status_code=503)
-        try:
-            body = await request.json()
-        except Exception:
-            return self.json({"success": False, "error": "请求体不是合法的 JSON"}, status_code=400)
-        if not isinstance(body, dict):
-            return self.json({"success": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
-        dry = str(request.query.get("dry", "")).lower() in ("1", "true", "yes") or bool(body.get("dry"))
-        payload = body.get("payload") if isinstance(body.get("payload"), dict) else body
-        result = await manager.send(payload, source={"type": "api"}, dry=dry)
-        return self.json(result, status_code=200 if result.get("success") else 400)
-
-    async def delete(self, request: web.Request) -> web.Response:
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        hass: HomeAssistant = request.app["hass"]
-        manager = _notification_manager(hass)
-        if manager is None:
-            return self.json({"success": False, "error": "通知模块未就绪"}, status_code=503)
-        q = request.query
-        mode = str(q.get("mode", "") or "").strip().lower() or None
-        ids = _parse_id_list(q.get("ids", ""))
-        removed = await manager.remove(ids=ids, mode=mode)
-        await manager.refresh_sensor()
-        return self.json({"success": True, "removed": removed})
 
 
-class NotificationItemView(_BaseDBView):
-    """单条通知：查看全文 / 已读状态 / 删除。
-
-    GET    /api/ha_data_store/notifications/{id}?key=..
-    PUT    /api/ha_data_store/notifications/{id}?key=..   Body: {"read": true|false}
-    DELETE /api/ha_data_store/notifications/{id}?key=..
-    """
-
-    url = "/api/ha_data_store/notifications/{notification_id}"
-    name = "api:ha_data_store:notification_item"
-
-    async def get(self, request: web.Request, notification_id: str = "") -> web.Response:
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        hass: HomeAssistant = request.app["hass"]
-        manager = _notification_manager(hass)
-        if manager is None:
-            return self.json({"success": False, "error": "通知模块未就绪"}, status_code=503)
-        if not str(notification_id).isdigit():
-            return self.json({"success": False, "error": "id 非法"}, status_code=400)
-        item = await manager.get(int(notification_id))
-        if item is None:
-            return self.json({"success": False, "error": "通知不存在"}, status_code=404)
-        return self.json({"success": True, "item": item})
-
-    async def put(self, request: web.Request, notification_id: str = "") -> web.Response:
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        hass: HomeAssistant = request.app["hass"]
-        manager = _notification_manager(hass)
-        if manager is None:
-            return self.json({"success": False, "error": "通知模块未就绪"}, status_code=503)
-        if not str(notification_id).isdigit():
-            return self.json({"success": False, "error": "id 非法"}, status_code=400)
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        read = bool(body.get("read", True)) if isinstance(body, dict) else True
-        nid = int(notification_id)
-        marked = (
-            await manager.mark_read(ids=[nid]) if read
-            else await manager.mark_unread(ids=[nid])
-        )
-        await manager.refresh_sensor()
-        return self.json({"success": True, "id": nid, "read": read, "changed": marked})
-
-    async def delete(self, request: web.Request, notification_id: str = "") -> web.Response:
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        hass: HomeAssistant = request.app["hass"]
-        manager = _notification_manager(hass)
-        if manager is None:
-            return self.json({"success": False, "error": "通知模块未就绪"}, status_code=503)
-        if not str(notification_id).isdigit():
-            return self.json({"success": False, "error": "id 非法"}, status_code=400)
-        removed = await manager.remove(ids=[int(notification_id)])
-        await manager.refresh_sensor()
-        return self.json({"success": True, "removed": removed})
 
 
-class NotificationsMarkView(_BaseDBView):
-    """批量已读 / 批量标为未读。
-
-    POST /api/ha_data_store/notifications_mark?key=..
-      Body: {"ids": [1,2]} 或 {"all": true}；{"read": false} 表示标为未读（默认 true）
-    """
-
-    url = "/api/ha_data_store/notifications_mark"
-    name = "api:ha_data_store:notifications_mark"
-
-    async def post(self, request: web.Request) -> web.Response:
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        hass: HomeAssistant = request.app["hass"]
-        manager = _notification_manager(hass)
-        if manager is None:
-            return self.json({"success": False, "error": "通知模块未就绪"}, status_code=503)
-        try:
-            body = await request.json()
-        except Exception:
-            return self.json({"success": False, "error": "请求体不是合法的 JSON"}, status_code=400)
-        body = body if isinstance(body, dict) else {}
-        all_ = bool(body.get("all"))
-        ids = _parse_id_list(body.get("ids"))
-        if not all_ and not ids:
-            return self.json({"success": False, "error": "ids 与 all 至少要给一个"}, status_code=400)
-        read = bool(body.get("read", True))
-        marked = (
-            await manager.mark_read(ids=ids, all_=all_) if read
-            else await manager.mark_unread(ids=ids, all_=all_)
-        )
-        await manager.refresh_sensor()
-        return self.json({"success": True, "marked": marked, "read": read})
 
 
-class NotificationTargetsView(_BaseDBView):
-    """可用收件人（hass 里注册的 notify.* 平台服务）。
-
-    GET /api/ha_data_store/notification_targets?key=..
-      → {"success":1, "count":2, "targets":[{"service":"notify.mobile_app_x","name":"..."}]}
-    """
-
-    url = "/api/ha_data_store/notification_targets"
-    name = "api:ha_data_store:notification_targets"
-
-    async def get(self, request: web.Request) -> web.Response:
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        hass: HomeAssistant = request.app["hass"]
-        manager = _notification_manager(hass)
-        if manager is None:
-            return self.json({"success": False, "error": "通知模块未就绪"}, status_code=503)
-        items = manager.targets()
-        return self.json({"success": True, "count": len(items), "targets": items})
 
 
-class NotificationUsersView(_BaseDBView):
-    """HA 用户 + 各自名下的 notify 服务（动作行「收件用户 / 通知设备」下拉的数据源）。
-
-    GET /api/ha_data_store/notification_users?key=..
-      → {"success":1, "count":2, "users":[
-           {"user_id":"abc","name":"张三","is_admin":true,
-            "services":[{"service":"notify.mobile_app_iphone","device_name":"iPhone 15"}]}
-         ]}
-
-    没有设备的用户也会返回（services 为空），前端据此禁用勾选。
-    匹配不上用户的 notify 服务归到 user_id="" 的「未关联用户」分组，保证不漏。
-    """
-
-    url = "/api/ha_data_store/notification_users"
-    name = "api:ha_data_store:notification_users"
-
-    async def get(self, request: web.Request) -> web.Response:
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        hass: HomeAssistant = request.app["hass"]
-        manager = _notification_manager(hass)
-        if manager is None:
-            return self.json({"success": False, "error": "通知模块未就绪"}, status_code=503)
-        users = await manager.users_with_targets()
-        # 有设备的排前面，同组按名字排序
-        users.sort(key=lambda u: (0 if u["services"] else 1, str(u["name"])))
-        return self.json({"success": True, "count": len(users), "users": users})
 
 
-class NotificationDatesView(_BaseDBView):
-    """通知的日期分布（前端「今日 / 昨天 / 指定日期」选择器用）。
-
-    GET /api/ha_data_store/notification_dates?key=..
-      → {"success": true, "count": 2, "months": ["2026-11", "2026-10"]}
-
-    GET /api/ha_data_store/notification_dates?key=..&month=2026-11
-      → {"success": true, "count": 2, "month": "2026-11",
-         "dates": ["2026-11-16", "2026-11-17"]}
-
-    格式与 project 里同类接口（`room_data_dates` / `device_data_dates`）一致：
-    `dates` 是**日期字符串数组**（升序），不是对象数组。
-    归组按**本地时区**（与 sensor 的「今日」同一口径），不依赖 SQLite 的 localtime。
-    数据量级：90 天 × 每天 100 条 ≈ 9000 行，一次全表扫描 + Python 归组，几十毫秒。
-    """
-
-    url = "/api/ha_data_store/notification_dates"
-    name = "api:ha_data_store:notification_dates"
-
-    async def get(self, request: web.Request) -> web.Response:
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        hass: HomeAssistant = request.app["hass"]
-        db_path = hass.data.get(DOMAIN, {}).get("db_path")
-        if not db_path:
-            return self.json({"success": False, "error": "数据库未就绪"}, status_code=503)
-        month = str(request.query.get("month", "") or "").strip()
-        from .notifications import build_date_index
-
-        res = await hass.async_add_executor_job(build_date_index, db_path, month)
-        if not res.get("ok"):
-            return self.json(
-                {"success": False, "error": res.get("error") or "查询失败"},
-                status_code=400,
-            )
-        out = {"success": True}
-        out.update({k: v for k, v in res.items() if k != "ok"})
-        return self.json(out)
 
 
-class NotificationAssetView(_BaseDBView):
-    """通知附件代理：把 config 目录内的文件流式返回给前端。
-
-    GET /api/ha_data_store/notification_asset?key=..&path=<config 相对路径 | 绝对路径>
-
-    · 只允许 config 目录内（realpath 解析后再比对，`../` 与符号链接都逃不出去）
-    · 黑名单：.storage / .cloud / ssl / secrets.yaml / 数据库本体（后缀 .db/.sqlite*）
-    · web.FileResponse 流式返回，自带 Range —— 视频可以拖进度条
-    """
-
-    url = "/api/ha_data_store/notification_asset"
-    name = "api:ha_data_store:notification_asset"
-
-    async def get(self, request: web.Request) -> web.Response:
-        if (resp := self._check_api_enabled(request)):
-            return resp
-        hass: HomeAssistant = request.app["hass"]
-        raw = str(request.query.get("path", "") or "").strip()
-        if not raw:
-            return self.json({"success": False, "error": "缺少 path 参数"}, status_code=400)
-
-        config_dir = hass.config.path()
-        try:
-            base = os.path.realpath(config_dir)
-            candidate = raw
-            if candidate.startswith("/local/"):
-                candidate = os.path.join(config_dir, "www", candidate[len("/local/"):])
-            elif candidate.startswith("/config/"):
-                # HA 生态常见写法：/config/xxx → config 相对路径
-                candidate = os.path.join(config_dir, candidate[len("/config/"):])
-            elif not os.path.isabs(candidate):
-                candidate = os.path.join(config_dir, candidate)
-            real = os.path.realpath(candidate)
-        except Exception as exc:  # noqa: BLE001
-            return self.json({"success": False, "error": f"路径非法: {exc}"}, status_code=400)
-
-        # 必须在 config 目录内（realpath 已展开符号链接）
-        if real != base and not real.startswith(base + os.sep):
-            return self.json({"success": False, "error": "路径越界"}, status_code=403)
-
-        rel = os.path.relpath(real, base)
-        parts = [p for p in rel.split(os.sep) if p]
-        if parts and parts[0] in NOTIFICATION_ASSET_DENY_DIRS:
-            return self.json({"success": False, "error": "该目录不允许访问"}, status_code=403)
-        if parts and parts[-1] in NOTIFICATION_ASSET_DENY_FILES:
-            return self.json({"success": False, "error": "该文件不允许访问"}, status_code=403)
-        lower = real.lower()
-        if any(lower.endswith(suf) for suf in NOTIFICATION_ASSET_DENY_SUFFIX):
-            return self.json({"success": False, "error": "该文件不允许访问"}, status_code=403)
-
-        if not os.path.isfile(real):
-            return self.json({"success": False, "error": "文件不存在"}, status_code=404)
-
-        return web.FileResponse(
-            real,
-            headers={"Cache-Control": "private, max-age=3600"},
-        )

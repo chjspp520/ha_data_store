@@ -203,8 +203,8 @@ class BridgeClimate(ClimateEntity, BridgeBaseEntity):
         if mode:
             try:
                 self._attr_hvac_mode = HVACMode(mode)
-            except ValueError:
-                pass
+            except ValueError as exc:
+                _LOGGER.debug("bridge_entities.py:207 忽略异常: %s", exc)
         # 不更新 hvac_modes，保持本地列表（桥接应报告自己能支持的模式）
         self._attr_native_current_temperature = attributes.get("current_temperature")
         t = attributes.get("temperature")
@@ -334,8 +334,8 @@ class BridgeNumber(NumberEntity, BridgeBaseEntity):
     def _bridge_update_from_remote(self, state: str, attributes: dict) -> None:
         try:
             self._attr_native_value = float(state)
-        except (ValueError, TypeError):
-            pass
+        except (ValueError, TypeError) as exc:
+            _LOGGER.debug("bridge_entities.py:338 忽略异常: %s", exc)
 
     async def async_set_native_value(self, value: float) -> None:
         if await self._service_call("number", "set_value", {"value": value}):
@@ -446,7 +446,7 @@ def get_bridge_entities_for_platform(
         return []
 
     try:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(

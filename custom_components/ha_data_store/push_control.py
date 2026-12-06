@@ -1049,7 +1049,7 @@ def write_control_log(
     global _control_log_writes
     import json as _json
     try:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.execute(CONTROL_LOG_TABLE_SQL)
             conn.execute(
@@ -1220,8 +1220,8 @@ async def _log_async(hass: HomeAssistant, entity_id: str, action: str,
             write_control_log, db_path, target_id, entity_id, action, service,
             params, success, error, client_ip, "api",
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("push_control.py:1224 忽略异常: %s", exc)
 
 
 def _truthy(value: Any) -> bool:

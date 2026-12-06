@@ -248,8 +248,8 @@ class TimerElvesCoordinator:
             try:
                 if unsub:
                     unsub()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("timer_elves.py:252 忽略异常: %s", exc)
         self._unsubs.clear()
         for h in list(self.timers.values()):
             if h: h()
@@ -268,7 +268,7 @@ class TimerElvesCoordinator:
     async def _init_db_table(self) -> None:
         """确保 timer_tasks 表存在（含冗余查询列与索引）。"""
         def _init():
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=30)
             try:
                 conn.execute(f"""
                     CREATE TABLE IF NOT EXISTS {TABLE_TIMER_TASKS} (
@@ -407,7 +407,7 @@ class TimerElvesCoordinator:
             placeholders = ", ".join(["?"] * (3 + len(self._DB_COLUMNS)))
 
             def _save():
-                conn = sqlite3.connect(self.db_path)
+                conn = sqlite3.connect(self.db_path, timeout=30)
                 try:
                     c = conn.cursor()
                     c.executemany(
@@ -449,7 +449,7 @@ class TimerElvesCoordinator:
             return 0
 
         def _del():
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=30)
             try:
                 conn.executemany(
                     f"DELETE FROM {TABLE_TIMER_TASKS} WHERE task_id = ?",
@@ -469,7 +469,7 @@ class TimerElvesCoordinator:
     async def _delete_all_history_in_db(self) -> int:
         """删除库中全部非活跃任务行（清空历史用）。"""
         def _del():
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=30)
             try:
                 cursor = conn.execute(
                     f"DELETE FROM {TABLE_TIMER_TASKS} WHERE status != 'active'"
@@ -502,7 +502,7 @@ class TimerElvesCoordinator:
             )
 
             def _purge():
-                conn = sqlite3.connect(self.db_path)
+                conn = sqlite3.connect(self.db_path, timeout=30)
                 try:
                     cursor = conn.execute(
                         f"DELETE FROM {TABLE_TIMER_TASKS} "
@@ -537,7 +537,7 @@ class TimerElvesCoordinator:
         """从 SQLite 恢复所有任务并重新调度。"""
         try:
             def _load():
-                conn = sqlite3.connect(self.db_path)
+                conn = sqlite3.connect(self.db_path, timeout=30)
                 try:
                     rows = conn.execute(
                         f"SELECT task_id, task_data FROM {TABLE_TIMER_TASKS}"
@@ -673,8 +673,8 @@ class TimerElvesCoordinator:
                 if dt.tzinfo is None:
                     return dt.replace(tzinfo=self.tz)
                 return dt.astimezone(self.tz)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("timer_elves.py:677 忽略异常: %s", exc)
             dt = datetime.strptime(iso_str, "%Y-%m-%dT%H:%M:%S")
             return dt.replace(tzinfo=self.tz)
         except Exception as e:
@@ -1549,8 +1549,8 @@ class TimerElvesCoordinator:
         if ad.get("temperature") is not None:
             try:
                 ad["temperature"] = float(ad["temperature"])
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                _LOGGER.debug("timer_elves.py:1553 忽略异常: %s", exc)
         return ad
 
     def _generate_action_from_catalog(
@@ -2220,8 +2220,8 @@ class TimerElvesCoordinator:
             name = ((kind_label + " " + str(label)).strip() if label else kind_label)
             tid = td.get("id") or td.get("timer_id") or td.get("schedule_id") or ""
             _push_source_many([entity_id], SOURCE_TYPE_TIMER, tid, name)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("timer_elves.py:2224 忽略异常: %s", exc)
 
     def execute_timer(self, now, timer_id: str, *args, **kwargs) -> None:
         if timer_id in self.tasks:
@@ -2603,8 +2603,8 @@ class TimerElvesCoordinator:
                 if handle:
                     try:
                         handle()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("timer_elves.py:2607 忽略异常: %s", exc)
             td["status"] = "cancelled"
             td["cancelled_at"] = self.datetime_to_iso(self.get_local_now())
             td["execution_result"] = "success" if td.get("executed_at") else "cancelled"
@@ -2808,8 +2808,8 @@ class TimerElvesCoordinator:
                             if handle:
                                 try:
                                     handle()
-                                except Exception:
-                                    pass
+                                except Exception as exc:
+                                    _LOGGER.debug("timer_elves.py:2812 忽略异常: %s", exc)
                         continue
                     info = {
                         "timer_id": tid, "entity_id": timer["entity_id"],
@@ -2979,7 +2979,7 @@ class TimerElvesCoordinator:
         offset = max(0, int(offset or 0))
 
         def _query():
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 where = ["status != 'active'"]
@@ -3128,7 +3128,7 @@ class TimerElvesCoordinator:
         wanted = [e for e in (entities or []) if e]
 
         def _query():
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 where = [f"substr({column},1,7) = ?"]
@@ -3205,7 +3205,7 @@ class TimerElvesCoordinator:
             limit = 500
 
         def _query():
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
                 where = [f"substr({column},1,10) = ?"]
@@ -3641,8 +3641,8 @@ class TimerElvesCoordinator:
                     "[定时精灵] 操作失败 环节=%s 错误=%s",
                     data.get("source_action") or "-", data.get("error", "-"),
                 )
-        except Exception:
-            pass  # 日志写入失败绝不影响定时逻辑
+        except Exception as exc:
+            _LOGGER.debug("timer_elves.py:3645 忽略异常: %s", exc)
 
     def _convert_to_local_time_str(self, iso_str: str) -> str:
         if not iso_str:

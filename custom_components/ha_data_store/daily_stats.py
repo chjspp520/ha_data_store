@@ -841,12 +841,12 @@ class DailyStatsManager:
                 _LOGGER.debug("[daily_stats] 移除实体注册失败 %s", eid, exc_info=True)
             try:
                 self._hass.states.async_remove(eid)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("daily_stats.py:845 忽略异常: %s", exc)
             try:
                 ent.async_remove(force_remove=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("daily_stats.py:849 忽略异常: %s", exc)
         self._days.pop(stat_id, None)
         self._kind.pop(stat_id, None)
         self._open.pop(stat_id, None)
@@ -1132,8 +1132,8 @@ class DailyStatsManager:
             if unsub:
                 try:
                     unsub()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("daily_stats.py:1136 忽略异常: %s", exc)
                 setattr(self, attr, None)
 
     # ---------- 供 API 读取 ---------- #
@@ -1441,6 +1441,13 @@ class DailyStatsActionView(_DailyStatsBaseView):
                     hass, mgr._load_days, stat_id
                 )
                 mgr.push(stat_id)
+                # 顺带重算「一生足迹」最近 30 天的日汇总：
+                # 补全/导入后 distance_m、point_count、transports 要跟着更新
+                try:
+                    from .footprint import recalc_recent_days
+                    await self._exec(hass, recalc_recent_days, self._db_path, 30)
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("[daily_stats] 顺带重算足迹日汇总失败: %s", exc)
                 return self.json({"success": True})
         except Exception as exc:
             _LOGGER.exception("[daily_stats] 动作失败 %s", action)

@@ -78,6 +78,18 @@ _EXT_MIME = {
     ".json": "application/json", ".zip": "application/zip",
 }
 
+# 浏览器 `<video>` **真能播**的容器（截至 2026-11）：
+#   · mp4  (H.264 / AV1) —— 全平台
+#   · webm (VP8/VP9/AV1) —— Chrome / Firefox / Safari 16.4+
+#   · mov  (H.264)       —— Safari 原生，Chrome 视编码而定（ProRes 不行）
+#   · m4v                —— 等价 mp4
+# 其它视频容器（avi / mkv / wmv / flv / ts / 3gp / rmvb / mpeg…）**浏览器一律不支持**：
+#   如果还标成 `video`，前端会渲染一个 `<video>` 黑框、点播放没反应、而且没有任何解释。
+#   标成 `file` 反而正确 —— 用户看到的是一个可下载的文件项，至少能把原片拿走。
+# ⚠️ 以后**不要**为了让 "avi 能预览" 给 `_EXT_MIME` 加 `.avi: video/x-msvideo`：
+#   那只会绕过这里的白名单，直接掉进黑框。
+_VIDEO_PLAYABLE = (".mp4", ".webm", ".mov", ".m4v")
+
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
@@ -251,14 +263,14 @@ class NotificationManager:
         if self._cleanup_unsub is not None:
             try:
                 self._cleanup_unsub()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("notifications.py:267 忽略异常: %s", exc)
             self._cleanup_unsub = None
         if self._midnight_unsub is not None:
             try:
                 self._midnight_unsub()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("notifications.py:273 忽略异常: %s", exc)
             self._midnight_unsub = None
 
     def _migrate_sync(self) -> None:
@@ -703,12 +715,18 @@ class NotificationManager:
     @staticmethod
     def _guess_attach_type(path: str) -> tuple[str, str]:
         """按扩展名猜 (type, mime)。type 只用于前端选渲染方式。"""
-        ext = os.path.splitext(str(path or "").lower())[1]
+        # 有些调用方给的可能是 URL（带 `?key=…` / `#frag`）→ 先切掉再取扩展名，
+        # 否则 `.mp4?key=x` 会被判成未知扩展名、一路降级成 file。
+        raw = str(path or "").split("?")[0].split("#")[0]
+        ext = os.path.splitext(raw.lower())[1]
         mime = _EXT_MIME.get(ext, "")
         if mime.startswith("image/"):
             return "image", mime
         if mime.startswith("video/"):
-            return "video", mime
+            # 只有浏览器能播的容器才标 video，其余降级成 file（见 _VIDEO_PLAYABLE 的说明）
+            if ext in _VIDEO_PLAYABLE:
+                return "video", mime
+            return "file", mime
         if mime.startswith("audio/"):
             return "audio", mime
         return "file", mime or "application/octet-stream"

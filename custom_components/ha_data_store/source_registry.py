@@ -23,9 +23,12 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from datetime import datetime
+
+_LOGGER = logging.getLogger(__name__)
 
 # 队列容量：一次只会有极少数引擎在"执行中"，500 已经非常宽松
 CAPACITY = 500
@@ -114,8 +117,8 @@ def push_many(entity_ids, source_type: str, source_id, source_name: str, ts=None
         for eid in (entity_ids or []):
             if push(eid, source_type, source_id, source_name, ts):
                 count += 1
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("source_registry.py:118 忽略异常: %s", exc)
     return count
 
 
@@ -218,5 +221,5 @@ def clear() -> None:
     try:
         with _lock:
             _items.clear()
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("source_registry.py:222 忽略异常: %s", exc)

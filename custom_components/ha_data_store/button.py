@@ -26,6 +26,7 @@ from datetime import datetime
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -167,9 +168,10 @@ class DatabaseCompressButton(ButtonEntity):
             return {"error": f"数据库文件不存在: {db_path}"}
         try:
             size_before = os.path.getsize(db_path)
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
-                conn.execute("PRAGMA journal_mode=DELETE")
+                # 保持 WAL：先收缩 -wal，再 VACUUM（WAL 下可正常执行）
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 conn.execute("VACUUM")
                 conn.commit()
             finally:
@@ -208,6 +210,58 @@ class DatabaseCompressButton(ButtonEntity):
         )
 
 
+class FootprintScanButton(ButtonEntity):
+    """「一生足迹」设备下的「立即扫描」按钮。"""
+
+    _attr_has_entity_name = True
+    _attr_name = "立即扫描"
+    _attr_icon = "mdi:map-search"
+    _attr_unique_id = f"{DOMAIN}_footprint_scan"
+    _attr_suggested_object_id = "hds_footprint_scan"
+    _forced_entity_id = "button.hds_footprint_scan"
+
+    def __init__(self, hass: HomeAssistant, device_info) -> None:
+        self._hass = hass
+        self._attr_device_info = device_info
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._async_force_entity_id()
+
+    def _async_force_entity_id(self) -> None:
+        """把已注册的按钮 id 修正为 button.hds_footprint_scan（旧拼音长名迁移）。"""
+        try:
+            registry = er.async_get(self._hass)
+            current = registry.async_get_entity_id("button", DOMAIN, self._attr_unique_id)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("[footprint] 读取实体注册表失败: %s", exc)
+            return
+        if not current or current == self._forced_entity_id:
+            return
+        if registry.async_get(self._forced_entity_id):
+            _LOGGER.warning(
+                "[footprint] 目标实体 id %s 已被占用，保留 %s",
+                self._forced_entity_id, current,
+            )
+            return
+        try:
+            registry.async_update_entity(current, new_entity_id=self._forced_entity_id)
+            _LOGGER.info("[footprint] 按钮 id 已修正：%s → %s", current, self._forced_entity_id)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("[footprint] 修正按钮 id 失败（%s）: %s", current, exc)
+
+    async def async_press(self) -> None:
+        manager = self._hass.data.get(DOMAIN, {}).get("footprint_manager")
+        if manager is None:
+            _LOGGER.warning("[footprint] 立即扫描失败：manager 未就绪")
+            return
+        try:
+            result = await manager.async_scan_all()
+            _LOGGER.info("[footprint] 手动扫描完成: %s", result)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("[footprint] 手动扫描失败: %s", exc)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback):
     # 存储回调，供辅助元素动态创建
     hass.data.setdefault(DOMAIN, {})["async_add_button"] = async_add_entities
@@ -216,9 +270,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         identifiers={(DOMAIN, entry.entry_id)},
         name="HA数据统一存储系统", manufacturer="HA数据统一存储系统",
     )
-    async_add_entities([
+    entities = [
         DailySummaryButton(hass, device_info),
         AutomationStatusButton(hass, device_info),
         FillDeviceIconButton(hass, device_info),
         DatabaseCompressButton(hass, device_info),
-    ])
+    ]
+    # 一生足迹设备下的「立即扫描」（独立设备，不挂在主设备上）
+    try:
+        from .footprint_entities import footprint_device_info
+        entities.append(FootprintScanButton(hass, footprint_device_info(hass)))
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning("[footprint] 立即扫描按钮创建失败: %s", exc)
+    async_add_entities(entities)

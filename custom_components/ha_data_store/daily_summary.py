@@ -84,7 +84,7 @@ def _today_local() -> str:
 
 
 def _connect(db_path: str):
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -553,8 +553,8 @@ def _agg_xiaoai(conn, day: str) -> dict:
     for r in rows:
         try:
             hours.append(int(r["conv_time"][11:13]))
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("daily_summary.py:557 忽略异常: %s", exc)
     if hours:
         lo = min(hours)
         hi = max(hours)

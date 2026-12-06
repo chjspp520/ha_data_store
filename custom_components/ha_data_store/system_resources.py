@@ -314,8 +314,8 @@ class _SystemUsageSensor(SensorEntity):
         try:
             if psutil is not None:
                 psutil.cpu_percent(interval=None)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("system_resources.py:318 忽略异常: %s", exc)
 
     @property
     def _metric(self) -> str:

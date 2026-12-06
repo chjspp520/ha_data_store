@@ -12,15 +12,18 @@ db_viewer 的「系统配置」把各类配置项存进 `api_settings`（`skey` 
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 
 from .const import TABLE_API_SETTINGS
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def get_list(db_path: str, key: str) -> list[str]:
     """读取列表设置；记录缺失 / JSON 非法 / 库不可读 → 一律返回空列表。"""
     try:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             row = conn.execute(
                 f"SELECT svalue FROM {TABLE_API_SETTINGS} WHERE skey = ?", (key,)
@@ -36,8 +39,8 @@ def get_list(db_path: str, key: str) -> list[str]:
         data = json.loads(raw)
         if isinstance(data, list):
             return [str(x).strip() for x in data if str(x).strip()]
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("app_settings.py:40 忽略异常: %s", exc)
     # 兼容纯文本写法（逗号 / 换行 / 全角逗号分隔）
     text = raw.replace("\n", ",").replace("，", ",")
     return [p.strip() for p in text.split(",") if p.strip()]
@@ -52,7 +55,7 @@ def set_list(db_path: str, key: str, values) -> list[str]:
         if s and s not in seen:
             seen.add(s)
             out.append(s)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute(
             f"INSERT OR REPLACE INTO {TABLE_API_SETTINGS} (skey, svalue) VALUES (?, ?)",

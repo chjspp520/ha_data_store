@@ -58,7 +58,7 @@ def _today_str() -> str:
 
 def ensure_tables(db_path: str) -> None:
     """确保功率计量所需的两张表存在（幂等，供模块独立运行时兜底）。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute(
             f"""
@@ -84,8 +84,8 @@ def ensure_tables(db_path: str) -> None:
                     f"ALTER TABLE {TABLE_POWER_METER_CONFIGS} "
                     f"ADD COLUMN daily_entity_id TEXT NOT NULL DEFAULT ''"
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("power_energy.py:88 忽略异常: %s", exc)
         conn.execute(
             f"""
             CREATE TABLE IF NOT EXISTS {TABLE_POWER_ENERGY_DAILY} (
@@ -109,8 +109,8 @@ def ensure_tables(db_path: str) -> None:
                     f"ALTER TABLE {TABLE_POWER_ENERGY_DAILY} "
                     f"ADD COLUMN daily_entity_id TEXT NOT NULL DEFAULT ''"
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("power_energy.py:113 忽略异常: %s", exc)
         # 纠正 daily_entity_id：该字段是「登记产物」而非用户输入，
         # 权威值 = sensor.ha_data_store_{id_slug}_daily_ele（由 id_slug 派生）。
         # 历史库里可能有空值 / 手工填错的值，这里统一按 id_slug 重算并回写
@@ -137,8 +137,8 @@ def ensure_tables(db_path: str) -> None:
                     f"WHERE entity_id = ?",
                     (_want, _eid),
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("power_energy.py:141 忽略异常: %s", exc)
         # 归一化 enabled：修复历史脏值（NULL / 字符串 '0'·'1' / TEXT 列类型）
         #
         # 注意：SQLite 是动态类型，若建表时该列被声明为 TEXT（历史版本），
@@ -191,9 +191,9 @@ def ensure_tables(db_path: str) -> None:
                         f"SELECT {_cl} FROM {TABLE_POWER_METER_CONFIGS}__old"
                     )
                     conn.execute(f"DROP TABLE {TABLE_POWER_METER_CONFIGS}__old")
-                except Exception:
+                except Exception as exc:
                     # 重建失败则退回原地 UPDATE（至少让值语义正确）
-                    pass
+                    _LOGGER.debug("power_energy.py:196 忽略异常: %s", exc)
             else:
                 # 注：曾试过「先查脏值、脏了才 UPDATE」，实测无收益（21 行表的 SELECT
                 # 比 UPDATE 本身还贵，且连接关闭即检查点，WAL 不累积），故保持原写法。
@@ -202,8 +202,8 @@ def ensure_tables(db_path: str) -> None:
                     f"CASE WHEN COALESCE(CAST(enabled AS TEXT), '1') IN ('0', 'false', 'no', '') "
                     f"THEN 0 ELSE 1 END"
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("power_energy.py:206 忽略异常: %s", exc)
         conn.commit()
     finally:
         conn.close()
@@ -212,7 +212,7 @@ def ensure_tables(db_path: str) -> None:
 def _open_db(db_path: str):
     """打开 DB 连接，若表缺失则自动建表（模块级兜底）。"""
     ensure_tables(db_path)
-    return sqlite3.connect(db_path)
+    return sqlite3.connect(db_path, timeout=30)
 
 
 def _is_enabled(row: dict) -> bool:
@@ -861,8 +861,8 @@ class PowerEnergyManager:
         for s in (daily, monthly, yearly):
             try:
                 s.refresh_from_mgr()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("power_energy.py:865 忽略异常: %s", exc)
 
     def unregister_entities(self, cfg: dict) -> None:
         st = self._meters.get(cfg["entity_id"])
@@ -875,8 +875,8 @@ class PowerEnergyManager:
             if eid:
                 try:
                     reg.async_remove(eid)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("power_energy.py:879 忽略异常: %s", exc)
                 self._hass.states.async_remove(eid)
         self._meters.pop(cfg["entity_id"], None)
 
@@ -967,8 +967,8 @@ class PowerEnergyManager:
         for name, ent in list(st["sensors"].items()):
             try:
                 ent.refresh_from_mgr()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("power_energy.py:971 忽略异常: %s", exc)
 
     def _persist_all(self, date: str) -> None:
         for eid, st in list(self._meters.items()):
@@ -1005,8 +1005,8 @@ class PowerEnergyManager:
         # 停止前把内存累计落盘一次
         try:
             await self._hass.async_add_executor_job(self._persist_all, _today_str())
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("power_energy.py:1009 忽略异常: %s", exc)
         unsub = getattr(self, "_unsub", None)
         if unsub:
             unsub()

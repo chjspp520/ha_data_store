@@ -105,12 +105,12 @@ async def _probe_media_duration(hass: HomeAssistant, media_id: str) -> int | Non
         candidates = []
         try:
             candidates.append(hass.config.path("media"))
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("virtual_devices.py:109 忽略异常: %s", exc)
         try:
             candidates.append(os.path.join(hass.config.config_dir, "media"))
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("virtual_devices.py:113 忽略异常: %s", exc)
 
         for base in candidates:
             if not base or not os.path.isdir(base):
@@ -450,8 +450,8 @@ class VirtualClimateSensor(SensorEntity, RestoreEntity):
         if last and last.state is not None:
             try:
                 self._attr_native_value = float(last.state)
-            except (ValueError, TypeError):
-                pass
+            except (ValueError, TypeError) as exc:
+                _LOGGER.debug("virtual_devices.py:454 忽略异常: %s", exc)
 
     async def _simulate_tick(self, now=None) -> None:
         """每 30 秒模拟温度趋近目标值。"""
@@ -706,8 +706,8 @@ class VirtualNumber(NumberEntity, RestoreEntity):
         if last and last.state is not None:
             try:
                 self._attr_native_value = float(last.state)
-            except (ValueError, TypeError):
-                pass
+            except (ValueError, TypeError) as exc:
+                _LOGGER.debug("virtual_devices.py:710 忽略异常: %s", exc)
 
     async def async_set_native_value(self, value: float) -> None:
         self._attr_native_value = value
@@ -1013,8 +1013,8 @@ class VirtualMedia(MediaPlayerEntity, RestoreEntity):
                         candidates = []
                         try:
                             candidates.append(self.hass.config.path("media"))
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _LOGGER.debug("virtual_devices.py:1017 忽略异常: %s", exc)
                         candidates.append("/media")
                         for base in candidates:
                             if not base:
@@ -1028,13 +1028,13 @@ class VirtualMedia(MediaPlayerEntity, RestoreEntity):
                                         length = audio.info.length
                                         if length:
                                             duration = int(length)
-                                except ImportError:
-                                    pass
-                                except Exception:
-                                    pass
+                                except ImportError as exc:
+                                    _LOGGER.debug("virtual_devices.py:1032 忽略异常: %s", exc)
+                                except Exception as exc:
+                                    _LOGGER.debug("virtual_devices.py:1034 忽略异常: %s", exc)
                                 break
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("virtual_devices.py:1037 忽略异常: %s", exc)
         if duration is None:
             # 按媒体类型推定默认时长
             mt = (media_type or "").lower()
@@ -1319,8 +1319,8 @@ class VirtualSpeaker(MediaPlayerEntity, RestoreEntity):
                         candidates = []
                         try:
                             candidates.append(self.hass.config.path("media"))
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _LOGGER.debug("virtual_devices.py:1323 忽略异常: %s", exc)
                         candidates.append("/media")
                         for base in candidates:
                             if not base:
@@ -1334,13 +1334,13 @@ class VirtualSpeaker(MediaPlayerEntity, RestoreEntity):
                                         length = audio.info.length
                                         if length:
                                             duration = int(length)
-                                except ImportError:
-                                    pass
-                                except Exception:
-                                    pass
+                                except ImportError as exc:
+                                    _LOGGER.debug("virtual_devices.py:1338 忽略异常: %s", exc)
+                                except Exception as exc:
+                                    _LOGGER.debug("virtual_devices.py:1340 忽略异常: %s", exc)
                                 break
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("virtual_devices.py:1343 忽略异常: %s", exc)
         if duration is None:
             mt = (media_type or "").lower()
             if mt.startswith("video/"):
@@ -1612,8 +1612,8 @@ class VirtualDeviceManager:
                 try:
                     extra = json.loads(row["extra_config"])
                     config.update(extra)
-                except (json.JSONDecodeError, TypeError):
-                    pass
+                except (json.JSONDecodeError, TypeError) as exc:
+                    _LOGGER.debug("virtual_devices.py:1616 忽略异常: %s", exc)
                 result.append(config)
             return result
         finally:
@@ -1842,20 +1842,20 @@ def _apply_snapshot_fields(entity: Any, snapshot: dict) -> None:
         if hvac:
             try:
                 entity._attr_hvac_mode = HVACMode(str(hvac))
-            except ValueError:
-                pass
+            except ValueError as exc:
+                _LOGGER.debug("virtual_devices.py:1846 忽略异常: %s", exc)
         try:
             cur = attrs.get("current_temperature")
             if cur is not None:
                 entity._attr_native_current_temperature = float(cur)
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            _LOGGER.debug("virtual_devices.py:1852 忽略异常: %s", exc)
         try:
             target = attrs.get("temperature", attrs.get("target_temperature"))
             if target is not None:
                 entity._attr_native_target_temperature = float(target)
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            _LOGGER.debug("virtual_devices.py:1858 忽略异常: %s", exc)
         if attrs.get("fan_mode") is not None:
             entity._attr_fan_mode = attrs["fan_mode"]
         if attrs.get("swing_mode") is not None:
@@ -1866,8 +1866,8 @@ def _apply_snapshot_fields(entity: Any, snapshot: dict) -> None:
         try:
             if state is not None:
                 entity._attr_native_value = float(state)
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            _LOGGER.debug("virtual_devices.py:1870 忽略异常: %s", exc)
 
     # 虚拟窗帘
     elif isinstance(entity, VirtualCover):
@@ -1876,8 +1876,8 @@ def _apply_snapshot_fields(entity: Any, snapshot: dict) -> None:
         if pos is not None:
             try:
                 entity._attr_current_cover_position = int(pos)
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                _LOGGER.debug("virtual_devices.py:1880 忽略异常: %s", exc)
 
     # 虚拟风扇
     elif isinstance(entity, VirtualFan):
@@ -1886,8 +1886,8 @@ def _apply_snapshot_fields(entity: Any, snapshot: dict) -> None:
         if pct is not None:
             try:
                 entity._attr_percentage = int(pct)
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                _LOGGER.debug("virtual_devices.py:1890 忽略异常: %s", exc)
 
     # 虚拟门锁
     elif isinstance(entity, VirtualLock):
@@ -1910,8 +1910,8 @@ def _apply_snapshot_fields(entity: Any, snapshot: dict) -> None:
         try:
             if state is not None:
                 entity._attr_native_value = float(state)
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            _LOGGER.debug("virtual_devices.py:1914 忽略异常: %s", exc)
 
     # 虚拟选择器
     elif isinstance(entity, VirtualSelect):
@@ -1926,8 +1926,8 @@ def _apply_snapshot_fields(entity: Any, snapshot: dict) -> None:
         if attrs.get("battery_level") is not None:
             try:
                 entity._attr_battery_level = int(attrs["battery_level"])
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                _LOGGER.debug("virtual_devices.py:1930 忽略异常: %s", exc)
         if attrs.get("fan_speed") is not None:
             entity._attr_fan_speed = attrs["fan_speed"]
         if attrs.get("status") is not None:

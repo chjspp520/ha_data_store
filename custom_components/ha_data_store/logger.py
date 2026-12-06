@@ -4,72 +4,84 @@
   - 每日一个日志文件，保存在集成目录 logs/ 下
   - 自动保留最近 7 天日志，旧日志自动清理
   - 线程安全，支持从线程池调用
+  - **写日志不阻塞事件循环**（见下方「为什么要 QueueHandler」）
   - 提供日志文件列表读取 API（供前台查看）
+
+为什么要 QueueHandler
+--------------------
+`_log()` 会被 async 回调直接调用（例如 `FootprintManager._tick_watch`）。
+如果 logger 里直接挂 `logging.FileHandler`，它的 `emit()` 会 `open()` 文件 ——
+这在事件循环里就是**阻塞调用**，HA 会记一条：
+
+    Detected blocking call to open with args ('.../2026-12-03.log', 'a')
+    inside the event loop by custom integration 'ha_data_store'
+
+于是改成标准的两段式：
+    `logger.info()` → `QueueHandler`（只是 put 进内存队列，非阻塞）
+    `QueueListener`（后台线程）→ `_DailyFileHandler.emit()`（真正开文件、写盘）
+
+这样无论从事件循环还是线程池调用，都不会阻塞事件循环。
 """
 from __future__ import annotations
 
 import glob
 import logging
+import logging.handlers
 import os
+import queue
 import threading
 from datetime import datetime, timedelta
 
+_LOGGER = logging.getLogger(__name__)
+
 
 # =========================================================================== #
-#  每日滚动日志记录器                                                            #
+#  按天切文件的 handler（只在 QueueListener 的后台线程里被调用）                    #
 # =========================================================================== #
-class DailyRotatingLogger:
-    """线程安全的每日滚动日志记录器。
+class _DailyFileHandler(logging.Handler):
+    """每天一个文件；跨天自动切换；文件被外部删除时自动重建。
 
-    每次写入时自动检测日期是否变更，若变更则切换到新日期的日志文件。
+    ⚠️ 这个 handler 的 `emit()` 会做**文件 IO**，所以它只能挂在
+    `QueueListener` 上（后台线程），不能直接挂到事件循环会碰到的 logger 上。
     """
 
     def __init__(self, log_dir: str, keep_days: int = 7) -> None:
+        super().__init__()
         self._log_dir = log_dir
         self._keep_days = keep_days
+        self._current = ""
+        self._stream = None
         self._lock = threading.Lock()
-        self._current_date: str = ""
-        self._handler: logging.FileHandler | None = None
+        self._tick = 0          # 用来把"文件是否被外部删除"的检查降频
 
-        self._logger = logging.getLogger("ha_data_store_local")
-        self._logger.setLevel(logging.DEBUG)
-        self._logger.handlers.clear()
+    # ---- 内部 ---- #
+    def _close_stream(self) -> None:
+        if self._stream is not None:
+            try:
+                self._stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._stream = None
 
-        os.makedirs(log_dir, exist_ok=True)
-        self._ensure_handler()
-        self._cleanup()
-
-    # ------------------------------------------------------------------ #
-    #  内部：确保 handler 指向今天的文件                                     #
-    # ------------------------------------------------------------------ #
-    def _ensure_handler(self) -> None:
+    def _open_today(self) -> None:
         today = datetime.now().strftime("%Y-%m-%d")
-        if today == self._current_date and self._handler is not None:
-            # 检查文件是否被外部删除（如清除全部日志），若被删则重建
+        self._tick += 1
+        if today == self._current and self._stream is not None:
+            # 文件被外部删了（用户点了「清除日志」）→ 重建，否则日志静默丢失。
+            # 但不能每条日志都 stat 一次：降频到每 100 条检查一回，
+            # 用户点完清除后最多丢 99 条就会重新建文件。
+            if self._tick % 100:
+                return
             if os.path.exists(os.path.join(self._log_dir, f"{today}.log")):
                 return
-            # 文件已删除，移除旧 handler
-            self._logger.removeHandler(self._handler)
-            self._handler.close()
-            self._handler = None
+        self._close_stream()
+        os.makedirs(self._log_dir, exist_ok=True)
+        self._stream = open(
+            os.path.join(self._log_dir, f"{today}.log"), "a", encoding="utf-8"
+        )
+        self._current = today
+        self._cleanup()
 
-        if self._handler is not None:
-            self._logger.removeHandler(self._handler)
-            self._handler.close()
-
-        log_file = os.path.join(self._log_dir, f"{today}.log")
-        self._handler = logging.FileHandler(log_file, encoding="utf-8")
-        self._handler.setLevel(logging.DEBUG)
-        self._handler.setFormatter(logging.Formatter(
-            "[%(asctime)s] [%(levelname)-7s] %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-        ))
-        self._logger.addHandler(self._handler)
-        self._current_date = today
-
-    # ------------------------------------------------------------------ #
-    #  内部：清理过期日志                                                    #
-    # ------------------------------------------------------------------ #
     def _cleanup(self) -> None:
         cutoff = datetime.now() - timedelta(days=self._keep_days)
         for filepath in glob.glob(os.path.join(self._log_dir, "*.log")):
@@ -79,35 +91,99 @@ class DailyRotatingLogger:
                 if file_date < cutoff:
                     os.remove(filepath)
             except (ValueError, OSError):
+                # 文件名不是日期格式（或删不掉）→ 跳过，不影响写日志
                 pass
 
+    # ---- 对外 ---- #
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            line = self.format(record) + "\n"
+            with self._lock:
+                self._open_today()
+                if self._stream is not None:
+                    self._stream.write(line)
+                    self._stream.flush()
+        except Exception:  # noqa: BLE001
+            self.handleError(record)
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_stream()
+        super().close()
+
+
+# =========================================================================== #
+#  每日滚动日志记录器                                                            #
+# =========================================================================== #
+class DailyRotatingLogger:
+    """线程安全、不阻塞事件循环的每日滚动日志记录器。
+
+    写日志只是把 record 放进内存队列；真正的开文件/写盘在 `QueueListener`
+    的后台线程里做。
+    """
+
+    def __init__(self, log_dir: str, keep_days: int = 7) -> None:
+        self._log_dir = log_dir
+        self._keep_days = keep_days
+
+        self._logger = logging.getLogger("ha_data_store_local")
+        self._logger.setLevel(logging.DEBUG)
+        self._logger.handlers.clear()
+
+        os.makedirs(log_dir, exist_ok=True)
+
+        # ① 真正写盘的 handler（后台线程专用）
+        self._file_handler = _DailyFileHandler(log_dir, keep_days)
+        self._file_handler.setLevel(logging.DEBUG)
+        self._file_handler.setFormatter(logging.Formatter(
+            "[%(asctime)s] [%(levelname)-7s] %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        ))
+
+        # ② 后台监听线程
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._listener = logging.handlers.QueueListener(
+            self._queue, self._file_handler, respect_handler_level=True
+        )
+        self._listener.start()
+
+        # ③ 事件循环侧只挂这个（put 队列，非阻塞）
+        self._queue_handler = logging.handlers.QueueHandler(self._queue)
+        self._queue_handler.setLevel(logging.DEBUG)
+        self._logger.addHandler(self._queue_handler)
+
     # ------------------------------------------------------------------ #
-    #  公开写方法                                                          #
+    #  公开写方法（全部非阻塞）                                              #
     # ------------------------------------------------------------------ #
     def debug(self, msg: str, *args) -> None:
-        with self._lock:
-            self._ensure_handler()
-            self._logger.debug(msg, *args)
+        self._logger.debug(msg, *args)
 
     def info(self, msg: str, *args) -> None:
-        with self._lock:
-            self._ensure_handler()
-            self._logger.info(msg, *args)
+        self._logger.info(msg, *args)
 
     def warning(self, msg: str, *args) -> None:
-        with self._lock:
-            self._ensure_handler()
-            self._logger.warning(msg, *args)
+        self._logger.warning(msg, *args)
 
     def error(self, msg: str, *args) -> None:
-        with self._lock:
-            self._ensure_handler()
-            self._logger.error(msg, *args)
+        self._logger.error(msg, *args)
 
     def exception(self, msg: str, *args) -> None:
-        with self._lock:
-            self._ensure_handler()
-            self._logger.exception(msg, *args)
+        self._logger.exception(msg, *args)
+
+    def close(self) -> None:
+        """停止后台线程并收尾（集成卸载时调用，否则线程会常驻）。"""
+        try:
+            self._listener.stop()      # 会先把队列里剩余记录 flush 掉
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._logger.removeHandler(self._queue_handler)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._file_handler.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------ #
     #  日志文件查询（供日志查看器 API 使用）                                   #
@@ -132,8 +208,8 @@ class DailyRotatingLogger:
                     "size": size,
                     "size_str": f"{size / 1024:.1f} KB" if size >= 1024 else f"{size} B",
                 })
-            except (ValueError, OSError):
-                pass
+            except (ValueError, OSError) as exc:
+                _LOGGER.debug("logger.py:136 忽略异常: %s", exc)
         return files
 
     def read_log_content(self, date_str: str, tail_bytes: int = 200 * 1024) -> str | None:
@@ -164,6 +240,11 @@ _LOCAL_LOGGER: DailyRotatingLogger | None = None
 def setup_local_logger(log_dir: str, keep_days: int = 7) -> DailyRotatingLogger:
     """初始化并返回全局本地日志记录器（阻塞函数，请在 executor 中调用）。"""
     global _LOCAL_LOGGER
+    if _LOCAL_LOGGER is not None:
+        try:
+            _LOCAL_LOGGER.close()
+        except Exception:  # noqa: BLE001
+            pass
     _LOCAL_LOGGER = DailyRotatingLogger(log_dir, keep_days)
     return _LOCAL_LOGGER
 
@@ -176,3 +257,14 @@ async def async_setup_local_logger(hass, log_dir: str, keep_days: int = 7) -> Da
 def get_logger() -> DailyRotatingLogger | None:
     """获取全局本地日志记录器（可能为 None，若尚未调用 setup_logger）。"""
     return _LOCAL_LOGGER
+
+
+def close_local_logger() -> None:
+    """停止后台线程（集成卸载时调用）。"""
+    global _LOCAL_LOGGER
+    if _LOCAL_LOGGER is not None:
+        try:
+            _LOCAL_LOGGER.close()
+        except Exception:  # noqa: BLE001
+            pass
+        _LOCAL_LOGGER = None

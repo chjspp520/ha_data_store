@@ -282,7 +282,7 @@ class CommTableMissing(ValueError):
 #  工具函数                                                                    #
 # =========================================================================== #
 def _connect(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -341,7 +341,7 @@ def resolve_comm_type_name(db_path: str, requested: str = "") -> str:
     if name:
         return name
     try:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
     except Exception:  # noqa: BLE001 - 库不可读时回退默认名，由后续查询给出明确报错
         return COMM_DEFAULT_TYPE_NAME
     try:

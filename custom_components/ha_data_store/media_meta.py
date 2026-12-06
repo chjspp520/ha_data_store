@@ -52,15 +52,15 @@ def resolve_media_path(hass: Any, media_content_id: str) -> str | None:
                 p = hass.config.path("media")
                 if p:
                     candidates.append(p)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("media_meta.py:56 忽略异常: %s", exc)
         candidates.append("/media")
         # 也尝试 config 目录下的 media
         if hass is not None:
             try:
                 candidates.append(os.path.join(hass.config.config_dir, "media"))
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("media_meta.py:63 忽略异常: %s", exc)
 
         tried = []
         for base in candidates:
@@ -104,8 +104,8 @@ def _read_lyrics_embedded(audio) -> str:
             text = getattr(uslt, "text", None) or (uslt[0] if isinstance(uslt, list) else None)
             if text:
                 return str(text)
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("media_meta.py:108 忽略异常: %s", exc)
     # 通用字符串字段
     for k in ("LYRICS", "UNSYNCEDLYRICS", "UNSYNCED LYRICS", "\xa9lyr", "©lyr"):
         try:
@@ -132,8 +132,8 @@ def _detect_has_cover(audio) -> bool:
         # MP4 covr
         if audio.get("covr"):
             return True
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("media_meta.py:136 忽略异常: %s", exc)
     return False
 
 
@@ -191,8 +191,8 @@ def probe_media_meta(full_path: str) -> dict:
                 length = getattr(info, "length", None)
                 if length:
                     result["duration"] = int(float(length))
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("media_meta.py:195 忽略异常: %s", exc)
         # 标签（多格式候选 key）
         result["title"] = _read_tag_str(audio, "TIT2", "title", "\xa9nam", "©nam", "TITLE")
         result["artist"] = _read_tag_str(audio, "TPE1", "artist", "\xa9ART", "©ART", "ARTIST")
@@ -242,8 +242,8 @@ def extract_cover(full_path: str) -> tuple[str, bytes] | None:
                 mime = getattr(apic, "mime", "image/jpeg")
                 if data:
                     return (mime or "image/jpeg", bytes(data))
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("media_meta.py:246 忽略异常: %s", exc)
 
     # FLAC/OGG pictures
     try:
@@ -254,8 +254,8 @@ def extract_cover(full_path: str) -> tuple[str, bytes] | None:
             mime = getattr(p, "mime", "image/jpeg")
             if data:
                 return (mime or "image/jpeg", bytes(data))
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("media_meta.py:258 忽略异常: %s", exc)
 
     # MP4 covr
     try:
@@ -267,7 +267,7 @@ def extract_cover(full_path: str) -> tuple[str, bytes] | None:
             fmt = getattr(item, "imageformat", None)
             mime = "image/png" if fmt == 1 else "image/jpeg"
             return (mime, data)
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("media_meta.py:271 忽略异常: %s", exc)
 
     return None

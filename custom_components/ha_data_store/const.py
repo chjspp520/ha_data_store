@@ -372,8 +372,80 @@ NOTIFICATION_ASSET_DENY_DIRS = (".storage", ".cloud", "ssl")
 NOTIFICATION_ASSET_DENY_FILES = ("secrets.yaml", "configuration.yaml")
 NOTIFICATION_ASSET_DENY_SUFFIX = (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3")
 
+# ── 文件接收（file_inbox.py，v6.4.0）──
+#   · 其他应用通过 POST 提交文件，落盘不落库
+#   · 根目录与数据库 config/storage/ha_data_store.db 同级
+FILE_INBOX_SUBDIR = ("storage", "ha_data_store_in_file")
+# 上传总开关在 hass.data 中的键（由 switch.py 的 HaDataStoreFileUploadSwitch 维护）
+FILE_UPLOAD_SWITCH_KEY = "file_upload_enabled"
+# 单文件上限：HA HTTP 层硬上限 16 MiB（http/server.py MAX_CLIENT_SIZE），留 1 MiB 余量给 multipart
+FILE_INBOX_MAX_BYTES = 15 * 1024 * 1024
+# 收件目录总量上限（MB），0 = 不限
+FILE_INBOX_MAX_TOTAL_MB = 2048
+# 磁盘剩余空间低于该值（MB）时拒绝写入，避免把 HA 同一块盘写满拖垮 SQLite
+FILE_INBOX_MIN_FREE_MB = 500
+# 磁盘文件名里保留的原名前缀长度上限（字符，非字节）
+FILE_INBOX_NAME_MAX = 80
+# 上传时 ?dir= 指定的一级子目录名长度上限（字符）
+FILE_INBOX_DIR_MAX = 40
+
+# ── 一生足迹（footprint.py，v6.5.0）──
+#   · 点数据：文件目录导入 / HTTP POST；文件不进库、只存前 5 列
+#   · 日汇总表承担所有年/月/日统计，点表只做明细
+TABLE_FOOTPRINT_CONFIGS = "footprint_configs"
+TABLE_FOOTPRINT_POINTS = "footprint_points"
+TABLE_FOOTPRINT_DAILY = "footprint_daily"
+TABLE_FOOTPRINT_FILES = "footprint_files"
+# 设备「一生足迹」与实体前缀
+FOOTPRINT_DEVICE_IDENT = "footprint"
+FOOTPRINT_DEVICE_NAME = "一生足迹"
+FOOTPRINT_DEVICE_MANUFACTURER = "HA数据存储 — 一生足迹"
+FOOTPRINT_DATE_ENTITY_ID = "date.hds_footprint_date"
+FOOTPRINT_DATE_UNIQUE_ID = "hds_footprint_date"
+FOOTPRINT_SENSOR_PREFIX = "hds_"          # sensor.hds_<config_id>
+# dispatcher 信号（footprint.py 广播，footprint_entities.py 监听；放 const 避免循环导入）
+FOOTPRINT_SIGNAL_DATA = "ha_data_store_footprint_data_updated"
+FOOTPRINT_SIGNAL_DATE = "ha_data_store_footprint_date_changed"
+# 速度计算（窗口 = 前后各 2 点，约 16 秒；短于此不计算）
+FOOTPRINT_SPEED_WINDOW_POINTS = 5
+FOOTPRINT_MIN_DT_SECONDS = 8
+FOOTPRINT_GAP_SECONDS = 300          # 相邻点超过 5 分钟视为断档，不跨档合并
+FOOTPRINT_MAX_ACC_M = 50             # 精度差于此的点不参与速度计算
+FOOTPRINT_MAX_SPEED_KMH = 1200       # 漂移上限（民航巡航 800~900，>1200 视为 GPS 跳点）
+# 交通工具分类（km/h）：<1 静止 / 1~10 步行 / 10~160 开车 / 160~350 高铁 / >350 飞机
+# v6.7.0：去掉「骑行」档（6~25 km/h 归入开车），步行上限 6 → 10
+FOOTPRINT_STATIC_MAX_KMH = 1.0
+FOOTPRINT_WALK_MAX_KMH = 10.0
+FOOTPRINT_CAR_MAX_KMH = 160.0
+FOOTPRINT_HSR_MAX_KMH = 350.0
+# 短于该时长的分类段并入相邻段（解决「开车途中短暂 5 km/h」这类毛刺）
+# v6.9.0：改为 1.5（90 秒）。配合「5 点中位数平滑 + 段均速重分类」：
+#   · 单点毛刺（30 秒）先被中位数压掉；
+#   · 连续 >= 90 秒的段按「段均速」统一分类（骑车 3 分钟 → car，不会因为
+#     中间一个 9 km/h 点被判成 walk）；
+#   · 短于 90 秒的孤立段并入相邻更长的段。
+FOOTPRINT_MIN_SEGMENT_MINUTES = 1.5
+# 速度平滑窗口（点数）：滑动中位数，消除单点 GPS 抖动造成的 12 km/h 假高速
+FOOTPRINT_SPEED_SMOOTH_WINDOW = 5
+# 交通工具短码（存库用短码，展示时映射中文）
+# v6.7.0：bike 只保留历史数据兼容，新分类不再产生
+FOOTPRINT_TRANSPORT_LABELS = {
+    "walk": "步行", "bike": "骑行", "car": "开车", "bus": "公交",
+    "subway": "地铁", "train": "火车", "hsr": "高铁", "plane": "飞机",
+    "boat": "船", "other": "其他",
+}
+# 文件扫描
+FOOTPRINT_DEFAULT_EXTS = ".csv,.txt,.log,.dat"
+FOOTPRINT_SCAN_SECONDS = 60
+# 自动扫描开关（10 秒检测新文件 → 立即导入）；默认开启，用户可在设备页关闭
+FOOTPRINT_AUTO_SCAN_SWITCH_KEY = "footprint_auto_scan"
+FOOTPRINT_WATCH_TICK_SECONDS = 10
+FOOTPRINT_DIRTY_TICK_SECONDS = 30
+FOOTPRINT_DIRTY_MAX_DAYS = 60
+FOOTPRINT_MAX_FILES_PER_SCAN = 20
+
 # 系统版本号（与 manifest.json 同步）
-VERSION = "6.3.2"
+VERSION = "6.4.0"
 
 # ── 自动化执行引擎版本 ──
 # 独立于集成版本（VERSION）：引擎能力单独演进，集成版本跟整个仓库走。
@@ -389,10 +461,35 @@ VERSION = "6.3.2"
 #   1.2.4  状态触发增加 entity_id 后端校验（防建出永不触发的空规则）
 #   1.5.1  修复：微信 ClawBot 动作的域名不再写死，改为按 HA 服务注册表探测（集成改名后
 #          曾静默失效，只报 "Action ha-clawbot.send_media not found"）；缺集成时试运行也会报错
-AUTOMATION_ENGINE_VERSION = "1.5.1"
+#   1.6.0  条件触发（trigger_type=condition）：「执行条件」直接作为触发源，条件由不成立变成立
+#          时执行（edge）/ 成立期间按冷却重复执行（repeat）；事件驱动 + tick 兜底
+#   1.6.1  repeat 的冷却完全按用户设置（去掉 30 秒下限；0 = 每次条件变化都执行）
+#   1.6.2  修复：条件触发的事件回调未标 @callback，被 HA 判定成 Executor job 丢进线程池，
+#          触发 "calls hass.async_create_task from a thread other than the event loop"
+AUTOMATION_ENGINE_VERSION = "1.6.2"
 
 # ── 自动化触发类型的单一事实来源 ──
 # 【v6.14.83】http_api 的入参校验原先在这里和那边各手写了一份 ("time", "interval")，
 #   加 state 时漏了一处连出两个 bug（400 / NOT NULL）。收口到这里，以后加新触发类型
 #   只改这一行。
-AUTOMATION_TRIGGER_TYPES = ("time", "interval", "state")
+# 【v7.0.4.0】condition = 条件触发：「执行条件」(conditions / condition_tree) 直接作为
+#   触发源，不新增第二棵条件树。老类型的 conditions 仍然只是执行前的守卫，行为不变。
+AUTOMATION_TRIGGER_TYPES = ("time", "interval", "state", "condition")
+
+# ── 条件触发（trigger_type=condition）参数 ──
+# 触发方式：
+#   edge   —— 条件由「不成立」变「成立」的那一刻执行一次（默认）
+#   repeat —— 条件成立期间，每隔 cooldown 秒重复执行一次
+AUTOMATION_CONDITION_MODES = ("edge", "repeat")
+# edge 模式的默认冷却（秒）：防止「条件刚成立→执行→动作把条件打回成立」的连环触发
+AUTOMATION_CONDITION_COOLDOWN = 3
+# repeat 模式的默认冷却（秒）
+AUTOMATION_CONDITION_REPEAT_COOLDOWN = 60
+# repeat 模式的冷却下限（秒）：【v7.0.4.1】改为 0 —— 完全按用户设置执行，
+#   不再强制 30 秒下限（用户反馈"30 秒太长"）。
+#   注意 0 的真实含义：repeat 下冷却 0 = 条件成立期间每次求值都执行
+#   （事件驱动 + 0.5 秒去抖 → 最快约 0.5 秒一次；仅 tick 兜底时 30 秒一次）。
+#   想要"只执行一次"请用 edge 模式。这里保留常量是为了将来需要时能一键收紧。
+AUTOMATION_CONDITION_REPEAT_MIN_COOLDOWN = 0
+# 事件驱动的合并窗口（秒）：一次场景切换可能改 5 个实体，不能求值 5 次
+AUTOMATION_CONDITION_DEBOUNCE = 0.5

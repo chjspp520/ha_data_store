@@ -54,7 +54,7 @@ def init_database(db_path: str) -> None:
 
     使用独立连接（_init_database 末尾已 close 自身连接）。
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     local_logger = get_logger()
     try:
         # 配置表（支持多个实体，entity_id 区分）
@@ -119,7 +119,7 @@ def get_monitored_entities(db_path: str) -> set[str]:
     由 __init__._refresh_monitored_set_sync 调用，并入总白名单；
     同时该集合会单独存入 hass.data[DOMAIN]["xiaoai_entities"]，用于采集时 O(1) 识别。
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         rows = conn.execute(
             f"SELECT entity_id FROM {TABLE_XIAOAI_CONFIGS} WHERE enabled = 1"
@@ -187,7 +187,7 @@ def handle_state_changed_sync(db_path: str, entity_id: str, new_state) -> bool:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     local_logger = get_logger()
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute(
             f"INSERT INTO {TABLE_XIAOAI_CONVERSATIONS} "
@@ -204,9 +204,9 @@ def handle_state_changed_sync(db_path: str, entity_id: str, new_state) -> bool:
                 entity_id, conv_time,
                 user_text[:40], ai_text[:40], conv_type or "-",
             )
-    except sqlite3.IntegrityError:
+    except sqlite3.IntegrityError as exc:
         # 极端情况：并发触发，忽略
-        pass
+        _LOGGER.debug("xiaoai.py:209 忽略异常: %s", exc)
     finally:
         conn.close()
     return True
@@ -236,7 +236,7 @@ def query_history_sync(
         raise ValueError("xiaoai_history 需要 entity_id 参数")
     limit = max(1, min(limit, 5000))
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         sql = (f"SELECT id, entity_id, user_text, ai_text, conv_time, created_at, type, other "

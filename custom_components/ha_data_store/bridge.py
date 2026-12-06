@@ -33,7 +33,7 @@ RECONNECT_MULTIPLIER = 1.5
 
 def _load_bridge_connections(db_path: str) -> list[dict]:
     """从数据库加载所有已启用的桥接连接配置。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         return [dict(r) for r in conn.execute(
@@ -45,7 +45,7 @@ def _load_bridge_connections(db_path: str) -> list[dict]:
 
 def _load_bridge_entities(db_path: str, connection_id: int) -> list[str]:
     """从数据库加载某个连接下的所有已启用桥接实体。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         return [r["entity_id"] for r in conn.execute(
@@ -175,8 +175,8 @@ class BridgeConnection:
                         try:
                             data = json.loads(msg.data)
                             await self._handle_message(data)
-                        except json.JSONDecodeError:
-                            pass
+                        except json.JSONDecodeError as exc:
+                            _LOGGER.debug("bridge.py:179 忽略异常: %s", exc)
                     elif msg.type == aiohttp.WSMsgType.CLOSED:
                         _LOGGER.warning("[bridge] WebSocket 被关闭 remote=%s",
                                         self._conn_config["remote_url"])
@@ -251,8 +251,8 @@ class BridgeConnection:
             self._ws_task.cancel()
             try:
                 await self._ws_task
-            except asyncio.CancelledError:
-                pass
+            except asyncio.CancelledError as exc:
+                _LOGGER.debug("bridge.py:255 忽略异常: %s", exc)
 
     def start(self) -> asyncio.Task:
         """启动桥接（在 Home Assistant 事件循环中创建后台任务）。

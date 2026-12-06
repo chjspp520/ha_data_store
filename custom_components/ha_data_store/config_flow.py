@@ -33,7 +33,7 @@ _LOGGER = logging.getLogger(__name__)
 #  数据库辅助（阻塞函数）                                                        #
 # =========================================================================== #
 def _get_all_monitored(db_path: str) -> list[dict]:
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute(
@@ -49,7 +49,7 @@ def _get_all_monitored(db_path: str) -> list[dict]:
 def _add_device_entities(db_path: str, entries: list[dict]) -> None:
     """添加设备类实体。每条包含 entity_id, device_name, room 和可选的 power_entity。"""
     now = datetime.utcnow().isoformat()
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         # 确保列存在
         columns = [row[1] for row in conn.execute(f"PRAGMA table_info({TABLE_ENTITY_CONFIGS})")]
@@ -100,7 +100,7 @@ def _add_device_entities(db_path: str, entries: list[dict]) -> None:
 def _add_env_entities(db_path: str, entries: list[dict]) -> None:
     """添加传感器类实体。每条包含 entity_id, metric_type, collect_interval, round_minute, room。"""
     now = datetime.utcnow().isoformat()
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         # 确保列存在
         columns = [row[1] for row in conn.execute(f"PRAGMA table_info({TABLE_ENTITY_CONFIGS})")]
@@ -151,7 +151,7 @@ def _add_env_entities(db_path: str, entries: list[dict]) -> None:
 
 def _remove_entities(db_path: str, entity_ids: list[str]) -> None:
     now = datetime.utcnow().isoformat()
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         for entity_id in entity_ids:
             conn.execute(
@@ -168,7 +168,7 @@ def _remove_entities(db_path: str, entity_ids: list[str]) -> None:
 
 def _get_all_routes(db_path: str) -> list[dict]:
     """获取所有自定义路由。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute(
@@ -183,7 +183,7 @@ def _get_all_routes(db_path: str) -> list[dict]:
 def _add_route(db_path: str, route_path: str, sql_statement: str, description: str) -> None:
     """添加或更新一条自定义路由。"""
     now = datetime.utcnow().isoformat()
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute(
             f"""
@@ -203,7 +203,7 @@ def _add_route(db_path: str, route_path: str, sql_statement: str, description: s
 
 def _delete_route(db_path: str, route_path: str) -> None:
     """删除一条自定义路由。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute(f"DELETE FROM {TABLE_CUSTOM_ROUTES} WHERE route_path = ?", (route_path,))
         conn.commit()
@@ -217,7 +217,7 @@ def _delete_route(db_path: str, route_path: str) -> None:
 def _add_bridge_connection(db_path: str, remote_url: str, access_token: str, name: str, verify_ssl: int) -> None:
     """新增一条桥接连接。"""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute(
             f"INSERT INTO bridge_connections (name, remote_url, access_token, verify_ssl, enabled, created_at, updated_at) "
@@ -232,7 +232,7 @@ def _add_bridge_connection(db_path: str, remote_url: str, access_token: str, nam
 def _add_bridge_entities(db_path: str, connection_id: int, entity_ids: list[str]) -> None:
     """批量添加桥接实体。"""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         for eid in entity_ids:
             conn.execute(
@@ -247,7 +247,7 @@ def _add_bridge_entities(db_path: str, connection_id: int, entity_ids: list[str]
 
 def _get_bridge_connection_options(db_path: str) -> list[dict]:
     """返回所有已启用连接的简化列表。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         return [dict(r) for r in conn.execute(
@@ -259,7 +259,7 @@ def _get_bridge_connection_options(db_path: str) -> list[dict]:
 
 def _get_bridge_info(db_path: str) -> str:
     """返回桥接配置的人类可读摘要。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         connections = conn.execute(
@@ -293,7 +293,7 @@ def _get_bridge_info(db_path: str) -> str:
 
 def _delete_bridge_config(db_path: str, delete_type: str, target_id: int) -> None:
     """删除桥接配置：'entity' 删除实体，'connection' 删除连接及其实体。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         if delete_type == "connection":
             conn.execute("DELETE FROM bridge_entities WHERE connection_id = ?", (target_id,))
@@ -444,8 +444,8 @@ def _parse_env_entries(raw: str) -> tuple[list[dict], str]:
                     interval = int(comma_parts[-1].strip())
                     if interval < 1:
                         interval = 1
-                except ValueError:
-                    pass  # 保持默认30
+                except ValueError as exc:
+                    _LOGGER.debug("config_flow.py:448 忽略异常: %s", exc)
         else:
             # 新格式：room, entity_id[, interval]
             room = comma_parts[0]
@@ -458,8 +458,8 @@ def _parse_env_entries(raw: str) -> tuple[list[dict], str]:
                     interval = int(comma_parts[2].strip())
                     if interval < 1:
                         interval = 1
-                except ValueError:
-                    pass
+                except ValueError as exc:
+                    _LOGGER.debug("config_flow.py:462 忽略异常: %s", exc)
 
         if not entity_id:
             errors.append(f"第{line_num}行: 实体ID为空")
@@ -845,8 +845,8 @@ class HaDataStoreOptionsFlow(OptionsFlow):
                 routes = await self.hass.async_add_executor_job(_get_all_routes, db_path)
                 if routes:
                     routes_text = "\n".join(f"  /{r['route_path']}" for r in routes)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("config_flow.py:849 忽略异常: %s", exc)
 
         return self.async_show_form(
             step_id="route_delete",
@@ -1024,8 +1024,8 @@ class HaDataStoreOptionsFlow(OptionsFlow):
             try:
                 conns = await self.hass.async_add_executor_job(_get_bridge_connection_options, db_path)
                 conn_options = {str(c["id"]): f"[{c['id']}] {c.get('name', c['remote_url'])}" for c in conns}
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("config_flow.py:1028 忽略异常: %s", exc)
 
         if not conn_options:
             return self.async_show_form(
@@ -1104,8 +1104,8 @@ class HaDataStoreOptionsFlow(OptionsFlow):
         if db_path:
             try:
                 info = await self.hass.async_add_executor_job(_get_bridge_info, db_path)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("config_flow.py:1108 忽略异常: %s", exc)
 
         return self.async_show_form(
             step_id="bridge_delete",

@@ -59,7 +59,7 @@ _COUNT_FIELDS = ("print", "scan", "copy", "fax", "jam_printer")
 # =========================================================================== #
 def init_database(db_path: str) -> None:
     """建表 + 迁移。由 __init__ 调用（独立连接）。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     local_logger = get_logger()
     try:
         conn.execute(
@@ -250,7 +250,7 @@ def get_monitored_entities(db_path: str) -> set[str]:
 
     并入 __init__._refresh_monitored_set_sync 的总白名单。
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         rows = conn.execute(
             f"SELECT stats_entity, detail_entity FROM {TABLE_PRINTER_CONFIGS} "
@@ -275,7 +275,7 @@ def get_printer_entities(db_path: str) -> dict:
     供 __init__._async_state_changed O(1) 识别实体属于哪个打印机配置。
     存入 hass.data[DOMAIN]["printer_entities"]。
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         rows = conn.execute(
             f"SELECT name, stats_entity, detail_entity FROM {TABLE_PRINTER_CONFIGS} "
@@ -477,7 +477,7 @@ def handle_state_changed_sync(db_path: str, entity_id: str, new_state, meta: dic
         return False
 
     local_logger = get_logger()
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         if etype == "stats":
             written = _collect_stats_sync(conn, name, new_state)
@@ -492,8 +492,8 @@ def handle_state_changed_sync(db_path: str, entity_id: str, new_state, meta: dic
                 tag, name, entity_id, written,
             )
         return True
-    except sqlite3.IntegrityError:
-        pass
+    except sqlite3.IntegrityError as exc:
+        _LOGGER.debug("printer.py:496 忽略异常: %s", exc)
     except Exception:
         local_logger = get_logger()
         if local_logger:
@@ -510,7 +510,7 @@ def collect_printer_sync(db_path: str, name: str, stats_state, detail_state) -> 
     返回 {"stats_written": N, "detail_written": N}
     """
     result = {"stats_written": 0, "detail_written": 0}
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         if stats_state is not None:
             result["stats_written"] = _collect_stats_sync(conn, name, stats_state)
@@ -527,7 +527,7 @@ def collect_printer_sync(db_path: str, name: str, stats_state, detail_state) -> 
 # =========================================================================== #
 def query_printer_years(db_path: str, name: str) -> dict:
     """打印数据查询①：打印机有哪些年数据。返回 {"years": [...]}"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         rows = conn.execute(
             f"SELECT DISTINCT substr(day, 1, 4) AS y FROM {TABLE_PRINTER_DAILY} "
@@ -545,7 +545,7 @@ def query_printer_month_dates(db_path: str, name: str, month: str) -> dict:
     """
     if not month:
         raise ValueError("printer_month_dates 需要 month 参数(格式 YYYY-MM)")
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         rows = conn.execute(
             f"SELECT DISTINCT day FROM {TABLE_PRINTER_DAILY} "
@@ -562,7 +562,7 @@ def query_printer_total(db_path: str, name: str) -> dict:
 
     返回 {"total": {print, scan, copy, fax, jam_printer}}
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         row = conn.execute(
             f"SELECT COALESCE(SUM(print),0) AS print, COALESCE(SUM(scan),0) AS scan, "
@@ -588,7 +588,7 @@ def query_printer_monthly_total(db_path: str, name: str) -> dict:
     按 day 的年月(YYYY-MM)分组，SUM 各计数 + 天数。
     返回 {"rows": [{"month": "2026-08", print, scan, copy, fax, jam_printer, days}, ...]}
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
@@ -612,7 +612,7 @@ def query_printer_daily_range(db_path: str, name: str, start: str, end: str) -> 
     """
     if not start and not end:
         raise ValueError("printer_daily_range 需要 start 和/或 end 参数(格式 YYYY-MM-DD)")
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         sql = (f"SELECT day, print, scan, copy, fax, jam_printer, "
@@ -653,7 +653,7 @@ def query_printer_detail(db_path: str, name: str, date: str) -> dict:
     """
     if not date:
         raise ValueError("printer_detail 需要 date 参数(格式 YYYY-MM-DD)")
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         row = conn.execute(
             f"SELECT printer_jobs FROM {TABLE_PRINTER_DAILY} "

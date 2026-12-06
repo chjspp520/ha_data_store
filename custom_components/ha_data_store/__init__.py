@@ -50,6 +50,9 @@ from .const import (
     TABLE_PUSH_TARGETS,
     TABLE_CONTROL_LOGS,
     PUSH_CONTROL_SWITCH_KEY,
+    FILE_UPLOAD_SWITCH_KEY,
+    FOOTPRINT_AUTO_SCAN_SWITCH_KEY,
+    FILE_INBOX_SUBDIR,
     TABLE_BRIDGE_CONNECTIONS,
     TABLE_BRIDGE_ENTITIES,
     TABLE_HEALTH_RECORDS,
@@ -89,6 +92,7 @@ from .const import (
 )
 from .logger import get_logger
 from .db_index import ensure_time_index, ensure_open_rows_index
+from .db_util import retry_on_locked
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -96,7 +100,7 @@ PLATFORMS: list[str] = [
     "switch", "sensor", "button",
     "light", "climate", "cover", "fan", "lock",
     "number", "select", "binary_sensor", "vacuum",
-    "media_player", "text",
+    "media_player", "text", "date", "camera", "device_tracker",
 ]
 
 
@@ -107,7 +111,7 @@ def _refresh_monitored_set_sync(db_path: str) -> set[str]:
     """
     import sqlite3
     monitored: set[str] = set()
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         # 1. device 类：entity_id + power_entity
@@ -325,7 +329,7 @@ def _backfill_device_history_icon(conn: sqlite3.Connection) -> int:
 
 def _fill_device_icon_sync(db_path: str) -> int:
     """打开数据库并回填 device_history.icon，返回写入行数（供按钮 executor 调用）。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         return _backfill_device_history_icon(conn)
     finally:
@@ -392,7 +396,7 @@ def _migrate_push_targets_drop_unique(conn: sqlite3.Connection) -> None:
 
 
 def _init_database(db_path: str) -> None:
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     local_logger = get_logger()
     try:
         conn.execute("PRAGMA journal_mode=WAL;")
@@ -1003,6 +1007,10 @@ def _init_database(db_path: str) -> None:
             f"CREATE INDEX IF NOT EXISTS idx_notifications_read ON {TABLE_NOTIFICATIONS} (read, ts);"
         )
 
+        # 20) 一生足迹（v6.5.0）：配置 / 点 / 日汇总 / 导入记录（SQL 在 footprint.py 内）
+        from .footprint import ensure_footprint_tables
+        ensure_footprint_tables(conn)
+
         if local_logger:
             local_logger.info(
                 "[db] 数据库表结构已就绪 tables=%d env_tables=%s",
@@ -1181,8 +1189,8 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
                         f"ALTER TABLE {tbl} "
                         f"ADD COLUMN room TEXT NOT NULL DEFAULT ''"
                     )
-            except Exception:
-                pass  # 表可能尚未创建
+            except Exception as exc:
+                _LOGGER.debug("__init__.py:1193 忽略异常: %s", exc)
 
         conn.commit()
 
@@ -1210,8 +1218,8 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
                     f"ADD COLUMN extra_json_nodes TEXT NOT NULL DEFAULT ''"
                 )
             conn.commit()
-        except Exception:
-            pass  # 表可能尚未创建
+        except Exception as exc:
+            _LOGGER.debug("__init__.py:1222 忽略异常: %s", exc)
 
         # file_source / api_source 表：补充 device_id / name 列
         for tbl in (TABLE_FILE_SOURCE_CONFIGS, TABLE_API_SOURCE_CONFIGS):
@@ -1221,8 +1229,8 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
                     if col not in tbl_columns:
                         conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {dtype}")
                 conn.commit()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("__init__.py:1233 忽略异常: %s", exc)
 
         # 迁移旧 environment_history 表数据到新的分指标表
         _migrate_env_table(conn)
@@ -1475,8 +1483,8 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
                     conn.execute(f"ALTER TABLE {TABLE_PUSH_TARGETS} ADD COLUMN {col_name} {col_def}")
             conn.execute(f"UPDATE {TABLE_PUSH_TARGETS} SET push_token = hex(randomblob(16)) WHERE push_token = ''")
             conn.execute(f"UPDATE {TABLE_PUSH_TARGETS} SET control_token = hex(randomblob(16)) WHERE control_token = ''")
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("__init__.py:1487 忽略异常: %s", exc)
         # 迁移 v4.0.0：旧表 entity_id 带 UNIQUE 约束 → 重建为「同实体可多份配置」
         try:
             _migrate_push_targets_drop_unique(conn)
@@ -1523,8 +1531,8 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
                         "[db] 毫秒清理: on_time=%d条 off_time=%d条",
                         cleaned_on, cleaned_off,
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("__init__.py:1535 忽略异常: %s", exc)
 
         # ── 健康记录：截断 date_time 中的毫秒后缀 ──
         try:
@@ -1539,8 +1547,8 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
                     local_logger.info(
                         "[db] 健康毫秒清理: date_time=%d条", cleaned_health,
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("__init__.py:1551 忽略异常: %s", exc)
     except Exception as exc:
         local_logger = get_logger()
         if local_logger:
@@ -1619,7 +1627,7 @@ def _migrate_env_table(conn: sqlite3.Connection) -> None:
 #  数据库查询辅助（阻塞函数）                                                    #
 # =========================================================================== #
 def _get_entity_info(db_path: str, entity_id: str) -> dict | None:
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute(
@@ -1636,7 +1644,7 @@ def _get_entity_info(db_path: str, entity_id: str) -> dict | None:
 
 def _get_all_env_entities(db_path: str) -> list[dict]:
     """获取所有启用的传感器类实体配置。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute(
@@ -1686,8 +1694,8 @@ def _stamp_device_source(
             f"WHERE id = ?",
             (stype, sid, sname, record_id),
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("__init__.py:1698 忽略异常: %s", exc)
 
 
 # =========================================================================== #
@@ -1704,7 +1712,7 @@ def _insert_device_on_record(
     if on_power is not None:
         on_power = round(on_power, 2)
     record_id: int | None = None
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute(
             f"INSERT INTO {TABLE_DEVICE_HISTORY} "
@@ -1724,8 +1732,8 @@ def _insert_device_on_record(
                     f"UPDATE {TABLE_DEVICE_HISTORY} SET state_attr = ? WHERE id = ?",
                     (state_attr, record_id),
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("__init__.py:1736 忽略异常: %s", exc)
 
         # 新增记录时同步 icon：从 report_entities 取该实体上报的 icon
         icon = _lookup_report_entity_icon(conn, entity_id)
@@ -1735,8 +1743,8 @@ def _insert_device_on_record(
                     f"UPDATE {TABLE_DEVICE_HISTORY} SET icon = ? WHERE id = ?",
                     (icon, record_id),
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("__init__.py:1747 忽略异常: %s", exc)
 
         conn.commit()
         local_logger = get_logger()
@@ -1756,8 +1764,8 @@ def _insert_device_on_record(
     if record_id is not None and pending_json_path:
         try:
             _pending_json_add(pending_json_path, entity_id, record_id, on_time, on_power, room)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("__init__.py:1768 忽略异常: %s", exc)
 
     return record_id
 
@@ -1765,6 +1773,7 @@ def _insert_device_on_record(
 # =========================================================================== #
 #  设备类：关机 → 更新最新未关闭记录                                              #
 # =========================================================================== #
+@retry_on_locked(attempts=3, delay=0.2)
 def _update_device_off_record(
     db_path: str, entity_id: str, off_time: str, off_power: float | None,
     pending_json_path: str = "",
@@ -1774,7 +1783,7 @@ def _update_device_off_record(
         off_time = off_time[:19]
     if off_power is not None:
         off_power = round(off_power, 2)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute(
@@ -1852,8 +1861,8 @@ def _update_device_off_record(
     if pending_json_path:
         try:
             _pending_json_remove(pending_json_path, entity_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("__init__.py:1865 忽略异常: %s", exc)
 
 
 # =========================================================================== #
@@ -1865,8 +1874,8 @@ def _extract_power_reading(state_obj) -> float | None:
         if val not in ("unavailable", "unknown", None, "on", "off",
                         "open", "closed", "auto", "cool", "dry", "heat", "fan_only"):
             return float(val)
-    except (ValueError, TypeError, AttributeError):
-        pass
+    except (ValueError, TypeError, AttributeError) as exc:
+        _LOGGER.debug("__init__.py:1878 忽略异常: %s", exc)
 
     attrs = getattr(state_obj, "attributes", {}) or {}
     for key in ("power", "current_power", "energy", "meter_reading",
@@ -1932,7 +1941,7 @@ def _append_state_attr_to_record(db_path: str, entity_id: str, new_entry_json: s
 
     ★ 去重：如果新 entry 的 state 和 temp 与最后一条都相同，跳过（仅真实变化才记录）。
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute(
@@ -1980,7 +1989,7 @@ def _append_state_attr_to_record(db_path: str, entity_id: str, new_entry_json: s
 # =========================================================================== #
 def _get_device_kwh_entities(db_path: str) -> list[dict]:
     """获取所有启用的、配置了 power_entity 或 power_rating 的设备类实体。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute(
@@ -1995,7 +2004,7 @@ def _get_device_kwh_entities(db_path: str) -> list[dict]:
 
 def _update_device_now_kwh(db_path: str, entity_id: str, value: float) -> None:
     """更新当前未关闭记录的 now_kwh。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute(
             f"UPDATE {TABLE_DEVICE_HISTORY} SET now_kwh = ? "
@@ -2009,7 +2018,7 @@ def _update_device_now_kwh(db_path: str, entity_id: str, value: float) -> None:
 
 def _update_device_energy_consumed(db_path: str, entity_id: str, energy: float) -> None:
     """更新当前未关闭记录的 energy_consumed（固定功率设备每分钟计算）。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute(
             f"UPDATE {TABLE_DEVICE_HISTORY} SET energy_consumed = ? "
@@ -2052,13 +2061,13 @@ async def _async_device_now_kwh_poll(hass: HomeAssistant, db_path: str, now=None
                 await hass.async_add_executor_job(
                     _update_device_now_kwh, db_path, entity_id, value,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("__init__.py:2065 忽略异常: %s", exc)
 
         elif power_rating > 0:
             # 固定功率：按 on_time 计算时长 → 写 energy_consumed
             def _calc_and_update():
-                conn = sqlite3.connect(db_path)
+                conn = sqlite3.connect(db_path, timeout=30)
                 try:
                     row = conn.execute(
                         f"SELECT on_time FROM {TABLE_DEVICE_HISTORY} "
@@ -2086,8 +2095,8 @@ async def _async_device_now_kwh_poll(hass: HomeAssistant, db_path: str, now=None
                     conn.close()
             try:
                 await hass.async_add_executor_job(_calc_and_update)
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("__init__.py:2099 忽略异常: %s", exc)
 
 
 # =========================================================================== #
@@ -2095,7 +2104,7 @@ async def _async_device_now_kwh_poll(hass: HomeAssistant, db_path: str, now=None
 # =========================================================================== #
 def _get_unclosed_device_records(db_path: str) -> list[dict]:
     """获取所有未关闭的设备记录及其 power_entity 配置。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute(
@@ -2217,7 +2226,7 @@ async def _async_correct_single_record(
 
     # 更新数据库
     def _update():
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.execute(
                 f"UPDATE {TABLE_DEVICE_HISTORY} "
@@ -2290,7 +2299,7 @@ async def _async_correct_periodic_scan(hass: HomeAssistant, db_path: str) -> Non
     today_prefix = _get_local_now_str(tz)[:10]
 
     def _get_today_unclosed():
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             cursor = conn.execute(
@@ -2334,8 +2343,8 @@ def _read_current_power_value(hass: HomeAssistant, power_entity: str, entity_id:
         if p_state and p_state.state not in ("unavailable", "unknown", None):
             try:
                 return round(float(p_state.state), 2)
-            except (ValueError, TypeError):
-                pass
+            except (ValueError, TypeError) as exc:
+                _LOGGER.debug("__init__.py:2347 忽略异常: %s", exc)
 
     state = hass.states.get(entity_id)
     if state:
@@ -2461,7 +2470,7 @@ def _do_midnight_splits(db_path: str, items: list[dict], off_time_str: str,
     """
     today_date = on_time_str[:10]  # YYYY-MM-DD
     local_logger = get_logger()
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         # ── 方案五：清理同实体重复的未关闭记录（只保留 id 最大的，其余直接关闭） ──
         entity_max_id: dict[str, int] = {}
@@ -2532,8 +2541,8 @@ def _do_midnight_splits(db_path: str, items: list[dict], off_time_str: str,
                     try:
                         _pending_json_update(pending_json_path, entity_id, record_id,
                                              raw_on_time, on_power, room)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("__init__.py:2545 忽略异常: %s", exc)
                 continue
 
             # 确认记录仍然未关闭（防止竞态）
@@ -2586,8 +2595,8 @@ def _do_midnight_splits(db_path: str, items: list[dict], off_time_str: str,
                 if pending_json_path:
                     try:
                         _pending_json_remove(pending_json_path, entity_id)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("__init__.py:2599 忽略异常: %s", exc)
                 continue
 
             # ── 方案三：同实体同日防重复续接 ──
@@ -2608,8 +2617,8 @@ def _do_midnight_splits(db_path: str, items: list[dict], off_time_str: str,
                     try:
                         _pending_json_update(pending_json_path, entity_id, existing_row[0],
                                              on_time_str, current_power, room)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("__init__.py:2621 忽略异常: %s", exc)
                 continue
 
             # 插入新记录：on_time=当天00:00:00, off_time='', cross_day=1, room
@@ -2637,8 +2646,8 @@ def _do_midnight_splits(db_path: str, items: list[dict], off_time_str: str,
                         f"WHERE id = ?",
                         (prev[0] or "", prev[1] or "", prev[2] or "", new_record_id),
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("__init__.py:2650 忽略异常: %s", exc)
 
             # 拆分出的新记录同样同步 icon（从 report_entities 取该实体上报的 icon）
             icon = _lookup_report_entity_icon(conn, entity_id)
@@ -2648,8 +2657,8 @@ def _do_midnight_splits(db_path: str, items: list[dict], off_time_str: str,
                         f"UPDATE {TABLE_DEVICE_HISTORY} SET icon = ? WHERE id = ?",
                         (icon, new_record_id),
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("__init__.py:2661 忽略异常: %s", exc)
 
             if local_logger:
                 local_logger.info(
@@ -2742,6 +2751,7 @@ async def _async_midnight_split(hass: HomeAssistant, db_path: str) -> None:
 # =========================================================================== #
 #  传感器类：写入一条记录（单指标）                                                 #
 # =========================================================================== #
+@retry_on_locked(attempts=3, delay=0.2)
 def _write_env_metric_record(
     db_path: str,
     entity_id: str,
@@ -2756,7 +2766,7 @@ def _write_env_metric_record(
         value = round(value, 3)
 
     tbl = get_env_table_name(metric_type)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute(
             f"INSERT INTO {tbl} (entity_id, name, datetime, value, room) VALUES (?, ?, ?, ?, ?)",
@@ -2928,8 +2938,8 @@ def _ensure_all_comm_tables(conn: sqlite3.Connection) -> list[str]:
             name = str(row[0] or "").strip()
             if name and name not in names:
                 names.append(name)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        _LOGGER.debug("__init__.py:2942 忽略异常: %s", exc)
 
     for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE ?",
@@ -3105,8 +3115,8 @@ def _comm_to_number(value: Any) -> float | int:
     text = str(value).strip()
     try:
         return int(text)
-    except ValueError:
-        pass
+    except ValueError as exc:
+        _LOGGER.debug("__init__.py:3119 忽略异常: %s", exc)
     try:
         return float(text)
     except ValueError:
@@ -3284,7 +3294,7 @@ def _ensure_attr_table(db_path: str, type_name: str, field_mapping: dict,
     返回表名。
     """
     tbl = get_attr_table_name(type_name)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         # 解析 extra_fields 为统一格式
         normalized_extra = _normalize_extra_fields(extra_fields)
@@ -3304,8 +3314,8 @@ def _ensure_attr_table(db_path: str, type_name: str, field_mapping: dict,
             if type_row[1]:
                 try:
                     field_types = json.loads(type_row[1])
-                except json.JSONDecodeError:
-                    pass
+                except json.JSONDecodeError as exc:
+                    _LOGGER.debug("__init__.py:3318 忽略异常: %s", exc)
         if field_types_override:
             # 实体级类型优先（多实体各写自己的列，列类型不应被类型级定义覆盖）
             field_types = dict(field_types_override)
@@ -3409,6 +3419,7 @@ def _ensure_attr_table(db_path: str, type_name: str, field_mapping: dict,
 # =========================================================================== #
 #  属性提取：核心采集逻辑                                                          #
 # =========================================================================== #
+@retry_on_locked(attempts=3, delay=0.2)
 def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
                               dt_str: str = "", force: bool = False) -> int:
     """对单个属性实体执行采集。
@@ -3467,7 +3478,7 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
     _dp_cfg = cfg.get("decimal_places")
     if _dp_cfg is None:
         try:
-            conn2 = sqlite3.connect(db_path)
+            conn2 = sqlite3.connect(db_path, timeout=30)
             row = conn2.execute(
                 f"SELECT decimal_places FROM {TABLE_ATTR_TYPE_DEFS} WHERE type_name = ?",
                 (type_name,),
@@ -3475,8 +3486,8 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
             if row and row[0] is not None:
                 _dp_cfg = int(row[0])
             conn2.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("__init__.py:3490 忽略异常: %s", exc)
     try:
         if _dp_cfg is not None:
             decimal_places = int(_dp_cfg)
@@ -3529,7 +3540,7 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
     local_logger = get_logger()
     written = 0
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         if mode in (ATTR_MODE_LIST, ATTR_MODE_MULTI, ATTR_MODE_COMM):
             # --- 列表展开模式（含 multi 模式的列表部分、comm 通讯模式）---
@@ -3753,8 +3764,8 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
                 ).fetchone()[0]
                 if count > 0:
                     is_first_collect_fields = False
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("__init__.py:3768 忽略异常: %s", exc)
 
             row_data: dict[str, Any] = {
                 "entity_id": entity_id, "name": name, "room": room, "datetime": dt_str,
@@ -3874,7 +3885,7 @@ def _get_all_attr_entities(db_path: str, collect_mode: str | None = None) -> lis
 
     返回包含 attr_type_defs 关联信息的列表。
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         where_clause = (
@@ -4110,7 +4121,7 @@ async def _async_attr_event(hass: HomeAssistant, db_path: str, entity_id: str,
 
     # 获取类型定义
     def _get_type_def() -> dict | None:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             cursor = conn.execute(
@@ -4208,7 +4219,7 @@ async def _async_export_entity(hass: HomeAssistant, db_path: str, entity_id: str
 
     # 读取导出配置
     def _get_export_config() -> dict | None:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
@@ -4259,7 +4270,7 @@ async def _async_export_entity(hass: HomeAssistant, db_path: str, entity_id: str
 async def _async_file_source_poll(hass: HomeAssistant, db_path: str) -> None:
     """每 5 秒检查已配置文件源 mtime，变化时重新加载并更新实体。"""
     def _get_configs() -> list[dict]:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             return [dict(row) for row in conn.execute(
@@ -4295,7 +4306,7 @@ async def _async_file_source_poll(hass: HomeAssistant, db_path: str) -> None:
         last_mtime = cfg.get("last_mtime") or 0
 
         def _check_and_load() -> bool:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 try:
                     mtime = os.path.getmtime(file_path)
@@ -4350,7 +4361,7 @@ async def _async_file_source_poll(hass: HomeAssistant, db_path: str) -> None:
             device_id = device.id
 
             def _save_device_id():
-                conn = sqlite3.connect(db_path)
+                conn = sqlite3.connect(db_path, timeout=30)
                 try:
                     conn.execute(
                         f"UPDATE {TABLE_FILE_SOURCE_CONFIGS} SET device_id = ? WHERE id = ?",
@@ -4372,7 +4383,7 @@ async def _async_file_source_poll(hass: HomeAssistant, db_path: str) -> None:
                 device_id = device.id
 
                 def _save_device_id():
-                    conn = sqlite3.connect(db_path)
+                    conn = sqlite3.connect(db_path, timeout=30)
                     try:
                         conn.execute(
                             f"UPDATE {TABLE_FILE_SOURCE_CONFIGS} SET device_id = ? WHERE id = ?",
@@ -4419,7 +4430,7 @@ async def _async_api_source_poll(hass: HomeAssistant, db_path: str) -> None:
     import aiohttp
 
     def _get_configs() -> list[dict]:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             return [dict(row) for row in conn.execute(
@@ -4464,8 +4475,8 @@ async def _async_api_source_poll(hass: HomeAssistant, db_path: str) -> None:
         if headers_raw:
             try:
                 headers = json.loads(headers_raw)
-            except json.JSONDecodeError:
-                pass
+            except json.JSONDecodeError as exc:
+                _LOGGER.debug("__init__.py:4479 忽略异常: %s", exc)
 
         local_logger = get_logger()
 
@@ -4493,7 +4504,7 @@ async def _async_api_source_poll(hass: HomeAssistant, db_path: str) -> None:
             # 全部重试失败
 
             def _inc_fail() -> int:
-                conn = sqlite3.connect(db_path)
+                conn = sqlite3.connect(db_path, timeout=30)
                 try:
                     conn.execute(
                         f"UPDATE {TABLE_API_SOURCE_CONFIGS} SET fail_count = fail_count + 1, "
@@ -4525,7 +4536,7 @@ async def _async_api_source_poll(hass: HomeAssistant, db_path: str) -> None:
         # 成功，重置失败计数
 
         def _reset_fail():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(
                     f"UPDATE {TABLE_API_SOURCE_CONFIGS} SET fail_count = 0, "
@@ -4554,7 +4565,7 @@ async def _async_api_source_poll(hass: HomeAssistant, db_path: str) -> None:
             device_id = device.id
 
             def _save_api_device_id():
-                conn = sqlite3.connect(db_path)
+                conn = sqlite3.connect(db_path, timeout=30)
                 try:
                     conn.execute(
                         f"UPDATE {TABLE_API_SOURCE_CONFIGS} SET device_id = ? WHERE id = ?",
@@ -4575,7 +4586,7 @@ async def _async_api_source_poll(hass: HomeAssistant, db_path: str) -> None:
                 device_id = device.id
 
                 def _save_api_device_id():
-                    conn = sqlite3.connect(db_path)
+                    conn = sqlite3.connect(db_path, timeout=30)
                     try:
                         conn.execute(
                             f"UPDATE {TABLE_API_SOURCE_CONFIGS} SET device_id = ? WHERE id = ?",
@@ -4717,8 +4728,8 @@ async def _async_state_changed(hass: HomeAssistant, db_path: str, event: Event) 
         if p_state and p_state.state not in ("unavailable", "unknown", None):
             try:
                 return round(float(p_state.state), 2)
-            except (ValueError, TypeError):
-                pass
+            except (ValueError, TypeError) as exc:
+                _LOGGER.debug("__init__.py:4732 忽略异常: %s", exc)
         # 回退：从设备自身属性尝试
         return _extract_power_reading(new_state)
 
@@ -4748,7 +4759,7 @@ async def _async_state_changed(hass: HomeAssistant, db_path: str, event: Event) 
         # 预检测：今日是否有未关闭的旧记录，有则先修正再插入新记录
         today_prefix = now_str[:10]
         def _check_unclosed():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 cursor = conn.execute(
                     f"SELECT id, on_time, on_power, room FROM {TABLE_DEVICE_HISTORY} "
@@ -4765,7 +4776,7 @@ async def _async_state_changed(hass: HomeAssistant, db_path: str, event: Event) 
 
         # ★ 修正后再检查是否有任意未关闭记录（不限日期，重启后可能 on_time 不是今天）
         def _recheck_unclosed():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 cursor = conn.execute(
                     f"SELECT id FROM {TABLE_DEVICE_HISTORY} "
@@ -4849,8 +4860,8 @@ async def _async_state_changed(hass: HomeAssistant, db_path: str, event: Event) 
     # 实体导出检查：所有实体状态变化都触发（含设备、环境、属性类）
     try:
         await _async_export_entity(hass, db_path, entity_id, new_state)
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("__init__.py:4864 忽略异常: %s", exc)
 
 
 # =========================================================================== #
@@ -4943,7 +4954,7 @@ def _sync_entities_to_db(db_path: str, selected: list[str], category: str,
                           metric_type: str = "", collect_interval: int = 30,
                           room: str = "", round_minute: int = 0) -> None:
     now = datetime.utcnow().isoformat()
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         for entity_id in selected:
             conn.execute(
@@ -4971,7 +4982,7 @@ def _sync_entities_to_db(db_path: str, selected: list[str], category: str,
 # =========================================================================== #
 def _get_vacuum_configs(db_path: str) -> list[dict]:
     """获取所有启用的扫地机器人实例配置。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute(
@@ -4989,7 +5000,7 @@ def _get_vacuum_configs(db_path: str) -> list[dict]:
 
 def _get_next_vacuum_seq(db_path: str, vacuum_id: str) -> int:
     """获取该机器人的下一个坐标顺序号。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         row = conn.execute(
             f"SELECT COALESCE(MAX(seq), 0) FROM {TABLE_VACUUM_HISTORY} WHERE vacuum_id = ?",
@@ -5004,7 +5015,7 @@ def _ensure_vacuum_history_columns(db_path: str, field_mapping: dict) -> None:
     """确保 vacuum_history 表包含 field_mapping 中指定的额外列。"""
     if not field_mapping:
         return
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         existing = [row[1] for row in conn.execute(f"PRAGMA table_info({TABLE_VACUUM_HISTORY})")]
         for col_name, col_info in field_mapping.items():
@@ -5022,7 +5033,7 @@ def _write_vacuum_record(db_path: str, vacuum_id: str, entity_id: str,
                          dt_str: str, seq: int, pos_x: float, pos_y: float,
                          pos_a: float, state: str, extra_values: dict) -> None:
     """写入一条扫地机器人位置记录。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         _ensure_vacuum_history_columns(db_path, extra_values)
         field_mapping_for_cols = {k: v for k, v in extra_values.items() if k}
@@ -5139,7 +5150,7 @@ async def _async_vacuum_state_changed(hass: HomeAssistant, db_path: str, event: 
 
 def _get_last_vacuum_position(db_path: str, vacuum_id: str) -> dict | None:
     """获取指定真空机器人最近一条位置记录。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
@@ -5391,6 +5402,14 @@ def _register_api_views(hass: HomeAssistant, db_path: str) -> None:
     from .daily_stats import register_api_views as _daily_stats_register_api_views
     _daily_stats_register_api_views(hass, db_path)
 
+    # 文件接收 API（独立模块：POST 上传 + 列表/下载/删除，文件落盘不入库）
+    from .file_inbox import register_api_views as _file_inbox_register_api_views
+    _file_inbox_register_api_views(hass, db_path)
+
+    # 一生足迹 API（独立模块：配置管理 + 点写入 / 导入 / 重算 + 查询）
+    from .footprint import register_api_views as _footprint_register_api_views
+    _footprint_register_api_views(hass, db_path)
+
 
 # =========================================================================== #
 #  主设备「访问」链接（管理页面）                                                  #
@@ -5448,6 +5467,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     os.makedirs(storage_dir, exist_ok=True)
     db_path = os.path.join(storage_dir, DATABASE_FILENAME)
 
+    # 文件接收目录（config/storage/ha_data_store_in_file/）：与数据库同级，文件不入库
+    try:
+        os.makedirs(os.path.join(hass.config.config_dir, *FILE_INBOX_SUBDIR), exist_ok=True)
+    except OSError as exc:
+        _LOGGER.warning("[HDS] 创建文件接收目录失败（上传接口将不可用）: %s", exc)
+
     # 初始化本地文件日志
     from .logger import async_setup_local_logger
     log_retention_days = entry.options.get("log_retention_days", 7)
@@ -5491,6 +5516,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entity_group_store = EntityGroupStore(db_path)
     await hass.async_add_executor_job(entity_group_store.ensure_schema)
 
+    # ── SQLite 可靠性：切到 WAL（读写不互斥），切换前自动快照，失败保持原模式 ──
+    try:
+        from .db_util import ensure_wal
+        wal_info = await hass.async_add_executor_job(ensure_wal, db_path)
+        if wal_info.get("migrated"):
+            await hass.async_add_executor_job(
+                local_logger.info,
+                "[sys] 数据库已切换到 WAL 模式（快照 %s）", wal_info.get("backup", "-"),
+            )
+        elif not wal_info.get("ok"):
+            await hass.async_add_executor_job(
+                local_logger.warning,
+                "[sys] WAL 未启用（保持原模式）: %s", wal_info.get("error", ""),
+            )
+    except Exception as exc:  # noqa: BLE001
+        await hass.async_add_executor_job(
+            local_logger.warning, "[sys] WAL 切换异常（保持原模式）: %s", exc
+        )
+
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN]["entry_id"] = entry.entry_id
     hass.data[DOMAIN]["db_path"] = db_path
@@ -5504,6 +5548,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN].setdefault("allow_remote_access", False)
     # 实体→网络 控制总开关：默认关闭（由 switch 实体在 async_added_to_hass 中恢复/覆盖）
     hass.data[DOMAIN].setdefault(PUSH_CONTROL_SWITCH_KEY, False)
+    # 文件接收接口总开关：默认关闭；用户开启后由 switch 实体恢复（RestoreEntity + api_settings 双保险）
+    hass.data[DOMAIN].setdefault(FILE_UPLOAD_SWITCH_KEY, False)
+    # 一生足迹自动扫描：默认开启（10 秒检测新文件），用户可在设备页关闭
+    hass.data[DOMAIN].setdefault(FOOTPRINT_AUTO_SCAN_SWITCH_KEY, True)
+
+    # 一生足迹：建表 + 查询日期初值 + 文件扫描 tick（失败不影响主流程）
+    try:
+        from .footprint import async_setup_footprint
+        await async_setup_footprint(hass, db_path)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning("[HDS] 一生足迹初始化失败: %s", exc)
     # 实体编组存储（纯 sqlite，无 HA 依赖）：HTTP 视图与实体层共用一个实例
     hass.data[DOMAIN]["entity_group_store"] = entity_group_store
 
@@ -5744,7 +5799,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         import sqlite3
         # sqlite 操作放 executor 避免阻塞事件循环
         def _query_and_update():
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 row = conn.execute(
                     f"SELECT * FROM {TABLE_MEDIA_QUEUE} WHERE entity_id = ? AND is_active = 1",
@@ -5862,8 +5917,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             try:
                 dt_shutdown = datetime.strptime(last_shutdown_time[:19], "%Y-%m-%d %H:%M:%S")
                 downtime_seconds = (datetime.utcnow() - dt_shutdown).total_seconds()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("__init__.py:5921 忽略异常: %s", exc)
 
         local_logger = get_logger()
         if local_logger:
@@ -6078,7 +6133,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # 重启时重置文件源的 last_mtime，强制首次刷新实体状态
     def _reset_file_mtimes():
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             conn.execute(f"UPDATE {TABLE_FILE_SOURCE_CONFIGS} SET last_mtime = 0 WHERE enabled = 1")
             conn.commit()
@@ -6289,7 +6344,17 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     local_logger = get_logger()
     if local_logger:
+        # 写日志本身是非阻塞的（QueueHandler），这里用 executor 只是沿袭旧写法
         await hass.async_add_executor_job(
             local_logger.info, "[sys] ha_data_store 已卸载",
         )
+
+    # 最后再停本地日志的后台线程（QueueListener）：
+    #   必须放在所有 stop 之后，否则上面那些 "xx 停止异常" 的日志会丢；
+    #   listener.stop() 会先把队列里剩余的记录 flush 掉再退线程。
+    try:
+        from .logger import close_local_logger
+        await hass.async_add_executor_job(close_local_logger)
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("[HDS] 本地日志线程停止异常", exc_info=True)
     return unload_ok

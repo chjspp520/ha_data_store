@@ -219,7 +219,7 @@ def compute_device_last_used_sync(
     conds, params, label = _range_conds(entities, start, end, date, month, year, days)
     where = ("WHERE " + " AND ".join(conds)) if conds else ""
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         rows = _fetch_rows(conn, where, params)

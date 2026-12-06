@@ -237,8 +237,8 @@ class ActionLogInbox:
             )
             try:
                 os.replace(self._file, self._file + ".bak")
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("action_log_inbox.py:241 忽略异常: %s", exc)
 
     def _persist_sync(self) -> None:
         try:
@@ -310,8 +310,8 @@ class ActionLogInbox:
                             snap_obj.get("config_id"), str
                         ):
                             config_id = snap_obj["config_id"].strip()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOGGER.debug("action_log_inbox.py:314 忽略异常: %s", exc)
                 device_type = (
                     (item.get("device_type") or "").strip()
                     if isinstance(item.get("device_type"), str)

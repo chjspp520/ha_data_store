@@ -1,12 +1,17 @@
 """ha_data_store 简单自动化执行引擎。
 
-支持四大功能：
-1. 定时执行：每天固定时间 + 可选星期白名单
-2. 间隔执行：固定秒/分钟间隔
-3. 条件执行：多条件（all/any 组合）基于实体状态比较
-4. 执行记录落库：automation_logs 表记录时间、触发、条件明细、动作结果、耗时
+支持四类触发 + 执行记录落库：
+1. 定时执行（time）：每天固定时间 + 可选星期白名单
+2. 间隔执行（interval）：固定秒/分钟间隔
+3. 状态变化（state）：单实体（或它的某个属性）从 A 变为 B（v6.14.76）
+4. 条件触发（condition）：**执行条件本身**作为触发源 —— conditions / condition_tree
+   整体由「不成立」变「成立」时执行。不新增第二棵条件树（v7.0.4.0）。
+5. 执行记录落库：automation_logs 表记录时间、触发、条件明细、动作结果、耗时
 
-调度策略：统一 tick（async_track_time_interval，默认 30 秒），
+调度策略：
+  · 统一 tick（async_track_time_interval，默认 30 秒）驱动 time / interval；
+  · state 与 condition 由事件监听驱动（即时响应），tick 同时兜底：
+    condition 的时间窗口条件（如 22:00-06:00）没有任何实体事件可依赖，只能靠 tick。
 每次从数据库重读启用配置（增删改立即生效，无需 reload 机制）。
 防重入：正在执行的自动化在下一个 tick 撞上时跳过。
 """
@@ -23,8 +28,9 @@ import uuid
 from datetime import datetime, time as dt_time, timedelta, timezone
 from typing import Any
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import (
+    async_call_later,
     async_track_state_change_event,
     async_track_time_interval,
 )
@@ -34,6 +40,11 @@ from homeassistant.helpers.template import Template
 from .source_registry import push_many as _push_source_many, peek as _peek_source
 
 from .const import (
+    AUTOMATION_CONDITION_COOLDOWN,
+    AUTOMATION_CONDITION_DEBOUNCE,
+    AUTOMATION_CONDITION_MODES,
+    AUTOMATION_CONDITION_REPEAT_COOLDOWN,
+    AUTOMATION_CONDITION_REPEAT_MIN_COOLDOWN,
     AUTOMATION_ENGINE_VERSION,
     AUTOMATION_LOG_CLEANUP_EVERY,
     AUTOMATION_LOG_RETENTION_DAYS,
@@ -137,6 +148,17 @@ class AutomationManager:
         # ── 微信 ClawBot ──
         #   探测到的服务域名（空串 = 还没探测过）；缓存失效靠每次 has_service 复核。
         self._clawbot_domain_cache = ""
+        # ── 条件触发（v7.0.4.0）──
+        #   与 state 触发**完全独立**的一套订阅：不碰 _state_autos / _state_unsub，
+        #   新增类型出问题也不会影响已有的状态触发规则。
+        self._cond_unsub = None                             # 条件触发的状态监听解绑函数
+        self._cond_autos: dict[str, list[dict]] = {}        # entity_id → 引用它的条件触发规则
+        self._cond_ok: dict[int, bool] = {}                 # 规则 id → 上次整体求值结果（边沿基线）
+        self._cond_since: dict[int, float] = {}             # 规则 id → 本次条件成立周期起点（monotonic）
+        self._cond_fired: dict[int, bool] = {}              # 规则 id → 本周期是否已执行过（edge 用）
+        self._cond_last_fire: dict[int, float] = {}         # 规则 id → 上次执行（monotonic）
+        self._cond_debounce: dict[int, Any] = {}            # 规则 id → 去抖 handle
+        self._cond_hold_tasks: dict[int, tuple] = {}        # 规则 id → (since, task)，"持续 N 秒"的复核任务
 
     # ─────────── 生命周期 ───────────
     def start(self) -> None:
@@ -148,9 +170,11 @@ class AutomationManager:
         )
         # 【v6.14.76】静默期：从这里起 STATE_TRIGGER_WARMUP 秒内的状态变化不触发规则。
         #   集成启动时实体可能还在陆续恢复，不设这个就是"一重启全屋执行一遍"。
+        #   【v7.0.4.0】条件触发共用同一个静默期：重启后首次求值只作基线，不触发。
         self._state_ready_at = time.monotonic() + STATE_TRIGGER_WARMUP
         # 状态监听要读库拿规则，而 start() 是同步方法，只能丢到任务里做
         self.hass.async_create_task(self.reload_state_watch())
+        self.hass.async_create_task(self.reload_cond_watch())
         _LOGGER.info(
             "[automation] 简单自动化调度器已启动（tick=%ss, engine=%s）",
             AUTOMATION_TICK_SECONDS, AUTOMATION_ENGINE_VERSION,
@@ -168,10 +192,34 @@ class AutomationManager:
         if self._state_unsub:
             try:
                 self._state_unsub()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("automations.py:196 忽略异常: %s", exc)
             self._state_unsub = None
         self._state_autos = {}
+        # 【v7.0.4.0】条件触发的订阅、去抖 handle、延迟任务同样要清干净
+        if self._cond_unsub:
+            try:
+                self._cond_unsub()
+            except Exception as exc:
+                _LOGGER.debug("automations.py:204 忽略异常: %s", exc)
+            self._cond_unsub = None
+        for handle in list(self._cond_debounce.values()):
+            try:
+                handle()
+            except Exception as exc:
+                _LOGGER.debug("automations.py:210 忽略异常: %s", exc)
+        self._cond_debounce = {}
+        for _since, task in list(self._cond_hold_tasks.values()):
+            try:
+                task.cancel()
+            except Exception as exc:
+                _LOGGER.debug("automations.py:216 忽略异常: %s", exc)
+        self._cond_hold_tasks = {}
+        self._cond_autos = {}
+        self._cond_ok = {}
+        self._cond_since = {}
+        self._cond_fired = {}
+        self._cond_last_fire = {}
         _LOGGER.info("[automation] 简单自动化调度器已停止")
         local_logger = get_logger()
         if local_logger:
@@ -189,8 +237,8 @@ class AutomationManager:
         if self._state_unsub:
             try:
                 self._state_unsub()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("automations.py:241 忽略异常: %s", exc)
             self._state_unsub = None
 
         self._state_autos = {}
@@ -278,8 +326,8 @@ class AutomationManager:
             if _peek_source(eid) is not None:
                 _LOGGER.debug("[automation] 跳过自触发 entity=%s", eid)
                 return
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("automations.py:330 忽略异常: %s", exc)
 
         now_m = time.monotonic()
         for auto in autos:
@@ -334,6 +382,387 @@ class AutomationManager:
             return
         await self._run_automation(auto, force=False, trigger="state")
 
+    # ─────────── 条件触发（v7.0.4.0） ───────────
+    #
+    # 语义：**执行条件本身就是触发源** —— 不新增第二棵条件树，用户写的那份
+    #   conditions / condition_tree 既是「什么时候执行」也是「要不要执行」。
+    #   因此 condition 型没有「条件跳过」这个状态：不成立时压根不执行、也不写日志。
+    #
+    # 两种方式（trigger_config.mode）：
+    #   edge   —— 条件由「不成立」变「成立」的那一刻执行一次（默认）
+    #   repeat —— 成立期间，每隔 cooldown 秒重复执行一次
+    #
+    # 检测：事件驱动（订阅条件里引用的实体，0.5 秒去抖合并）+ tick 兜底
+    #   （纯时间窗口条件如 22:00-06:00 没有任何实体事件可依赖，只能靠 tick）。
+
+    def _cond_entities_of(self, auto: dict) -> set[str]:
+        """收集一条规则的条件里引用的全部实体（用于状态订阅）。"""
+        out: set[str] = set()
+
+        def walk(node) -> None:
+            if isinstance(node, dict):
+                if isinstance(node.get("items"), list):
+                    for it in node["items"]:
+                        walk(it)
+                    return
+                # 时间窗口条件没有实体
+                if str(node.get("type") or "entity").strip() == "time":
+                    return
+                eid = str(node.get("entity_id") or "").strip()
+                if eid:
+                    out.add(eid)
+            elif isinstance(node, (list, tuple)):
+                for it in node:
+                    walk(it)
+
+        walk(self._parse_json(auto.get("conditions"), []))
+        walk(self._parse_json(auto.get("condition_tree"), None))
+        return out
+
+    async def reload_cond_watch(self) -> None:
+        """按当前规则重建条件触发的实体订阅（启动 / 规则增删改后调用）。
+
+        **整体重建**：删掉的规则若还留着订阅，下次实体变化它照样会被求值
+        并执行 —— 而用户以为已经删了。与 reload_state_watch 同一个理由。
+        """
+        if self._cond_unsub:
+            try:
+                self._cond_unsub()
+            except Exception as exc:
+                _LOGGER.debug("automations.py:432 忽略异常: %s", exc)
+            self._cond_unsub = None
+        self._cond_autos = {}
+        # 规则集变了 → 边沿基线作废。清空后首次求值只记基线不触发，
+        #   所以"改完保存"不会立刻执行一遍。
+        self._cond_ok = {}
+        self._cond_since = {}
+        self._cond_fired = {}
+        self._cond_last_fire = {}
+        for _since, task in list(self._cond_hold_tasks.values()):
+            try:
+                task.cancel()
+            except Exception as exc:
+                _LOGGER.debug("automations.py:445 忽略异常: %s", exc)
+        self._cond_hold_tasks = {}
+
+        try:
+            rows = await self.hass.async_add_executor_job(self._load_enabled)
+        except Exception as exc:
+            _LOGGER.warning("[automation] 读取规则失败，条件触发监听未注册: %s", exc)
+            return
+
+        for auto in rows:
+            if (auto.get("trigger_type") or "") != "condition":
+                continue
+            for eid in self._cond_entities_of(auto):
+                self._cond_autos.setdefault(eid, []).append(auto)
+
+        if not self._cond_autos:
+            _LOGGER.debug("[automation] 没有条件触发型规则，跳过订阅")
+            return
+        try:
+            self._cond_unsub = async_track_state_change_event(
+                self.hass, list(self._cond_autos.keys()), self._on_cond_state_change
+            )
+            _LOGGER.info(
+                "[automation] 条件触发监听已注册：%d 个实体 / %d 条规则",
+                len(self._cond_autos),
+                sum(len(v) for v in self._cond_autos.values()),
+            )
+        except Exception as exc:
+            _LOGGER.error("[automation] 条件触发监听注册失败: %s", exc)
+
+    @callback
+    def _on_cond_state_change(self, event) -> None:
+        """实体变化 → 去抖合并 → 求值相关规则。
+
+        **必须标 @callback**：新版 HA 的 HassJob 会把「未标记 callback 的普通同步
+        函数」判定成 `HassJobType.Executor`，丢到线程池里跑 —— 那样在这里调用
+        `async_call_later` / `async_create_task` 就是跨线程操作事件循环，
+        HA 会直接抛 RuntimeError（实测："calls hass.async_create_task from a thread
+        other than the event loop"）。
+        """
+        if not self._cond_autos:
+            return
+        data = event.data or {}
+        eid = data.get("entity_id")
+        if not eid or data.get("new_state") is None:
+            return
+        autos = self._cond_autos.get(eid)
+        if not autos:
+            return
+        for auto in autos:
+            aid = int(auto["id"])
+            if aid in self._cond_debounce:
+                continue  # 本窗口内已排队 → 合并掉（一次场景切换会改多个实体）
+
+            async def _fire(_now, _auto=auto, _aid=aid):
+                # 用协程而不是「普通函数 + async_create_task」：
+                #   HassJob 会把协程函数认成 Coroutinefunction，保证在事件循环里执行，
+                #   也不会出现"coroutine was never awaited"的告警。
+                self._cond_debounce.pop(_aid, None)
+                await self._eval_cond_auto(_auto, reason="event")
+
+            try:
+                self._cond_debounce[aid] = async_call_later(
+                    self.hass, AUTOMATION_CONDITION_DEBOUNCE, _fire
+                )
+            except Exception as exc:
+                _LOGGER.debug("[automation] 条件触发去抖调度失败 rule=%s: %s", aid, exc)
+
+    def _cond_trigger_cfg(self, auto: dict) -> tuple[str, int, float]:
+        """解析 trigger_config → (mode, for, cooldown)，含取值兜底。"""
+        cfg = self._parse_json(auto.get("trigger_config"), {})
+        if not isinstance(cfg, dict):
+            cfg = {}
+        mode = str(cfg.get("mode") or "edge").strip().lower()
+        if mode not in AUTOMATION_CONDITION_MODES:
+            mode = "edge"
+        try:
+            hold = int(cfg.get("for") or 0)
+        except (TypeError, ValueError):
+            hold = 0
+        if hold < 0:
+            hold = 0
+        # 注意用 try/except 而不是 `or`：0 是合法值（edge 下 = 关闭冷却）
+        try:
+            cool = float(cfg.get("cooldown"))
+        except (TypeError, ValueError):
+            cool = float(
+                AUTOMATION_CONDITION_REPEAT_COOLDOWN
+                if mode == "repeat" else AUTOMATION_CONDITION_COOLDOWN
+            )
+        if cool < 0:
+            cool = 0.0
+        # 【v7.0.4.1】repeat 的冷却**完全按用户设置**（下限常量默认 0 = 不钳制，
+        #   用户反馈强制 30 秒太长）。常量保留：将来若需要收紧只改 const.py 一个数。
+        if mode == "repeat" and cool < AUTOMATION_CONDITION_REPEAT_MIN_COOLDOWN:
+            cool = float(AUTOMATION_CONDITION_REPEAT_MIN_COOLDOWN)
+        return mode, hold, cool
+
+    async def _eval_cond_autos(self, autos: list[dict]) -> None:
+        """tick 兜底：对本次读到的所有条件触发规则求值一遍。"""
+        for auto in autos:
+            if (auto.get("trigger_type") or "") != "condition":
+                continue
+            try:
+                await self._eval_cond_auto(auto, reason="tick")
+            except Exception as exc:
+                _LOGGER.warning(
+                    "[automation] 条件触发兜底求值失败 rule=%s: %s",
+                    auto.get("id"), exc,
+                )
+
+    async def _eval_cond_auto(self, auto: dict, reason: str = "tick") -> None:
+        """对一条条件触发规则求值，并决定要不要执行。
+
+        基线（_cond_ok）三态：
+          None  首次 / 重启 / 规则刚改 → **只记基线，不触发**（否则一重启全屋执行）
+          False 本来不成立 → 本次成立 = 上升沿
+          True  本来就成立 → 只有 repeat 模式可能再执行
+
+        关键：**未命中边沿时绝不调用 _run_automation** —— 那会每 30 秒往
+        automation_logs 写一条 skipped，日志表直接被刷爆。
+        """
+        aid = int(auto["id"])
+        if aid in self._running:
+            return
+        if time.monotonic() < self._state_ready_at:
+            return  # 启动静默期（与状态触发共用同一个截止时间）
+
+        conds = self._parse_json(auto.get("conditions"), [])
+        if not isinstance(conds, list):
+            conds = []
+        tree = self._parse_json(auto.get("condition_tree"), None)
+        has_tree = isinstance(tree, dict) and bool(tree.get("items"))
+        if not conds and not has_tree:
+            # 空条件 = 没有任何可触发的依据。保存时前后端都会拦，这里兜底。
+            return
+
+        logic = auto.get("logic") or "all"
+        last_run_ts = self._local_str_to_ts(str(auto.get("last_run") or ""))
+        try:
+            ok, detail = await self._evaluate_conditions(conds, logic, tree, last_run_ts)
+        except Exception as exc:
+            _LOGGER.warning("[automation] 条件求值失败 rule=%s: %s", aid, exc)
+            return
+
+        now_m = time.monotonic()
+        mode, hold, cool = self._cond_trigger_cfg(auto)
+        prev = self._cond_ok.get(aid)
+
+        # ── 条件不成立：复位"本周期"状态，下次成立时按冷却决定是否执行 ──
+        if not ok:
+            self._cond_ok[aid] = False
+            self._cond_since.pop(aid, None)
+            self._cond_fired.pop(aid, None)
+            # 注意：**不清 _cond_last_fire** —— 冷却必须跨"成立周期"生效。
+            #   条件抖一下（真 → 假 → 真，间隔 1 秒）时若把冷却记录也清掉，
+            #   edge 的防抖就形同虚设，门磁/人体这类实体会连着触发两次。
+            return
+
+        # ── 首次求值（重启 / 规则刚改）：只记基线，且视为"本周期已消费" ──
+        #   fired=True 是关键：否则下一个 tick 求值时 prev=True 但 fired=False，
+        #   会走进执行分支 —— 等于"重启后 30 秒仍会执行一次"，与静默期的目的相悖。
+        if prev is None:
+            self._cond_ok[aid] = True
+            self._cond_since[aid] = now_m
+            self._cond_fired[aid] = True
+            _LOGGER.debug("[automation] 条件触发首次求值成立，仅作基线 rule=%s", aid)
+            return
+
+        # ── 上升沿：开一个新的成立周期 ──
+        if prev is False:
+            self._cond_ok[aid] = True
+            self._cond_since[aid] = now_m
+            self._cond_fired[aid] = False
+            _LOGGER.debug("[automation] 条件触发上升沿 rule=%s reason=%s", aid, reason)
+
+        since = self._cond_since.get(aid)
+        if since is None:
+            since = now_m
+            self._cond_since[aid] = since
+
+        # ── 「持续 N 秒」：还没满 → 交给延迟任务到点复核 ──
+        if hold > 0 and (now_m - since) < hold:
+            self._schedule_cond_hold(auto, since, hold)
+            return
+
+        # ── 本周期已经执行过（edge 只执行一次）──
+        if mode != "repeat" and self._cond_fired.get(aid):
+            return
+
+        # ── 冷却 ──
+        last_fire = self._cond_last_fire.get(aid)
+        if cool > 0 and last_fire is not None and (now_m - last_fire) < cool:
+            return
+
+        # ── 命中：执行。条件明细直接复用（避免二次求值产生"实际满足却记 skipped"）──
+        self._cond_fired[aid] = True
+        self._cond_last_fire[aid] = now_m
+        _LOGGER.info(
+            "[automation] 条件触发命中 rule=%s name=%s mode=%s reason=%s",
+            aid, auto.get("name") or "", mode, reason,
+        )
+        self.hass.async_create_task(
+            self._run_automation(
+                auto, force=False, trigger="condition", cond_result=(True, detail)
+            )
+        )
+
+    def _schedule_cond_hold(self, auto: dict, since: float, hold: int) -> None:
+        """安排一次「持续 N 秒后复核」；同一个成立周期只挂一个任务。"""
+        aid = int(auto["id"])
+        cur = self._cond_hold_tasks.get(aid)
+        if cur is not None:
+            if abs(float(cur[0]) - since) < 1e-6:
+                return  # 同一周期已排好，不重复排
+            try:
+                cur[1].cancel()
+            except Exception as exc:
+                _LOGGER.debug("automations.py:663 忽略异常: %s", exc)
+        wait = max(0.0, hold - (time.monotonic() - since))
+        task = self.hass.async_create_task(
+            self._run_cond_after_hold(auto, since, wait)
+        )
+        self._cond_hold_tasks[aid] = (since, task)
+
+    async def _run_cond_after_hold(
+        self, auto: dict, since: float, wait: float
+    ) -> None:
+        """等满「持续」时间后复核：仍是同一次成立周期才执行。
+
+        用「到点复核」而不是「到点直接执行」：这期间条件若变过假，since
+        会变（或记录被清），本次直接放弃 —— 宁可漏一次，也不在一个
+        已经不成立的判断上执行动作。
+        """
+        aid = int(auto["id"])
+        try:
+            await asyncio.sleep(max(0.0, wait))
+        except asyncio.CancelledError:
+            return
+        cur = self._cond_hold_tasks.get(aid)
+        if cur is not None and abs(float(cur[0]) - since) < 1e-6:
+            self._cond_hold_tasks.pop(aid, None)
+        if self._cond_since.get(aid) != since:
+            return  # 这期间条件变假 / 重新成立过 → 放弃本次
+        try:
+            await self._eval_cond_auto(auto, reason="hold")
+        except Exception as exc:
+            _LOGGER.warning("[automation] 条件触发持续复核失败 rule=%s: %s", aid, exc)
+
+    @staticmethod
+    def _describe_cond_leaf(cond: dict) -> str:
+        """单个条件叶子的人话（用于触发描述）。"""
+        if not isinstance(cond, dict):
+            return "?"
+        if str(cond.get("type") or "entity").strip() == "time":
+            frm = str(cond.get("from") or "0:00")
+            to = str(cond.get("to") or "23:59")
+            return f"时间 {frm}–{to}"
+        eid = str(cond.get("entity_id") or "?").strip()
+        attr = str(cond.get("attribute") or "").strip()
+        subject = f"{eid}[{attr}]" if attr else eid
+        op = str(cond.get("operator") or "==")
+        if op == "changed":
+            return f"{subject} 变化过"
+        val = cond.get("value")
+        val_text = "" if val is None or val == "" else f" {val}"
+        return f"{subject} {op}{val_text}"
+
+    @staticmethod
+    def _describe_condition_trigger(conds: list, tree, cfg: dict) -> str:
+        """条件触发的触发描述。
+
+        只列前 3 个叶子：trigger_desc 会进 automation_logs 与 sensor 属性，
+        长串既占体积又没人读，其余用「…」收尾。
+
+        【v7.0.4.0】做成静态方法：sensor.py 的自动化状态传感器直接复用这一份，
+        避免"日志一种说法、列表另一种说法"。
+        """
+        leaves: list[str] = []
+
+        def walk(node) -> None:
+            if isinstance(node, dict):
+                if isinstance(node.get("items"), list):
+                    for it in node["items"]:
+                        walk(it)
+                    return
+                leaves.append(AutomationManager._describe_cond_leaf(node))
+            elif isinstance(node, (list, tuple)):
+                for it in node:
+                    walk(it)
+
+        if isinstance(tree, dict) and tree.get("items"):
+            walk(tree)
+        else:
+            walk(conds)
+
+        if not leaves:
+            body = "（未设置条件）"
+        else:
+            body = "（" + "、".join(leaves[:3]) + ("…" if len(leaves) > 3 else "") + "）"
+        mode = str((cfg or {}).get("mode") or "edge").strip().lower()
+        suffix = ""
+        try:
+            hold = int((cfg or {}).get("for") or 0)
+        except (TypeError, ValueError):
+            hold = 0
+        if hold > 0:
+            suffix += f"，持续 {hold} 秒"
+        if mode == "repeat":
+            # 【v7.0.4.1】不能写 `or 默认值`：0 是合法值（= 条件变化时重复），
+            #   `0 or 60` 会把它改成 60。
+            raw_cool = (cfg or {}).get("cooldown")
+            try:
+                cool = int(float(raw_cool))
+            except (TypeError, ValueError):
+                cool = AUTOMATION_CONDITION_REPEAT_COOLDOWN
+            if cool < 0:
+                cool = 0
+            suffix += (f"，每 {cool} 秒重复" if cool > 0 else "，条件变化时重复")
+        return f"条件满足{body}{suffix}"
+
     # ─────────── 时间工具 ───────────
     def now_str(self) -> str:
         """当前本地时间字符串（YYYY-MM-DD HH:MM:SS），与 DEFAULT_TIMEZONE 偏移一致。"""
@@ -362,7 +791,10 @@ class AutomationManager:
         for auto in autos:
             # 【v6.14.76】状态触发型不参与 tick 调度 —— 它们由事件监听驱动，
             #   没有 next_run 概念，混进这里会被反复重算（每 30 秒一次）。
-            if (auto.get("trigger_type") or "") == "state":
+            # 【v7.0.4.0】条件触发同理必须在这里跳过：它的 next_run 永远是空串，
+            #   不跳过就会每个 tick 都对每条规则执行一次 `UPDATE next_run = ''`
+            #   （100 条规则 = 每 30 秒 100 次无意义写库）。
+            if (auto.get("trigger_type") or "") in ("state", "condition"):
                 continue
             aid = int(auto["id"])
             if aid in self._running:
@@ -377,10 +809,13 @@ class AutomationManager:
                 self.hass.async_create_task(
                     self._run_automation(auto, force=False, trigger="schedule")
                 )
+        # 【v7.0.4.0】条件触发兜底求值：纯时间窗口条件没有任何实体事件可依赖，
+        #   只能靠 tick。复用上面这一次 _load_enabled 的结果，不再多读一次库。
+        await self._eval_cond_autos(autos)
 
     # ─────────── 数据库读取 ───────────
     def _load_enabled(self) -> list[dict]:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             return [dict(r) for r in conn.execute(
@@ -390,7 +825,7 @@ class AutomationManager:
             conn.close()
 
     def _load_by_id(self, automation_id: int) -> dict | None:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
@@ -401,7 +836,7 @@ class AutomationManager:
             conn.close()
 
     def _set_next_run(self, automation_id: int, next_run: str) -> None:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         try:
             conn.execute(
                 f"UPDATE {TABLE_AUTOMATIONS} SET next_run = ? WHERE id = ?",
@@ -440,9 +875,15 @@ class AutomationManager:
     # ─────────── 核心执行流程 ───────────
     async def _run_automation(
         self, auto: dict, force: bool = False, trigger: str = "schedule",
-        dry_run: bool = False,
+        dry_run: bool = False, cond_result: tuple | None = None,
     ) -> dict:
-        """执行单个自动化：条件求值 → 动作执行 → 写记录 → 更新 next_run。"""
+        """执行单个自动化：条件求值 → 动作执行 → 写记录 → 更新 next_run。
+
+        cond_result：【v7.0.4.0】条件触发的边沿判定结果 (ok, detail)。
+        传了就直接复用，不再二次求值 —— 否则两次求值之间实体一变，
+        就会出现"条件明明刚满足却记了一条 skipped"的鬼日志。
+        老类型（time / interval / state）不传，行为一行不变。
+        """
         aid = int(auto["id"])
         if aid in self._running:
             local_logger = get_logger()
@@ -462,7 +903,10 @@ class AutomationManager:
             logic = auto.get("logic") or "all"
             # 【v7.0.0.11】changed 运算符的参照点：本规则上次执行时间
             last_run_ts = self._local_str_to_ts(str(auto.get("last_run") or ""))
-            if force or not conds:
+            if cond_result is not None and not force:
+                # 条件触发：直接使用边沿那一刻的求值结果
+                cond_ok, cond_detail = cond_result
+            elif force or not conds:
                 cond_ok, cond_detail = True, []
             else:
                 cond_ok, cond_detail = await self._evaluate_conditions(
@@ -940,8 +1384,8 @@ class AutomationManager:
                     [to], SOURCE_TYPE_AUTOMATION,
                     auto.get("id"), auto.get("name") or "",
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("automations.py:1388 忽略异常: %s", exc)
         domain, srv = service.split(".", 1)
         try:
             await self.hass.services.async_call(
@@ -1139,8 +1583,8 @@ class AutomationManager:
             if tmp_file:
                 try:
                     os.remove(tmp_file)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _LOGGER.debug("automations.py:1587 忽略异常: %s", exc)
 
     async def _run_notify(
         self, results: list[dict], idx: int, cfg: dict,
@@ -1330,8 +1774,8 @@ class AutomationManager:
                         auto.get("id"),
                         auto.get("name") or "",
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("automations.py:1778 忽略异常: %s", exc)
             try:
                 await self.hass.services.async_call(
                     domain, srv, data, target=target, blocking=True,
@@ -1357,7 +1801,8 @@ class AutomationManager:
         #   把 None 传下去会在 UPDATE 时触发 NOT NULL 约束（v6.14.80 实测）。
         #   空串与"没算过"在 `_tick` 里是同一个含义（`or ""` 之后为 falsy → 只算不跑），
         #   而且 state 类型本来就被 `_tick` 跳过，这里只是兜底。
-        if ttype == "state":
+        # 【v7.0.4.0】条件触发同样没有"下次时间"：什么时候成立是算不出来的。
+        if ttype in ("state", "condition"):
             return ""
         base = datetime.strptime(now_str, "%Y-%m-%d %H:%M:%S")
         if ttype == "interval":
@@ -1388,6 +1833,15 @@ class AutomationManager:
         """生成人类可读的触发描述（写入执行记录，前端展示）。"""
         ttype = auto.get("trigger_type") or "time"
         cfg = self._parse_json(auto.get("trigger_config"), {})
+        # 【v7.0.4.0】条件触发：条件本身就是触发依据，描述直接由条件生成
+        if ttype == "condition":
+            if not isinstance(cfg, dict):
+                cfg = {}
+            return self._describe_condition_trigger(
+                self._parse_json(auto.get("conditions"), []),
+                self._parse_json(auto.get("condition_tree"), None),
+                cfg,
+            )
         # 【v6.14.76】状态触发的人类可读描述
         if ttype == "state":
             eid = str(cfg.get("entity_id") or "").strip() or "（未设置实体）"
@@ -1429,7 +1883,7 @@ class AutomationManager:
         self, automation_id, name, ttype, trigger_desc, trigger_time,
         cond_ok, cond_json, status, actions_json, duration_ms, created_at,
     ) -> None:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         try:
             conn.execute(
                 f"INSERT INTO {TABLE_AUTOMATION_LOGS} "
@@ -1444,7 +1898,7 @@ class AutomationManager:
             conn.close()
 
     def _update_after_run(self, automation_id, last_run, last_result, next_run) -> None:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         try:
             conn.execute(
                 f"UPDATE {TABLE_AUTOMATIONS} SET last_run = ?, last_result = ?, "
@@ -1469,7 +1923,7 @@ class AutomationManager:
         cutoff = (
             datetime.utcnow() + timedelta(hours=self._timezone, days=-AUTOMATION_LOG_RETENTION_DAYS)
         ).strftime("%Y-%m-%d %H:%M:%S")
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         try:
             cur = conn.execute(
                 f"DELETE FROM {TABLE_AUTOMATION_LOGS} WHERE created_at < ?", (cutoff,)

@@ -244,7 +244,7 @@ _SOURCE_DEFS: dict[str, dict] = {
 #  工具函数                                                                     #
 # =========================================================================== #
 def _connect(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -303,9 +303,8 @@ def _and_sql(where_sql: str, condition: str) -> str:
 
 
 def _table_exists(conn: sqlite3.Connection, tbl: str) -> bool:
-    return bool(conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
-    ).fetchone())
+    from .db_util import table_exists
+    return table_exists(conn, tbl)
 
 
 def _table_cols(conn: sqlite3.Connection, tbl: str) -> set[str]:

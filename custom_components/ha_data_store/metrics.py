@@ -331,7 +331,7 @@ def build_schema_catalog(conn: sqlite3.Connection) -> list[dict]:
 
 def get_schema_catalog_sync(db_path: str) -> list[dict]:
     """供 API 调用：返回 schema 目录。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         return build_schema_catalog(conn)
     finally:
@@ -486,7 +486,7 @@ def _row_to_metric(row) -> dict:
 def list_metrics_sync(db_path: str, category: str = "", enabled_only: bool = False,
                       keyword: str = "") -> list[dict]:
     """列出指标（可按分类/启用状态/关键字过滤）。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         where, params = [], []
         if category:
@@ -507,7 +507,7 @@ def list_metrics_sync(db_path: str, category: str = "", enabled_only: bool = Fal
 
 def get_metric_sync(db_path: str, metric_id: str) -> dict | None:
     """按 metric_id 取单条指标定义。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         row = conn.execute(
             f"SELECT {','.join(_COLUMNS)} FROM {TABLE_METRICS_CATALOG} WHERE metric_id = ?",
@@ -600,7 +600,7 @@ def validate_metric(conn: sqlite3.Connection, data: dict) -> dict:
 
 def upsert_metric_sync(db_path: str, data: dict) -> dict:
     """新增/修改指标（内置指标允许改参数，但不允许改 metric_id 冲突）。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         now = _now_str()
         clean = validate_metric(conn, data)
@@ -632,7 +632,7 @@ def upsert_metric_sync(db_path: str, data: dict) -> dict:
 
 def delete_metric_sync(db_path: str, metric_id: str) -> bool:
     """删除指标（内置指标禁止删除，只能停用）。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         row = conn.execute(
             f"SELECT builtin FROM {TABLE_METRICS_CATALOG} WHERE metric_id = ?", (metric_id,)
@@ -802,14 +802,14 @@ def sync_builtin_metrics(conn: sqlite3.Connection, reset: bool = False) -> int:
         changed += 1
     try:
         conn.commit()
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        _LOGGER.debug("metrics.py:806 忽略异常: %s", exc)
     return changed
 
 
 def sync_builtin_metrics_sync(db_path: str, reset: bool = False) -> int:
     """供 API 调用的内置指标同步。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         return sync_builtin_metrics(conn, reset)
     finally:
@@ -951,7 +951,7 @@ def compute_metrics_query_sync(
 
     返回：{metric, range, agg, unit, group_by, row_count, count, summary, rows, series}
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         if metric is None:
@@ -1062,7 +1062,7 @@ def compute_metrics_query_sync(
 
 def test_metric_sync(db_path: str, data: dict, **kwargs) -> dict:
     """试运行：不保存，按传入定义直接执行（供 db_viewer 验证）。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         metric = validate_metric(conn, data)
     finally:

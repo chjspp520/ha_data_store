@@ -55,6 +55,20 @@ BILL_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("product",              "TEXT", "商品说明"),
     ("remark",               "TEXT", "备注（导入来源）"),
     ("note",                 "TEXT", "备注（可编辑，支持 POST 修改）"),
+    # ↓ 坐标/地点：原先只由 footprint_geo_fill.ensure_bill_columns() 动态补列，
+    #   导致「从未跑过坐标回填」的库里 personal_bills 根本没有这些列，
+    #   任何 `SELECT location, lon, lat FROM personal_bills` 都会抛 no such column
+    #   （footprint_dwell.day_timeline 曾因此把整段账单静默丢掉）。
+    #   放进 BILL_FIELDS 后：新库建表即带，老库由下方迁移循环自动 ALTER 补齐。
+    #   注意：_BILL_WRITE_COLS 不含这 4 列 —— 常规导入不写坐标，避免覆盖回填结果。
+    ("lon",                  "REAL", "经度"),
+    ("lat",                  "REAL", "纬度"),
+    ("location",             "TEXT", "地点（区县）"),
+    # 省 / 市：由坐标回填一并写入（footprint_geo_fill），用于按城市汇总；
+    # 与 lon/lat/location 一样**不参与常规导入**（_BILL_WRITE_COLS 不含）。
+    ("province",             "TEXT", "省"),
+    ("city",                 "TEXT", "市"),
+    ("coord_source",         "TEXT", "坐标来源"),
     ("created_at",           "TEXT", "入库时间"),
 )
 
@@ -70,6 +84,8 @@ BILL_COLUMN_LABELS: dict[str, str] = {f[0]: f[2] for f in BILL_FIELDS}
 # 可作为分组 / 排行 / 交叉汇总维度的列
 BILL_DIMENSIONS: tuple[str, ...] = (
     "source", "category", "direction", "pay_method", "counterparty", "status",
+    # 地点维度：由「一生足迹」坐标回填写入（province/city 为城市汇总新增列）
+    "province", "city", "location",
 )
 
 # 账单表索引：(索引后缀, 列元组)
@@ -140,7 +156,7 @@ _BILL_EDITABLE: tuple[str, ...] = tuple(c for c in BILL_COLUMNS if c != "created
 # =========================================================================== #
 def ensure_tables(db_path: str) -> None:
     """创建 personal_bills 表、补齐缺失列并建立索引（幂等）。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute(
             f"""
@@ -159,6 +175,13 @@ def ensure_tables(db_path: str) -> None:
                 status                 TEXT NOT NULL DEFAULT '',
                 product                TEXT NOT NULL DEFAULT '',
                 remark                 TEXT NOT NULL DEFAULT '',
+                note                   TEXT NOT NULL DEFAULT '',
+                lon                    REAL,
+                lat                    REAL,
+                location               TEXT NOT NULL DEFAULT '',
+                province               TEXT NOT NULL DEFAULT '',
+                city                   TEXT NOT NULL DEFAULT '',
+                coord_source           TEXT NOT NULL DEFAULT '',
                 created_at             TEXT NOT NULL DEFAULT ''
             );
             """
@@ -284,6 +307,9 @@ def _build_filters(params: dict[str, Any], include_time: bool = True) -> tuple[s
       account：对方账号/单号（模糊；account_exact=1 精确）
       bill_no：本单号/对方单号（模糊；bill_no_exact=1 精确）
       keyword：商品/单号/对方/账号 模糊
+      provinces / cities / locations：省 / 市 / 区县，逗号分隔多值、任一命中；
+                默认模糊（`西安` 能命中 `西安市`），加 `*_exact=1` 精确；
+                `places` 是 locations 的别名（与通讯 places 语义一致）
       date/month/year、start/end：时间维度
       month_day(MM-DD)/day_of_month(DD)/month_of_year(MM)：跨年周期过滤
       hour：小时（0-23，逗号分隔多个；跨日期按"几点"过滤）
@@ -353,6 +379,28 @@ def _build_filters(params: dict[str, Any], include_time: bool = True) -> tuple[s
         )
         sql_params.extend([like] * 5)
 
+    # 地点维度（省 / 市 / 区县）：逗号 / 分号 / 换行分隔多值，任一命中。
+    # 默认模糊 —— 手输「西安」也能命中「西安市」；*_exact=1 走精确。
+    for pkey, col in (
+        ("provinces", "province"),
+        ("cities", "city"),
+        ("locations", "location"),
+        ("places", "location"),          # 别名：与通讯接口的 places 对齐
+    ):
+        raw = _s(params, pkey)
+        if not raw:
+            continue
+        vals = [v.strip() for v in re.split(r"[,\n;]+", raw) if v.strip()]
+        if not vals:
+            continue
+        exact = _flag(params, pkey + "_exact")
+        if exact:
+            conds.append("(" + " OR ".join(f"{col} = ?" for _ in vals) + ")")
+            sql_params.extend(vals)
+        else:
+            conds.append("(" + " OR ".join(f"{col} LIKE ?" for _ in vals) + ")")
+            sql_params.extend(f"%{v}%" for v in vals)
+
     # 时间维度
     if include_time:
         date = _s(params, "date")
@@ -384,22 +432,22 @@ def _build_filters(params: dict[str, Any], include_time: bool = True) -> tuple[s
                 try:
                     conds.append("substr(bill_time,6,5) = ?")
                     sql_params.append(f"{int(parts[0]):02d}-{int(parts[1]):02d}")
-                except ValueError:
-                    pass
+                except ValueError as exc:
+                    _LOGGER.debug("personal_bill.py:388 忽略异常: %s", exc)
         day_of_month = _s(params, "day_of_month")
         if day_of_month:
             try:
                 conds.append("substr(bill_time,9,2) = ?")
                 sql_params.append(f"{int(day_of_month):02d}")
-            except ValueError:
-                pass
+            except ValueError as exc:
+                _LOGGER.debug("personal_bill.py:395 忽略异常: %s", exc)
         month_of_year = _s(params, "month_of_year")
         if month_of_year:
             try:
                 conds.append("substr(bill_time,6,2) = ?")
                 sql_params.append(f"{int(month_of_year):02d}")
-            except ValueError:
-                pass
+            except ValueError as exc:
+                _LOGGER.debug("personal_bill.py:402 忽略异常: %s", exc)
 
         # 小时过滤：hour=12 或 hour=8,12,20（"点某根小时柱看这一时段的账单"用）
         hour_raw = _s(params, "hour")
@@ -573,7 +621,7 @@ def run_bill_query(db_path: str, params: dict[str, Any]) -> dict[str, Any]:
     where_sql, sql_params = _build_filters(params)
     tbl = TABLE_PERSONAL_BILLS
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         # 1) 明细查询
@@ -896,8 +944,8 @@ def run_bill_query(db_path: str, params: dict[str, Any]) -> dict[str, Any]:
                             "income": 0, "expense": 0, "net": 0}
                         for d in range(1, calendar.monthrange(y, m)[1] + 1)
                     ]
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("personal_bill.py:900 忽略异常: %s", exc)
             return {"month": month, "days": days,
                     "summary": _scalar(conn, where_sql, sql_params)}
 
@@ -1629,7 +1677,7 @@ def run_bill_query(db_path: str, params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _options(conn: sqlite3.Connection) -> dict[str, Any]:
-    """账单可选值清单（来源 / 类型 / 方向 / 方式 / 状态 + 统计范围）。"""
+    """账单可选值清单（来源 / 类型 / 方向 / 方式 / 状态 / 地点 + 统计范围）。"""
     def _distinct(col: str) -> list[str]:
         return [
             r[0] for r in conn.execute(
@@ -1647,6 +1695,10 @@ def _options(conn: sqlite3.Connection) -> dict[str, Any]:
         "directions": _distinct("direction"),
         "pay_methods": _distinct("pay_method"),
         "statuses": _distinct("status"),
+        # 地点：只有回填过坐标的账单才有值（当前约 18%），空串已由 _distinct 过滤
+        "provinces": _distinct("province"),
+        "cities": _distinct("city"),
+        "locations": _distinct("location"),
         "total": int(row[0]) if row else 0,
         "min_time": (row[1] or "") if row else "",
         "max_time": (row[2] or "") if row else "",
@@ -1676,7 +1728,7 @@ def _insert_rows_sync(db_path: str, records: list[dict[str, Any]]) -> list[int]:
     col_sql = ",".join(_BILL_WRITE_COLS)
     ph_sql = ",".join("?" * len(_BILL_WRITE_COLS))
     ids: list[int] = []
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         for rec in records:
             rec["created_at"] = rec.get("created_at") or now
@@ -1696,6 +1748,18 @@ def _insert_rows_sync(db_path: str, records: list[dict[str, Any]]) -> list[int]:
         return ids
     finally:
         conn.close()
+        # 写入完成：用一生足迹回填这批账单的坐标（只算涉及的当天，30 秒防抖）
+        try:
+            from .footprint_geo_fill import auto_fill_day
+            days = set()
+            for rec in records:
+                day = str(rec.get("bill_time") or "").strip()[:10]
+                if len(day) == 10:
+                    days.add(day)
+            for day in sorted(days):
+                auto_fill_day(db_path, day, target="bill")
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("[bill] 自动回填坐标失败: %s", exc)
 
 
 def _clean_patch(patch: dict[str, Any]) -> dict[str, Any]:
@@ -1742,7 +1806,7 @@ def _set_note_sync(db_path: str, ids: list[int], note: str, append: bool = False
         return 0
     note = str(note or "")
     ph = ",".join("?" * len(ids))
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         if append and note:
@@ -1771,7 +1835,7 @@ def _update_rows_sync(db_path: str, ids: list[int], patch: dict[str, Any]) -> in
     set_sql = ", ".join(f"{col} = ?" for col in patch)
     params = [*patch.values(), *ids]
     ph = ",".join("?" * len(ids))
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         cursor = conn.execute(
             f"UPDATE {TABLE_PERSONAL_BILLS} SET {set_sql} WHERE id IN ({ph})", params)
@@ -2102,7 +2166,7 @@ class BillDeleteView(_BaseDBView):
         db_path = self._db_path
 
         def _delete() -> int:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
             try:
                 ph = ",".join("?" * len(id_list))
                 cursor = conn.execute(

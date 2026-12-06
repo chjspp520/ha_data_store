@@ -296,16 +296,15 @@ def resolve_comm_table(db_path: str, type_name: str = "") -> tuple[str, str]:
     return name, get_attr_table_name(name)
 
 
+# 表存在性 / 列名统一走 db_util（P1-1 去重）
 def _table_exists(conn: sqlite3.Connection, tbl: str) -> bool:
-    return bool(
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
-        ).fetchone()
-    )
+    from .db_util import table_exists
+    return table_exists(conn, tbl)
 
 
 def _table_columns(conn: sqlite3.Connection, tbl: str) -> set:
-    return {row[1] for row in conn.execute(f'PRAGMA table_info("{tbl}")')}
+    from .db_util import table_columns
+    return table_columns(conn, tbl)
 
 
 def table_status(db_path: str, type_name: str = "") -> Dict[str, Any]:
@@ -315,7 +314,7 @@ def table_status(db_path: str, type_name: str = "") -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         return {"success": False, "error": str(exc)}
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         if not _table_exists(conn, tbl):
             return {"success": False, "error": f"未找到通讯数据表 {tbl}"}
@@ -376,7 +375,7 @@ def backfill(
     """
     name, tbl = resolve_comm_table(db_path, type_name)
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         if not _table_exists(conn, tbl):
@@ -472,7 +471,18 @@ def backfill(
         stats["no_contact"] = filler.stats["no_contact"]
         # 匹配不到的号码样例：回答「为什么没补上姓名」
         stats["missed_numbers"] = filler.missed_numbers
-        stats["missed_numbers"] = filler.missed_numbers
+        # 用「一生足迹」覆盖坐标：城市坐标表给的是市中心（108.948,34.2632），
+        # 足迹才是真实位置；30 秒防抖，批量导入只跑一次
+        if not dry_run:
+            try:
+                from .footprint_geo_fill import fill_comm_coords
+                geo = fill_comm_coords(
+                    db_path, comm_table=tbl, mode="all", debounce=True
+                )
+                if geo.get("matched"):
+                    stats["footprint_matched"] = geo.get("matched", 0)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("[comm] 用足迹回填坐标失败: %s", exc)
         stats["filled"] = {k: v for k, v in stats["filled"].items() if v}
         return stats
     finally:

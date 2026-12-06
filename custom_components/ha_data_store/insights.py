@@ -554,7 +554,7 @@ def build_timeline_sync(
     items: list[dict] = []
     by_source: dict[str, int] = {}
     errors: dict[str, str] = {}
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         for s in src:
@@ -670,7 +670,7 @@ def compute_room_occupancy_sync(
         c, p = _in_cond("room", room_filter)
         conds.append(c); params.extend(p)
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
@@ -727,8 +727,8 @@ def compute_room_occupancy_sync(
             g["last_end"] = e
         try:
             g["raw_duration"] += float(r["duration"] or 0)
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            _LOGGER.debug("insights.py:731 忽略异常: %s", exc)
         day = (r["on_time"] or "")[:10]
         per_room_day.setdefault((room, day), []).append((s, e))
 

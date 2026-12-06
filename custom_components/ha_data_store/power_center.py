@@ -145,8 +145,8 @@ def _open(db_path: str) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA query_only=ON;")
-    except sqlite3.DatabaseError:
-        pass
+    except sqlite3.DatabaseError as exc:
+        _LOGGER.debug("power_center.py:149 忽略异常: %s", exc)
     return conn
 
 
@@ -160,10 +160,8 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
 
 
 def _table_columns(conn: sqlite3.Connection, name: str) -> set[str]:
-    try:
-        return {r[1] for r in conn.execute(f'PRAGMA table_info("{name}")')}
-    except sqlite3.DatabaseError:
-        return set()
+    from .db_util import table_columns
+    return table_columns(conn, name)
 
 
 def _resolve_table(
@@ -1200,8 +1198,8 @@ def _periods_years(conn, src: dict) -> list[dict]:
                 if y:
                     grid_days[y] = int(r["c"] or 0)
                     _mark(y, "grid")
-        except sqlite3.DatabaseError:
-            pass
+        except sqlite3.DatabaseError as exc:
+            _LOGGER.debug("power_center.py:1204 忽略异常: %s", exc)
     if src["env_table"] and src["env_entity"]:
         try:
             for r in conn.execute(
@@ -1213,8 +1211,8 @@ def _periods_years(conn, src: dict) -> list[dict]:
                 if y:
                     rt_days[y] = int(r["c"] or 0)
                     _mark(y, "realtime")
-        except sqlite3.DatabaseError:
-            pass
+        except sqlite3.DatabaseError as exc:
+            _LOGGER.debug("power_center.py:1217 忽略异常: %s", exc)
     if src["year_table"] and src["grid_entity"]:
         try:
             for r in conn.execute(
@@ -1222,8 +1220,8 @@ def _periods_years(conn, src: dict) -> list[dict]:
                 (src["grid_entity"],),
             ).fetchall():
                 _mark(str(r["y"] or ""), "grid")
-        except sqlite3.DatabaseError:
-            pass
+        except sqlite3.DatabaseError as exc:
+            _LOGGER.debug("power_center.py:1226 忽略异常: %s", exc)
     if src["device_table"]:
         try:
             for r in conn.execute(
@@ -1235,8 +1233,8 @@ def _periods_years(conn, src: dict) -> list[dict]:
                 if y:
                     dev_days[y] = int(r["c"] or 0)
                     _mark(y, "device")
-        except sqlite3.DatabaseError:
-            pass
+        except sqlite3.DatabaseError as exc:
+            _LOGGER.debug("power_center.py:1239 忽略异常: %s", exc)
 
     out = []
     for y in sorted(kinds.keys(), reverse=True):
@@ -1277,8 +1275,8 @@ def _periods_months(conn, src: dict, year: int) -> list[dict]:
                 if m:
                     grid_days[m] = int(r["c"] or 0)
                     _mark(m, "grid")
-        except sqlite3.DatabaseError:
-            pass
+        except sqlite3.DatabaseError as exc:
+            _LOGGER.debug("power_center.py:1281 忽略异常: %s", exc)
     if src["env_table"] and src["env_entity"]:
         try:
             for r in conn.execute(
@@ -1290,8 +1288,8 @@ def _periods_months(conn, src: dict, year: int) -> list[dict]:
                 if m:
                     rt_days[m] = int(r["c"] or 0)
                     _mark(m, "realtime")
-        except sqlite3.DatabaseError:
-            pass
+        except sqlite3.DatabaseError as exc:
+            _LOGGER.debug("power_center.py:1294 忽略异常: %s", exc)
     if src["month_table"] and src["grid_entity"]:
         try:
             for r in conn.execute(
@@ -1300,8 +1298,8 @@ def _periods_months(conn, src: dict, year: int) -> list[dict]:
                 (src["grid_entity"], f"{y}-01", f"{int(y) + 1:04d}-01"),
             ).fetchall():
                 _mark(str(r["m"] or ""), "grid")
-        except sqlite3.DatabaseError:
-            pass
+        except sqlite3.DatabaseError as exc:
+            _LOGGER.debug("power_center.py:1304 忽略异常: %s", exc)
     if src["device_table"]:
         try:
             for r in conn.execute(
@@ -1314,8 +1312,8 @@ def _periods_months(conn, src: dict, year: int) -> list[dict]:
                 if m:
                     dev_days[m] = int(r["c"] or 0)
                     _mark(m, "device")
-        except sqlite3.DatabaseError:
-            pass
+        except sqlite3.DatabaseError as exc:
+            _LOGGER.debug("power_center.py:1318 忽略异常: %s", exc)
 
     out = []
     for m in sorted(kinds.keys(), reverse=True):

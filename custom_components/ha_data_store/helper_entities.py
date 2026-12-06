@@ -143,8 +143,8 @@ class HelperNumber(NumberEntity, RestoreEntity):
         if last and last.state is not None:
             try:
                 self._attr_native_value = float(last.state)
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                _LOGGER.debug("helper_entities.py:147 忽略异常: %s", exc)
 
     async def async_set_native_value(self, value: float) -> None:
         self._attr_native_value = value
@@ -408,8 +408,8 @@ class HelperManager:
                 try:
                     extra = json.loads(row["extra_config"] or "{}")
                     config.update(extra)
-                except (json.JSONDecodeError, TypeError):
-                    pass
+                except (json.JSONDecodeError, TypeError) as exc:
+                    _LOGGER.debug("helper_entities.py:412 忽略异常: %s", exc)
                 result.append(config)
             return result
         finally:
@@ -436,8 +436,8 @@ class HelperManager:
             if eid:
                 try:
                     reg.async_remove(eid)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("helper_entities.py:440 忽略异常: %s", exc)
                 self._hass.states.async_remove(eid)
         items.remove(target)
         self._remove_from_db(entity_id)
@@ -646,8 +646,8 @@ def _apply_helper_snapshot(entity: Any, snapshot: dict) -> None:
         try:
             if state is not None:
                 entity._attr_native_value = float(state)
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            _LOGGER.debug("helper_entities.py:650 忽略异常: %s", exc)
     elif isinstance(entity, HelperSelect):
         if state in (entity._attr_options or []):
             entity._attr_current_option = state

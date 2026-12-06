@@ -246,7 +246,7 @@ def import_contacts(
             "total": 0, "warnings": warns, "error": "没有解析出可用记录",
         }
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         ensure_table(conn)
         if mode == "replace":
@@ -363,7 +363,7 @@ def load_names(db_path: str, force: bool = False) -> Dict[str, str]:
     mapping: Dict[str, str] = {}
     fp = ""
     try:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             fp = _fingerprint(conn)
             if cached_map is not None and cached_fp == fp:
@@ -409,7 +409,7 @@ def name_of(number: Any, db_path: str = "") -> str:
 def stats(db_path: str, sample: bool = True) -> Dict[str, Any]:
     """通讯录统计（供前端展示）。"""
     try:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         try:
             if not _table_exists(conn):
                 return {"success": True, "exists": False, "total": 0, "samples": []}
@@ -435,7 +435,7 @@ def stats(db_path: str, sample: bool = True) -> Dict[str, Any]:
 
 def clear(db_path: str) -> int:
     """清空通讯录，返回删除条数。"""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         if not _table_exists(conn):
             return 0
@@ -454,7 +454,7 @@ def delete_number(db_path: str, number: Any) -> int:
     num = normalize_number(number)
     if not num:
         return 0
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         ensure_table(conn)
         cur = conn.execute(

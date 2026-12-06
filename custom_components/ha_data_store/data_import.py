@@ -437,9 +437,8 @@ def _table_meta(conn: sqlite3.Connection, table: str) -> dict:
 
 
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
-    ).fetchone() is not None
+    from .db_util import table_exists
+    return table_exists(conn, table)
 
 
 def import_payload(db_path: str, payload: dict) -> dict:
@@ -573,7 +572,7 @@ def _do_import(db_path: str, payload: dict, src_columns: list, row_iter) -> dict
         yield from sample
         yield from row_iter
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         created_columns: list = []
@@ -744,7 +743,7 @@ def build_template_csv(db_path: str, table: str) -> tuple:
     """生成目标表的空模板 CSV（仅列头）。"""
     if not _TABLE_NAME_RE.fullmatch(table):
         raise ValueError("表名不合法")
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         if not _table_exists(conn, table):
             raise ValueError(f"表「{table}」不存在")
@@ -761,7 +760,7 @@ def export_table_csv(db_path: str, table: str, limit: int = 0,
     """导出表数据为 CSV。"""
     if not _TABLE_NAME_RE.fullmatch(table):
         raise ValueError("表名不合法")
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
         if not _table_exists(conn, table):
             raise ValueError(f"表「{table}」不存在")
