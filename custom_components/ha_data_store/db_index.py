@@ -1,4 +1,4 @@
-"""SQLite 时间列索引工具（LIKE 日期前缀过滤专用）。
+"""SQLite 索引工具（时间列 LIKE 过滤 / 属性表去重键）。
 
 为什么需要它
 ------------
@@ -91,4 +91,35 @@ def ensure_time_index(conn: sqlite3.Connection, table: str, column: str) -> str 
         return name
     except Exception as exc:  # noqa: BLE001 —— 建索引失败不应影响集成加载
         _LOGGER.warning("[HDS] 建时间列索引失败 table=%s column=%s: %s", table, column, exc)
+        return None
+
+
+def attr_key_index_name(table: str, column: str) -> str:
+    """返回属性表「去重键 + 实体」复合索引名（统一命名，便于识别与回滚）。"""
+    return f"idx_{table}_entity_{column}"
+
+
+def ensure_entity_key_index(conn: sqlite3.Connection, table: str,
+                            column: str) -> str | None:
+    """为属性表建 `(entity_id, key_col)` 复合索引（幂等）。失败只记日志。
+
+    属性采集的去重是「取最近 N 行 → 按 key 比对」，命中时再执行
+    `UPDATE ... WHERE entity_id = ? AND key_col = ?`。属性表原先只有
+    `(entity_id, datetime)` 与时间列索引，这两条 UPDATE 的第二个条件都用不上，
+    于是每次都要扫全表：实测 67.6 万行的表单次约 0.20 s，一轮写入 341 行
+    就是 ~68 s 的长事务，期间整个库的其它写入全部 `database is locked`。
+    补上本索引后按 key 定位退化为 O(log n)（实测 0.2 s → 0.1 ms 量级）。
+
+    注意：索引列**不加 COLLATE NOCASE**——去重比较用 `=`（BINARY），
+    加 NOCASE 反而不会被该表达式采用。
+    """
+    name = attr_key_index_name(table, column)
+    try:
+        conn.execute(
+            f'CREATE INDEX IF NOT EXISTS "{name}" '
+            f'ON "{table}" ("entity_id", "{column}");'
+        )
+        return name
+    except Exception as exc:  # noqa: BLE001 —— 建索引失败不应影响采集
+        _LOGGER.warning("[HDS] 建属性去重键索引失败 table=%s column=%s: %s", table, column, exc)
         return None

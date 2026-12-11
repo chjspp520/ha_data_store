@@ -366,6 +366,10 @@ class ActionLogInbox:
                         # 控制来源要用：user_actions.id + 动作描述（供 device_history 盖章）
                         "user_action_id": cur.lastrowid,
                         "action": action,
+                        # 方向判定：off→on 盖 on 侧、on→off 盖 off 侧（防同秒双命中误盖）
+                        "state_log": (item.get("state_log") or "").strip()
+                        if isinstance(item.get("state_log"), str)
+                        else "",
                     }
                 )
             conn.commit()

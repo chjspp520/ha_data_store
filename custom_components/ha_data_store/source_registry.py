@@ -84,7 +84,7 @@ def push(entity_id: str, source_type: str, source_id, source_name: str, ts=None)
     """登记一次"即将发生的控制"。
 
     @param entity_id   被控实体
-    @param source_type 'automation' / 'timer'（'card' 走 user_actions 回填，无需登记）
+    @param source_type 'hds_automation' / 'timer'（'card' 走 user_actions 回填，无需登记）
     @param source_id   对应表主键（automations.id / timer_id）
     @param source_name 展示名快照（自动化名 / 「倒计时 关灯」）
     @param ts          发生时刻（默认 now）
@@ -221,5 +221,113 @@ def clear() -> None:
     try:
         with _lock:
             _items.clear()
+            _context_items.clear()
+            _context_parent.clear()
     except Exception as exc:
         _LOGGER.debug("source_registry.py:222 忽略异常: %s", exc)
+
+
+# =========================================================================== #
+#  HA 原生自动化归因（context → 自动化名）                                       #
+# =========================================================================== #
+# HA 的 automation_triggered 事件自带一个 context（自动化本次运行的上下文）；
+# 自动化动作产生的 state_changed 携带同一个 context（或其子 context）。
+# 在事件回调里把 context.id 登记为本模块来源，写 device_history 时再按
+# state.context.id / parent_id 反查，即可标出 ha_automation。
+#
+# 与 _items 一样：纯内存、有界、异常全吞、不落盘。TTL 给 10 分钟是为了覆盖
+# 用户自动化里常见的 delay（本项目有 20 秒 / 60 秒延迟动作）。
+
+CONTEXT_TTL_SECONDS = 600.0
+CONTEXT_CAPACITY = 500
+_CONTEXT_DEPTH = 3  # 最多沿 parent_id 上溯 3 层（自动化 → 脚本 → 服务调用）
+
+# context_id -> {"type","id","name","ts"}
+_context_items: dict[str, dict] = {}
+# child context_id -> parent context_id（脚本等子上下文指回自动化）
+_context_parent: dict[str, str] = {}
+
+
+def _prune_context_locked(now: float) -> None:
+    """清理过期 context 登记与父子链（调用方必须已持锁）。"""
+    expired = [k for k, v in _context_items.items() if (now - v.get("ts", 0.0)) > CONTEXT_TTL_SECONDS]
+    for k in expired:
+        _context_items.pop(k, None)
+        _context_parent.pop(k, None)
+    over = max(0, len(_context_items) - CONTEXT_CAPACITY)
+    if over:
+        for k in list(_context_items)[:over]:
+            _context_items.pop(k, None)
+            _context_parent.pop(k, None)
+
+
+def register_context(
+    context_id, source_type: str, source_id, source_name: str, parent_id: str = ""
+) -> bool:
+    """登记一个 HA 原生自动化的运行 context。
+
+    @param context_id  event.context.id（自动化本次运行上下文）
+    @param source_type 固定为 ha_automation（保留参数便于将来扩展 script 等）
+    @param source_id   自动化 entity_id（automation.<slug>）
+    @param source_name 自动化友好名
+    @param parent_id   event.context.parent_id（触发它的上下文，仅用于链路记录）
+    """
+    try:
+        cid = str(context_id or "").strip()
+        if not cid:
+            return False
+        with _lock:
+            now = time.time()
+            _prune_context_locked(now)
+            _context_items[cid] = {
+                "type": str(source_type or ""),
+                "id": "" if source_id is None else str(source_id),
+                "name": str(source_name or ""),
+                "ts": now,
+            }
+            pid = str(parent_id or "").strip()
+            if pid:
+                _context_parent[cid] = pid
+        return True
+    except Exception:
+        return False
+
+
+def register_context_parent(child_id, parent_id) -> bool:
+    """登记子 context → 父 context 的链路（脚本 / 嵌套动作产生的 context）。"""
+    try:
+        child = str(child_id or "").strip()
+        parent = str(parent_id or "").strip()
+        if not child or not parent or child == parent:
+            return False
+        with _lock:
+            _prune_context_locked(time.time())
+            _context_parent[child] = parent
+        return True
+    except Exception:
+        return False
+
+
+def lookup_context(context_id) -> dict | None:
+    """按 context.id 反查来源，最多沿 parent_id 上溯 _CONTEXT_DEPTH 层。
+
+    @return {"type","id","name"} 或 None（未登记 / 异常）
+    """
+    try:
+        cid = str(context_id or "").strip()
+        if not cid:
+            return None
+        with _lock:
+            _prune_context_locked(time.time())
+            seen = set()
+            for _ in range(_CONTEXT_DEPTH):
+                if not cid or cid in seen:
+                    break
+                seen.add(cid)
+                hit = _context_items.get(cid)
+                if hit and hit.get("type"):
+                    return {"type": hit["type"], "id": hit.get("id", ""), "name": hit.get("name", "")}
+                cid = _context_parent.get(cid, "")
+        return None
+    except Exception:
+        return None

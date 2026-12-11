@@ -178,6 +178,11 @@ def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str
     return added
 
 
+# bike 迁移是一次性的：成功后不再执行；失败（库忙）按 10 分钟退避重试，
+# 避免每 10~60 秒的巡检都去扫一遍 footprint_points 并抢写锁。
+_BIKE_MIGRATION = {"done": False, "next_try": 0.0}
+
+
 def ensure_footprint_tables(conn: sqlite3.Connection) -> None:
     """4 张表 + 索引（幂等，由 __init__ 建表流程调用）。"""
     # 城市明细/汇总表（到访城市图层用；DDL 收在 footprint_cities.py）
@@ -269,19 +274,24 @@ def ensure_footprint_tables(conn: sqlite3.Connection) -> None:
         "region_checked": "INTEGER NOT NULL DEFAULT 0",
     })
     # v6.7.0：去掉「骑行」档（步行上限 6 → 10，10~160 归开车）；历史 bike 一并迁移
-    # 只改自动分类的，手工标注（transport_src='manual'）保持不动
-    try:
-        # 按新阈值重新分流：<10 km/h → 步行，>=10 → 开车（不能一律改 car）
-        cur = conn.execute(
-            f"UPDATE {_PTS} SET transport = CASE "
-            f"  WHEN COALESCE(speed, 0) < {FOOTPRINT_WALK_MAX_KMH} THEN 'walk' "
-            f"  ELSE 'car' END, transport_src = 'auto' "
-            "WHERE transport = 'bike' AND transport_src != 'manual'"
-        )
-        if cur.rowcount:
-            _log("info", "[footprint] 骑行档按速度重新分流：%d 个点", cur.rowcount)
-    except sqlite3.Error as exc:
-        _log("warning", "[footprint] bike 迁移失败: %s", exc)
+    # 只改自动分类的，手工标注（transport_src='manual'）保持不动。
+    # 一次性执行：成功后不再重复；失败（database is locked）退避 10 分钟再试，
+    # 不能让 10 秒巡检每次都扫全表抢写锁。
+    if not _BIKE_MIGRATION["done"] and time.time() >= _BIKE_MIGRATION["next_try"]:
+        try:
+            # 按新阈值重新分流：<10 km/h → 步行，>=10 → 开车（不能一律改 car）
+            cur = conn.execute(
+                f"UPDATE {_PTS} SET transport = CASE "
+                f"  WHEN COALESCE(speed, 0) < {FOOTPRINT_WALK_MAX_KMH} THEN 'walk' "
+                f"  ELSE 'car' END, transport_src = 'auto' "
+                "WHERE transport = 'bike' AND transport_src != 'manual'"
+            )
+            _BIKE_MIGRATION["done"] = True
+            if cur.rowcount:
+                _log("info", "[footprint] 骑行档按速度重新分流：%d 个点", cur.rowcount)
+        except sqlite3.Error as exc:
+            _BIKE_MIGRATION["next_try"] = time.time() + 600
+            _log("warning", "[footprint] bike 迁移失败（10 分钟后再试）: %s", exc)
     conn.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {_DAY} (
@@ -1526,10 +1536,14 @@ def _has_pending_files(db_path: str, config_dir: str, tz: int) -> bool:
     """
     conn = _db(db_path)
     try:
-        ensure_footprint_tables(conn)
-        configs = [dict(row) for row in conn.execute(
-            f"SELECT * FROM {_CFG} WHERE enabled = 1"
-        ).fetchall()]
+        # 不再每次巡检都建表/跑迁移：表由 _ensure_db 在启动时建好；
+        # 这里只是 10 秒一次的轻量探测，表不存在直接当「没有待处理文件」。
+        try:
+            configs = [dict(row) for row in conn.execute(
+                f"SELECT * FROM {_CFG} WHERE enabled = 1"
+            ).fetchall()]
+        except sqlite3.OperationalError:
+            return False
         for cfg in configs:
             root, err = _resolve_watch_dir(config_dir, cfg["watch_dir"])
             if err:
@@ -3060,6 +3074,7 @@ class FootprintEmbedView(_BaseDBView):
 
     url = "/api/ha_data_store/footprint/embed.js"
     name = "api:ha_data_store:footprint_embed"
+    auth_public = True  # 静态资源（无业务数据），前端注入/地图底图匿名加载
 
     async def get(self, request: web.Request) -> web.Response:
         path = os.path.join(
@@ -3085,6 +3100,7 @@ class FootprintGeoView(_BaseDBView):
 
     url = "/api/ha_data_store/footprint/geo"
     name = "api:ha_data_store:footprint_geo"
+    auth_public = True  # 静态资源（无业务数据），前端注入/地图底图匿名加载
 
     async def get(self, request: web.Request) -> web.Response:
         hass: HomeAssistant = request.app["hass"]

@@ -1,5 +1,531 @@
 # 更新日志
 
+## 2026-12-09 — v6.7.0 个人健康：7 个地理分析接口（多城市 × 日期段 × 日期/类型汇总）
+
+> **版本**：`6.7.0`；新增查询类型需重启 HA。
+
+一次性新增（统一聚合行，均支持 `person/metrics/categories/from/to/days/level/cities/provinces/districts/agg`）：
+
+| type | 用途 |
+|---|---|
+| `ph_geo_agg` | 通用聚合：group=region/date/weekday × metric，bucket=day/week/month/year，agg=sum/count/avg/min/max/first/last |
+| `ph_city_stats` | 城市×指标汇总（城市对比矩阵） |
+| `ph_city_series` | 多城市随时间序列（region+metric 分组） |
+| `ph_city_rank` | 城市排行（order/limit） |
+| `ph_city_matrix` | 城市×日期热力矩阵 |
+| `ph_city_hours` | 某天城市×0–23 时分布 |
+| `ph_trips` | 行程分组 + 每趟指标 + km + home_metrics |
+
+- 口径：每天归到**当天停留最长**的城市（`day_rule=longest/last/first`）；指标取当天 `ph_daily`；
+  `count`=有值天数、`samples`=原始样本数；睡眠 0 默认跳过；城市中心读 `data/china_city.json` 算 km。
+- 返回统一带 `sum/count/samples/avg/min/max/first/last`，`value` 为请求的 `agg`；多城市用 `cities=`。
+- db_viewer「个人健康（多用户）」新增 7 个查询类型与参数区。
+- 卡片：城市对比切 `ph_city_stats`、旅行切 `ph_trips`，不再拉 3650 天 × 7 指标日汇总。
+- 验证：临时库覆盖 city_stats/geo_agg/series/rank/matrix/hours/trips（含单点段归属、睡眠 0 跳过、home_metrics、km）。
+
+## 2026-12-09 — v6.6.9 个人健康：地点聚合增强（geo_summary 坐标/样本/天数 + ph_trend 城市过滤）
+## 2026-12-09 — v6.6.9 个人健康：地点聚合增强（geo_summary 坐标/样本/天数 + ph_trend 城市过滤）
+
+> **版本**：`6.6.9`（`manifest.json` 与 `const.VERSION` 同步；新 .py 逻辑需重启 HA）。
+
+- **`ph_geo_summary`**：`metric` 改为可选（留空 = 按样本数统计，供地图/城市存在感）；
+  每个 region 增加 `lon` / `lat`（坐标均值）、`days`（有数据天数）、`samples`、
+  `last_ts`；保留原有按指标求和的去重口径。
+- **`ph_trend`**：新增 `province` / `city` / `district` 过滤，按有坐标样本
+  （`loc_status='ok'`）聚合，年/月/日/时都生效；睡眠暂不支持（返回 400）。
+- **db_viewer**：`ph_trend` 参数区补省/市/县；提示 `ph_geo_summary` 不带 metric 的用法。
+- **验证**：临时库验证城市样本数/坐标、按城市年/日聚合、心率均值、睡眠拒绝；`py_compile` 通过；
+  db_viewer health.js `node --check` 通过。
+- **需重启**：新增的是 .py 逻辑。
+
+## 2026-12-09 — v6.6.8 个人健康：新增 ph_trend 趋势下钻聚合接口（年/月/日/时）
+
+> **版本**：`6.6.8`（`manifest.json` 与 `const.VERSION` 同步；新 .py 接口需重启 HA）。
+
+- **新增 `GET/POST /api/ha_data_store/ph?type=ph_trend`**：按 `person` + `metric(s)` + `bucket`
+  聚合，**只返回桶点，不下发原始行**（十年数据也只回几十个点）。
+- **参数全部可组合（可复用）**：
+  - `bucket=year|month|day|hour`（默认 year）
+  - `from/to` 或 `days=N`；`year` / `month` / `date` 用于下钻定位
+  - `agg=sum|avg|min|max|count|first|last` 覆盖指标自身口径
+  - `fill=0/1` 补齐空桶为 null；`limit` 限制点数（默认 2000，超出保留最近部分）
+- **聚合口径**：年/月/日从 `ph_daily` 聚合（SUM/AVG/MIN/MAX/COUNT + 首末日值），
+  小时从 `ph_samples` 聚合；默认 sum→求和、duration→平均每晚、last→年末/月末值、其余平均。
+- **db_viewer**：「API 工具 → 查询类型 → ❤️ 个人健康（多用户）」新增
+  「📈 趋势下钻（年/月/日/时聚合）」及 bucket/agg/year/month/date/fill/limit 参数区。
+- **返回**：`series[].points[]` 含 `key/label/value/sum/avg/min/max/n/days/first/last`；
+  `key` 即下一级下钻参数（`2026` → `2026-05` → `2026-05-04` → `2026-05-04 14`）。
+- **验证**：临时库覆盖 year/month/day/hour、fill 空桶、limit、多指标 BP、默认 last 口径；
+  `py_compile` 通过；db_viewer health.js `node --check` 通过。
+- **注意**：这是新增后端路由，**必须重启 HA** 才能在线上使用；db_viewer.html/health.js 是热加载。
+
+## 2026-12-09 — v6.6.7 修复 db_viewer 未注入 API Key（CRLF 导致新增用户/管理接口 403）
+
+> **版本**：`6.6.7`（`manifest.json` 与 `const.VERSION` 同步）。
+
+- **现象**：升级 v6.6.6 后，db_viewer「系统配置 → 个人健康 → 保存用户」无反应或报
+  `缺少 API Key 参数`；备份、表数据等管理请求也可能 403。
+- **根因**：`DBViewerView` 往页面注入 `window.__HDS_FIRST_KEY__` 时用固定 LF 匹配
+  `"<script>\n// ===..."`，而 `db_viewer.html` 在 Windows 下是 **CRLF**，`str.replace`
+  静默不命中 → 页面 `getPageKey()` 恒为空 → 所有 `fetch` 不带 Key。
+  v6.6.6 之前管理接口不校验 Key，所以这个注入失败一直被掩盖。
+- **修复**：改为插到**第一个 `<script>` 之后**（与换行符/注释内容无关），注入
+  `window.__HDS_VERSION__` 与 `window.__HDS_FIRST_KEY__`（用 `json.dumps` 转义）；
+  找不到 `<script>` 时写 WARNING。
+- **验证**：对真实 CRLF 文件模拟注入，Key 出现在 `getPageKey` 定义之前；浏览器实测
+  `fetch('/api/ha_data_store/ph/users')` 自动变为 `?key=...`；stub 实测
+  `HealthUsersView.post` 带 Key → 200 并写入用户、不带 Key → 403。
+- **顺带修复「没有新增用户入口」**：`health/static/health.js` 的 `loadUsers()` 原来会自动把
+  `state.editKey` 设成第一个用户，表单看着是「新建用户」，点保存实际改的是第一个用户
+  （所以怎么点都不会多出一行）。现在：用户列表标题旁新增「＋ 新增用户」按钮，
+  表单默认就是新建态；创建成功后自动清空、方便连续添加；编辑仍走每行的「编辑」。
+  「查看示例」改用独立的 `exampleKey`，不会再悄悄切到编辑态。
+  另外面板在 `mount()` / `saveUser()` 前会从 `/apikey` 兜底取一枚 Key（管理会话），
+  所以即使 db_viewer 的注入修复还没重启生效，个人健康面板也能正常读写。
+  该文件是静态热加载，刷新 db_viewer 即生效。
+
+## 2026-12-09 — v6.6.6 安全修复：所有接口强制 API Key（堵住无 key 读数据/改配置）
+
+> **版本**：`6.6.6`（`manifest.json` 与 `const.VERSION` 同步）。
+> **影响**：**破坏性安全修复**——以前靠「同源 Referer / db_viewer 登录态」不带 key 调管理接口的脚本，升级后必须补 `?key=`。
+
+- **漏洞**：`/api/ha_data_store/backup`（备份列表 / 创建 / 删除 / 排队恢复）、`/apikey`
+  （**明文返回全部 API Key**、可创建 / 删除）、`/db_viewer/data|update|sql`、`/config`、
+  实体编组、通讯、日积月累、打印机、小爱等大量管理接口只检查「总开关 / 数据库浏览器开关」，
+  **不校验 Key**；`_check_manage_or_api` 的「无 key + Referer 含 db_viewer」分支可被 curl
+  伪造。任何能访问 HA 端口的客户端都能读数据、改配置、看/删 Key。
+- **修复**：`api_base._BaseDBView` 新增统一鉴权层——`__init_subclass__` 给每个视图的
+  `get/post/put/patch/delete` 包一层 `_check_request_auth`：必须带有效 API Key
+  （`?key=` 或 `Authorization: Bearer`），否则 403。
+  - 唯一例外（显式 `auth_public = True`）：db_viewer 登录页 / 登录接口、
+    `footprint/embed.js`、`footprint/geo`、`ph/ui.js`、`ph/ping`
+    （均为静态资源或空响应，无业务数据），以及「实体→网络」的
+    `push_data/{push_token}`、`push_control/{control_token}`、`push_capabilities/{control_token}`
+    （路径里的随机 token 就是该实体的读 / 控制密钥，handler 会校验 `enabled`，不属于无鉴权）。
+  - `_check_manage_or_api` 删除 Referer 旁路，等价于「必须带 Key」。
+  - `daily_stats` / `printer` / `xiaoai` 三个模块的私有基类改为继承 `_BaseDBView`，同样被覆盖。
+  - `entity_groups` 的 `check_read` 不再「无 key 只查总开关」。
+  - 鉴权成功的请求打 `hds_auth_checked` 标记，后续 handler 里再调
+    `_check_api_enabled` / `_check_manage_or_api` 命中缓存，不重复查库。
+- **管理页兼容**：db_viewer 登录后由 `DBViewerView` 注入首页 Key（一枚 Key 都没有时
+  **自动创建**一枚，避免「页面自己也被拦、无法创建第一枚 Key」的死锁）；
+  `db_viewer.html` 新增全局 `fetch` 包装，自动给同源 `/api/ha_data_store/` 请求补 `?key=`；
+  备份下载、CSV 模板 / 导出改走 `withPageKey()`；页面里选中的 Key 立即生效。
+  同时删掉旧足迹维护区的「从 `/apikey` 取 key 存 localStorage」包装——它会把轮换前的
+  旧 Key 拼上去（Key 一换就 403），现在统一由页面顶部的包装处理。
+- **bootstrap 例外**：`/apikey`（列表 / 创建 / 删除）与 `/apikey/settings`（改管理口令）
+  额外接受 db_viewer 登录会话（`hds_auth` cookie），保证没有可用 Key 时还能进管理页；
+  创建 / 删除 Key 另需请求里带 `admin_password`（管理口令二次确认）。登录会话仍**不能**
+  访问任何数据接口。
+- **口令告警**：启动时若管理口令仍是默认 `admin`，日志打 WARNING——登录会话能读密钥，
+  默认口令等于局域网内人人可拿 Key；改口令入口在「API 工具 → 密钥管理」。
+- **验证**：stub 环境实测 12 项（无 key / 错 key → 403、正确 key 放行、Bearer、路径参数透传、
+  `auth_public` 匿名、bootstrap cookie 正确/错误、伪造 Referer 失效、总开关关闭 403）；
+  AST 审计 195 个带 URL 的视图类全部落在 `_BaseDBView` 继承链上。
+
+## 2026-12-09 — v6.6.5 个人健康：所有区间查询支持 `days=N`（最新 N 天，固定 URL）
+
+> **版本**：`6.6.5`（`manifest.json` 与 `const.VERSION` 同步）。
+> **边界**：只给 `_range` 增加一个可选参数；显式 `from` 优先，既有 `from/to` 调用零影响。
+
+- **需求**：要一个**不带日期**的地址，永远返回「指定指标最近 N 天」的数据，能直接写进
+  REST 传感器 / 自动化（固定 URL 不会过期）。
+- **实现**：`health/store.py::_range()` 支持 `days`——没有 `from` 时按 `to`（默认今天）
+  往前取 N 天（N 夹在 1…36500，非法值回落该查询的默认天数）。
+  - 所有走 `_range` 的查询自动生效：`ph_daily`、`ph_series`、`ph_summary`、`ph_weekday`、
+    `ph_rank`、`ph_sources`、`ph_query`、`ph_records`、`ph_sleep`、`ph_workouts`、
+    `ph_geo_summary`、`ph_geo_points`、`ph_city_timeline`；
+  - `ph_overview` 原本的 `days` 是快照天数，语义不变。
+- **示例**：`/ph?type=ph_daily&metrics=steps,heart_rate,sleep&days=30` → 最近 30 天多指标
+  按日矩阵（`series` 结构）；`ph_query&metrics=steps&days=7&group=day&agg=sum` → 扁平按日聚合；
+  `ph_records&metrics=heart_rate&days=14` → 最近 14 天原始明细。
+- **API 工具**：`health/static/health.js` 的区间类查询参数区新增「最近 N 天 days」
+  （留空即沿用 from/to），`ph_query` 补上「类别 category」下拉（后端本来就支持，
+  之前 UI 没摆），地址生成提示补充用法；README 增加「最新 N 天」小节与
+  `ph_query` 的 `days` 参数说明。
+- **验证**（真实库只读）：`days=10` → `2026-11-30 ~ 2026-12-09`（steps 10 点）；
+  `ph_query&days=7` → 7 行；`from=2025-01-01&to=2025-01-31&days=10` → from 优先、31 点；
+  `days=abc/0/-5` → 回落默认 7 天；`ph_series&days=30` → 30 个日点。
+
+## 2026-12-09 — v6.6.4 修复 v6.6.3 的采集报错（索引缓存初始化类型写错）
+
+> **版本**：`6.6.4`（`manifest.json` 与 `const.VERSION` 同步）。
+
+- **现象**：升级到 6.6.3 后，列表 / 通讯模式的实体每轮采集都报
+  `AttributeError: 'dict' object has no attribute 'add'`（`_ensure_attr_key_index`），
+  整轮采集在「建索引」这一步中止，`sensor.gas_*_payment_record`、`sensor.*_jiao_fei_ji_lu`
+  等列表模式实体一条都没写；fields 模式实体不受影响。
+- **根因**：`_ATTR_KEY_INDEX_READY` 的类型标注写的是 `set[tuple[str, str]]`，
+  初始化字面量却写成了 `{}`（空 dict），走到 `.add()` 必然抛错。
+- **修复**：初始化改为 `set()`。已建索引 / 去重跳过 datetime / 非唯一 key 告警的逻辑不变。
+- **数据影响**：异常发生在打开采集写连接之前，**不会产生脏数据或半截写入**；
+  报错期间列表模式实体只是少采了这几轮。
+- **验证补齐**：测试脚本改为直接从源码抽取**真实初始化语句**再断言类型，
+  不再由测试自己注入缓存对象（上一版正是这样把错误掩盖掉的）。
+
+## 2026-12-09 — v6.6.3 属性提取：去重键索引 + 列表模式去重修正 + 非唯一键告警
+
+> **版本**：`6.6.3`（`manifest.json` 与 `const.VERSION` 同步）。
+> **边界**：不改采集口径（模式 / 字段映射 / 去重键选择），只补索引、修去重比较、加告警。
+
+### 一、`(entity_id, key_col)` 索引
+
+- 属性表原先只有 `(entity_id, datetime)` 与时间列索引；列表模式命中已有键后的
+  `UPDATE ... WHERE entity_id = ? AND key_col = ?` 第二个条件用不上索引，实测退化成「按实体扫全表」：
+  67.6 万行的表 **SELECT 89.3 ms/次、UPDATE 282 ms/次**。
+- 新增 `db_index.ensure_entity_key_index()` 与 `_ensure_attr_key_index()`：每进程每表建一次，
+  **独立连接 + 单独提交**，赶在采集写事务之前完成；失败 10 分钟退避重试，不刷日志。
+- 索引名 `idx_<表>_entity_<键列>`；键列按**本实体映射**解析（与去重同源）；列不加 `COLLATE NOCASE`
+  （去重比较用 `=`，加 NOCASE 反而不会被采用）。
+- 实测（真实库副本，676,310 行）：建索引 **0.98 s**；按 key 的 SELECT **89.3 ms → 0.06 ms**，
+  UPDATE **282 ms → 33 ms**（剩余耗时是在改写该 key 下 8.7k 条历史重复行）。
+
+### 二、列表模式去重跳过 `datetime`
+
+- 列表 / 通讯模式比较「本次 row_data vs 库中同 key 行」时把 `datetime`（采集时间）也算进去了，
+  而它每轮都不同 ⇒ 每轮所有已存在行都被判为“有变化”并整批 UPDATE（`written` 恒等于数组长度，
+  长事务 + 无谓写入）。现与字段快照模式一致：**比较时跳过 `datetime`**；值真的变化时才更新，
+  此时 `datetime` 随 UPDATE 刷新。
+- 手工「⚡ 触发」走 `force=True`，列表模式同样按 key 对齐（原先也会整表重写），语义已写进函数文档。
+
+### 三、非唯一 key 告警
+
+- 建 `lookup` 时统计每个 key 的行数；窗口内**重复行占比 ≥ 50%** 或**不同键数不足数组元素数一半**时
+  打 WARNING：表名、entity_id、键列、窗口行数 / 不同键数 / 重复行数、出现最多的键，并提示检查
+  `key_field`。每实体每小时最多一次。
+- 目的：像「67.6 万行只因 key 全指向同一天」这种静默膨胀，下一轮采集就能在日志里看到。
+
+### 四、升级说明
+
+- 无需手动迁移：每个表首次采集时自动补索引（百万行约 1~2 秒，一次性）。
+- 索引只让重复键的查找 / 更新变快，**不会删除已有重复行**；历史膨胀的表仍建议单独清理
+  （`DELETE` + `VACUUM`，需自行确认数据口径）。
+
+## 2026-12-09 — v6.6.2 属性提取稳定性 + 总开关 + 足迹巡检瘦身
+
+> **版本**：`6.6.2`（`manifest.json` 与 `const.VERSION` 同步）。
+> **边界**：属性提取的**采集逻辑（模式/字段映射/去重/回填）一行未改**，只调整调度与连接参数。
+
+### 一、属性提取稳定性
+
+- **轮询防重入**：`_async_attr_poll` 增加 `attr_poll_running` 标记，上一轮没跑完直接跳过本轮——避免一轮超过 60 秒后每分钟叠加一轮（日志里同一秒 5 个 worker 同时失败就是叠加）。
+- **首次错峰**：重启后不再让所有配置在同一分钟集中到期，按 `md5(entity_id|attr_type)` 把首次执行打散到各自间隔内（`round_minute` 配置保持原有整分钟语义）。
+- **缩短锁等待**：采集连接 `timeout` 30s → **5s**，`@retry_on_locked` 3 次 → **2 次**（单实体最坏 ~10 秒，而不是 ~90 秒）。
+- **表结构检查缓存**：同「类型 + 字段映射 + 附加字段 + 列类型」只执行一次 `_ensure_attr_table`；配置变更后签名变化会自动重新检查，行为不变。
+- 事件采集（event 模式）同样受总开关控制。
+
+### 二、新增：属性提取总开关
+
+- 新接口 `GET/POST /api/ha_data_store/attr/switch`（管理页同源或 API Key），存 `api_settings.attr_enabled`（默认 `1`）。
+- db_viewer「系统配置 → 属性提取」标题栏新增按钮：**⏸ 停用自动采集 / ▶️ 启用自动采集**，旁边显示当前状态。
+- 停用只跳过**自动**采集（定时轮询 + 状态变化事件），手动「⚡ 触发」仍可用；切换立即生效，无需重启 HA。
+
+### 三、一生足迹巡检瘦身
+
+- `bike` 迁移改为**一次性**：成功后不再执行；失败（`database is locked`）按 **10 分钟退避**重试。此前每次 `ensure_footprint_tables` 都会跑一遍全表 `UPDATE`，而该函数被 10 秒巡检、30 秒脏日重算、60 秒扫描反复调用。
+- 10 秒巡检 `_has_pending_files` **不再建表 / 跑迁移**，只做配置与文件比对；表不存在时直接视为「无待处理文件」。
+
+### 四、功率计量：不再在事件循环里读写数据库
+
+对方日志暴露出更严重的一条：`power_energy.py:206 database is locked (MainThread)`——`_tick` 每 30 秒在事件循环线程里调 `load_configs()` → `_open_db()` → `ensure_tables()`，而 `ensure_tables` 里有一条 `UPDATE power_meter_configs SET enabled=…`。库一忙，这条写操作会把整个 HA 事件循环卡住最多 30 秒（页面打不开的真正原因之一）。
+
+- `ensure_tables` 增加**每进程一次**的缓存（`_ENSURED_PATHS`），`_open_db` 后续只建连接、不再跑建表与归一化 UPDATE。
+- `_tick` 读取配置改为 `await hass.async_add_executor_job(self.load_configs)`。
+- 新增 `_rollover()`：跨日切换（落盘昨日 + 恢复今日累计 + 重算月/年基数）统一在 executor 执行；`_sample_one` 原有跨日分支保留为兜底（date 已对齐，不会重复触发）。
+- `async_start` 先把 `ensure_tables` 丢进 executor，再在事件循环里注册实体（`add_cb` 必须在循环线程）。
+- **未配置就不启动**：`async_start` 读不到任何登记时直接返回（不注册实体、不启动 30s 采样）；`_tick` 发现登记被清空会自行停表；通过「登记 / 从回收站恢复 / 一键还原」新增配置时再调用 `ensure_timer()` 自动恢复采样。这样没启用「用电计量」的机器完全不会碰这个模块。
+- 顺带去掉 `_comm_to_number` 的逐行 DEBUG：像 `0.00元` 这种带单位的值由 `float` 兜底返回 0，之前每次采集会刷上千行日志。
+
+### 五、属性提取页「上次更新」修正
+
+- 原来「上次更新」取 `last_trigger_time`（内存 `hass.data["_attr_trigger_stats"]`），**重启即清空**，前端随后回退到 `attr_type_defs.updated_at`——那是**配置修改时间**，不是采集时间。所以重启后整页会显示同一时刻（批量保存配置的时间），看起来“更新时间不对”。
+- `AttrTypesView` 现在额外返回 `last_data_time`（`SELECT MAX(datetime) FROM attr_{type}`，表不存在则留空，兼容孤儿类型）；前端顺序改为 `last_trigger_time → last_data_time → '-'`，**不再回退 `updated_at`**；配置更新时间保留在单元格 `title` 提示里（“配置更新于 …”）。
+- 手动「⚡ 触发全部」现在按类型分别写 `_attr_trigger_stats`（此前只写 `_all`），各类型的“本次更新 +N 条”会正确刷新。
+- 说明：实体配置列表里的 `http_api.py:475 no such table: attr_xxx` DEBUG 来自 `_fill_last_data_times` 按实体查 `MAX(datetime)`，遇到孤儿类型（有类型定义、没建过表）就会打一条；已用 try/except 兜住，不影响页面。
+
+### 六、属性采集：重启后延续间隔（`attr_poll_state`）
+
+- 新表 `attr_poll_state`（`entity_id`, `attr_type`, `last_ts`, `last_ok`, `fail_count`, `updated_at`，主键 `entity_id+attr_type`），持久化「上次采集尝试时间」。
+- 轮询到期判断改为读这张表：`now - last_ts >= 间隔` 才采，**HA 重启后不再立刻重采**，严格延续 30 分钟。
+- 没有记录的实体：先用数据表 `MAX(datetime)` 作基准（升级后延续原有节奏）；完全没有历史数据才走 0~5 分钟错峰首采。
+- 停机超过一个间隔 → 重启后立即补采（数据已旧）。
+- 采集失败记 `last_ok=0`：连续失败 <3 次时 **5 分钟后重试**，之后恢复常规间隔；成功清零。
+- `round_minute` 仍要求分钟对齐，同时遵守间隔（重启后同一分钟不会重复采）。
+- 手动「⚡ 触发」也会写入状态，避免紧接着又被定时轮询采一次。
+- `attr_poll_state` 已加入 db_viewer 的内部表黑名单，不在「数据浏览」的用户表列表里出现。
+
+### 七、系统配置页角标
+
+- 选中的子选项卡按钮与角标同为强调色，角标会“融”进按钮里看不清：给 `.sub-tab-btn.active .sub-tab-badge` 加 `box-shadow: 0 0 0 1.5px #fff`（纯 CSS，不影响布局）。
+- 「❤️ 个人健康」角标此前只在打开该子面板后由 `renderUsers()` 更新，进「系统配置」时看不到数字：新增 `loadHealthBadge()`，页面加载和切到「系统配置」时各拉一次 `/ph/users` 更新数量（复用现有接口，**未改后端**）。
+
+### 八、改动文件
+
+| 文件 | 改动 |
+|---|---|
+| `__init__.py` | 轮询防重入/错峰/短超时/表结构缓存、持久化采集状态、事件开关、总开关加载、注册 `AttrSwitchView` |
+| `http_api.py` | 新增 `AttrSwitchView`（`/attr/switch`）；`AttrTypesView` 补 `last_data_time` |
+| `app_settings.py` | 新增标量 `get_value` / `set_value` |
+| `footprint.py` | bike 迁移一次性 + 退避；巡检不再建表 |
+| `power_energy.py` | `ensure_tables` 每进程一次、`_tick` 读配置走 executor、跨日切换走 executor、未配置不启动 |
+| `db_viewer.html` | 属性提取开关按钮、上次更新时间兜底、内部表黑名单、角标白边、个人健康角标预加载 |
+| `const.py` / `manifest.json` | 新增 `TABLE_ATTR_POLL_STATE`；版本 → 6.6.2 |
+
+
+## 2026-12-09 — v6.6.1 个人健康：时间改为「字面墙钟」+ 删除 tz_offset + via_post
+
+> **版本**：`6.6.1`（`manifest.json` 与 `const.VERSION` 同步）。
+> **原则**：上传/导入是啥就存啥，**后端不做任何时区换算**。
+
+### 一、时间编码统一
+
+- `ph_samples.start_ts` / `end_ts` 改为「字面墙钟当 UTC」的数值编码：反解出来恒等于 `date` + `time_str`，只用于排序/去重/索引。
+- 四种写法落到同一个值：`2026-12-08 06:53:52`、`2026-12-08T06:53:52+08:00`、`2026-12-08T06:53:52Z`、epoch（按 UTC 墙钟）→ 都是 `06:53:52`。**带偏移的字符串只取字面，偏移不落库**。
+- 跨写法去重因此生效：同一时刻用不同格式重复上传会更新同一行，不再产生 8 小时错位的重复。
+- 一次性迁移（`ensure_tables` 内，检测到 `tz_offset` 列时触发，幂等）：按 `date + time_str` 重算 `start_ts`/`end_ts`；锻炼表按统一切换量平移；最后 `ALTER TABLE DROP COLUMN tz_offset`。
+- 删除 `_row_offset()`（反推偏移）与 `day_bounds()`；`local_dt_from_ts(ts)` 不再接收偏移，统一 `utcfromtimestamp`；geo、日汇总切天、`end` 显示、锻炼查询全部改为该口径。
+- `tz_offset` 入参仍接受但**忽略**（兼容老客户端）。
+
+### 二、新增 `via_post`
+
+- `ph_samples.via_post INTEGER`（可空）：客户端上报时带 `post: 1`（或 `via_post: 1`）即写 1；不带为 NULL（历史导入）。
+- 更新走 `COALESCE(?, via_post)`，后到的导入不会洗掉已标记的行。
+- `ph_records` 每行输出 `via_post`，便于 `WHERE via_post=1` 只看实时上报。
+
+### 三、表格显示
+
+- db_viewer 的 `*_ts` 列：个人健康表（`ph_samples` / `ph_workouts`）按 **UTC** 显示（即字面墙钟）；其他表仍是真实时刻按本地时区；旧库若还有 `tz_offset` 列则按偏移还原。
+
+### 四、存储瘦身（同日）
+
+- `ph_samples` 从 **35 列降到 23 列**：删除 `source_name`（恒等于 `source_key`）、`product_type` / `timezone` / `is_user_entered`（历史数据全空）、`batch_id`（只写不读）、`loc_ts` / `loc_gap_sec` / `loc_updated_at`（可推导或从未写入）、`created_at` / `updated_at`（无读取），加上第一节的 `tz_offset`。保留 `external_id`、`meta`、`via_post` 与全部位置列。
+- 迁移采用**一次重建**：`CREATE TABLE ph_samples_new` → `INSERT … SELECT`（`start_ts`/`end_ts` 在同一条 SELECT 里按字面重算）→ `DROP TABLE` → `RENAME` → 重建索引。避免 10 次 `DROP COLUMN` 各重写一遍 109 万行。
+- 删除索引 `ix_ph_samples_batch`（`batch_id` 已删）与 `ix_ph_samples_external`（`external_id` 全空）；保留 8 个查询用索引。
+- 上报响应里的 `batch_id` 仍照常生成并返回，只是不再落库。
+- 实测：构造含全部历史列 + 旧索引的旧表 → 迁移后列/索引正确，`value_num` / 位置 / `via_post` / `meta` 全部保留，二次启动幂等（锻炼不重复平移）。
+- **修复**：`health/geo.py` 回填仍在写已删除的 `loc_ts` / `loc_updated_at`，导致「回填坐标」直接报 `no such column: loc_ts`。已去掉这两列的写入（`ph_workouts` 仍保留 `loc_updated_at`，不受影响）；临时库验证回填能正常写入 `lon/lat/province/city/district/loc_status/loc_kind`。
+
+### 五、改动文件
+
+| 文件 | 改动 |
+|---|---|
+| `health/store.py` | 时间编码、一次性迁移、删 `_row_offset`/`day_bounds`、`local_dt_from_ts` 签名、`via_post`、锻炼 UTC 显示、`ph_samples` 瘦身重建 |
+| `health/geo.py` | 去掉偏移，直接 `local_dt_from_ts(ref_ts)` |
+| `db_viewer.html` | `fmtEpochTs` 按表区分 UTC / 本地 / 旧偏移；`fmtWallClock` |
+| `const.py` / `manifest.json` | 版本 → 6.6.1 |
+| `README.md` | 29.2/29.4/29.4.1/表结构 同步新口径 |
+
+
+## 2026-12-08 — v6.6.0 个人健康模块（ph_*）+ 通讯表省市县增量
+
+> **版本**：集成版本号 `6.6.0`，`manifest.json` 与 `const.VERSION` 同步。
+> **边界**：个人健康代码全部在 `health/` 子包；表统一 `ph_*`，查询类型 `ph_*`，API `/api/ha_data_store/ph/...`。现有文件只留注册钩子；通讯表只**追加** `province/city/district` 三列，旧字段名称、顺序、类型、语义全部不动。
+
+### 一、个人健康（新模块）
+
+- 新增 `health/` 子包：`const.py`（表名/指标种子）、`store.py`（建表、ingest、日汇总、23 个查询）、`geo.py`（一生足迹回填）、`entities.py`（实体与管理器）、`api.py`（HTTP 视图）、`static/health.js`（db_viewer UI）。
+- 新表：`ph_users` / `ph_metrics` / `ph_samples` / `ph_daily` / `ph_workouts`；索引统一 `ix_ph_*`。
+- **点与区间共用一张表**：点数据 `end_ts = start_ts`、`duration_sec = 0`；区间数据按本地自然日重叠比例分摊。`ph_daily` 同时保留 `v_sum`（策略值）、`v_sum_all`（全源相加）、`v_max_src`（单源最大）与 `src_json` 供核对。
+- 每人独立上报地址：`POST /api/ha_data_store/ph/post/{token}`，token 反查用户；**必须同时带全局 API Key**（token 负责归属，key 负责外网写权限）；只有创建用户后地址才有效；可重置。
+- **重复上传去重**：同一 `(人, 指标, 来源, start_ts)` 只保留一行；iOS 快捷指令反复上传「今日数据」时，未结束样本的 `end_ts` 往后延会覆盖旧行，不会新增；较短的重传计 `deduped`，不收缩已有区间；可选 `external_id`/`uuid` 做精确身份；日汇总再做一次防御性去重；新增 `POST /ph/dedupe` 与 UI「清理重复样本」兜住历史重复。
+- 查询：`GET /api/ha_data_store/ph?type=ph_*`，共 24 种（users/metrics/overview/daily/series/summary/latest/audit/calendar/hourly/weekday/query/records/status/compare/rank/sources/meta/periods/geo_summary/geo_points/city_timeline/sleep/workouts；`records` 另有等价别名 `detail`）。
+- `HealthUiView` 的 `health.js` 静态文件读取改为 `hass.async_add_executor_job`，消除 HA「blocking call to read_text inside the event loop」告警。
+- 实体：设备「个人健康」，每个启用用户一个 `sensor.health_<key>`；state 为最近样本时间，属性为最近 7 天每指标每天一个值的紧凑快照（`values` / `latest` / `location` / `cities_7d` 标记为不写 recorder）。
+- 坐标回填：复用 `footprint_geo_fill._locate` 的 9 种情况；按 `ph_metrics.loc_rule`（start/mid/end）取区间参考时刻；足迹匹配不区分 user；写入 `lon/lat/province/city/district/coord_source/loc_status/loc_kind`，不覆盖已有非空省市县。
+- 自动/手动：`ph_users.auto_geo=1` 时上报后自动补当天；手动入口统一在「一生足迹 → 维护 → 📍 回填坐标」，目标下拉新增「仅健康」「通讯 + 账单 + 健康」。
+
+### 二、通讯表省市县（兼容增量）
+
+- `const.COMM_FIELDS` 末尾追加 `province`（我的省）/ `city`（我的市）/ `district`（我的区县），从 18 列变 21 列；启动迁移 `__init__._ensure_all_comm_tables` 自动给旧表 `ALTER TABLE ADD COLUMN`。
+- `footprint_geo_fill.fill_comm_coords` 的 comm `_flush` 改为一次写坐标 + `location`（仍是市）+ 省/市/区县；新字段用 `COALESCE(NULLIF(?, ''), 原值)`，足迹缺省市县时不清空已有值。
+- 新增 `fill_comm_admin`：只补省/市/区县，不碰 `location` / `location_coordinate` / `coord_source`；`backfill` 的 comm/both/all 与 `auto_fill_day` 自动调用；`comm_backfill.py` 导入完成后也调用。
+- `comm.py` 的 `_OUTPUT_COLUMNS` 与 `_RANK_DIMENSIONS` 追加三列；旧字段顺序不变，API 只增不减。
+
+### 三、查询补全与地址生成修复（同日）
+
+- **修复「切换查询类型地址不变」**：`health.js` 的 `ensureRow()` 原用 `out.parentNode.nextSibling` 作 `insertBefore` 的参照点，而它是「容器」的兄弟节点、不是容器的子节点，必然抛 `NotFoundError` → 参数区永远建不出来、`generateUrl()` 不执行，地址就停在上一个类型（实测停在 `ph_calendar`），于是所有类型都返回同一份数据。改为插到**容器**之后（`host.parentNode.insertBefore(row, host.nextSibling)`）；并让 `onTypeChange()` 在参数渲染抛错时仍调用 `generateUrl(qt)`，避免再次出现「地址不刷新」。
+- **新增 `ph_query` 通用查询**：`from`/`to`（可精确到秒）+ `metric(s)`/`category`/`source`/`loc`/`min_value`/`max_value` 筛选 + `agg=sum|avg|min|max|count|first|last` + `group=none|day|week|month|year|weekday|hour|metric|source|province|city|district`；`dedupe=1`（默认）与 `ph_daily.v_sum` 同口径，`dedupe=0` 全源累加；睡眠只累加 `asleep/core/deep/rem` 分钟（与日汇总一致）。
+- **`ph_records` 升级为时间段明细**：`from`/`to` 支持 `2026-12-08 16:00[:00]`；新增 `source`、`loc=ok|missing|none|no_footprint`、`min_value`/`max_value`、`order=asc|desc`；返回 `stats`（sum/avg/min/max）与每行 `start`/`end` 可读时间 + `start_ts`/`end_ts`；注册 `ph_detail` 别名。
+- **时间可读化**：`db_viewer` 数据浏览与 SQL 工具把 `*_ts` 秒级列显示为 `YYYY-MM-DD HH:MM:SS`（原始值仍在单元格 `title` 与双击编辑里）。
+- **API 工具参数补全**：个人健康分组每类都按后端实际支持的参数渲染，`ph_query`/`ph_records` 使用 `datetime-local`；指标改为可输入多个（逗号分隔，带 datalist 提示）。
+- **单段睡眠**：没有阶段文本、只有数值的 `sleep` 样本（华为 / 小米 / 三星等只导出总时长）按 `asleep` 计入 `ph_daily` 与 `ph_query`，不再被丢弃；阶段型样本口径不变。
+- **时间点写法兼容**（快捷指令只给「时间点 + 值」的场景）：`start` 之外新增 `timestamp` / `datetime` / `at` / `time_point` 别名；支持 `date` + `time` 拼成时间点（此前只给 `time` 会被忽略、样本落到当天 00:00）；epoch 带 `tz_offset` 时按该偏移落到本地墙钟（此前一律按 UTC 记）；13 位毫秒时间戳 int / 字符串都能解析（此前 int 毫秒判 `bad_time`）。
+- **不做时区换算**（按用户要求）：提交的字面时间原样入库（`date` / `time_str` 就是提交值），`start_ts` 仅作排序/去重键；`ph_records` / `ph_query` 的时间段筛选改为按 `date` + `time_str` **字面比较**（此前用 epoch 比较，naive 时间与带 `+08:00` 时间混用时同一时刻会差 8 小时，出现「明明有数据却查不到」）。
+- **表格时间显示**：`*_ts` 列按行内 `tz_offset` 还原成与 `time_str` 一致的字面时间（有 `tz_offset` 列的表），无该列的表按浏览器本地时区；`ph_detail` 的 `from`/`to` 支持 `2026-12-08 16:00` 这类写法。
+- **文档**：README 新增「29.4.1 只有『时间点 + 值』怎么传」，含 5 种等价写法、完整示例，以及「当天累计值不要每次换新时间点」的警告（同一来源同一天多条会相加）。
+
+### 四、改动文件
+
+| 文件 | 改动 |
+|---|---|
+| `health/__init__.py` / `const.py` / `store.py` / `geo.py` / `entities.py` / `api.py` / `static/health.js` | 新增 |
+| `__init__.py` | 建表、注册 View、延迟启动实体、卸载清理 4 个钩子 |
+| `const.py` | 通讯 `COMM_FIELDS` +3；`VERSION` → 6.6.0 |
+| `footprint_geo_fill.py` | comm `_flush` 写省市县；新增 `fill_comm_admin`；`backfill` 支持 health/all |
+| `comm_backfill.py` | 导入完成后调用 `fill_comm_admin` |
+| `comm.py` | 输出列/排行维度 +3 |
+| `db_viewer.html` | 个人健康子标签/空面板/外部 JS 钩子；足迹回填目标下拉 +2 |
+| `docs/health-plan.md` | 实施方案 v1.6 |
+
+
+## 2026-12-07 — v6.5.0 信息中心后端（device_history 被动事件流 + 历史查询 + 传感器）
+
+> **版本**：集成版本号 `6.5.0`，`manifest.json` 与 `const.VERSION` 同步（此前曾误改为 4.5.0，已恢复）。
+> **需求**：为通知中心即将新增的「信息中心」做纯后端：基于 `device_history` 会话行提供实时事件与历史查询。
+> **边界**：被动信息流，不做手机推送、不做未读、不做关闭即已读；实时走 HA 事件总线，不轮询 API；不改历史数据；`http_api.py` 不再新增任何内容。通知中心抽屉切换行另行实现；db_viewer「系统配置 → 信息中心」已提供配置页。
+
+### 一、实时事件
+
+- 新增 `info_center.py`：开机插入会话行后、关机更新同一会话行后，各调用一次 `schedule_event(...)`，起一个独立延迟任务。
+- 延迟写死 **4 秒**（`INFO_CENTER_DELAY_SECONDS`），等待 `user_actions` 异步回填来源；到点后重新读库组装 payload，再发事件 `ha_data_store_device_event`。
+- **on/off 各一条、不双发**：每次写库只登记一次；SQLite 锁冲突等极端情况下来源可能仍是 `external`，明确接受。
+- payload 为 `device_history` **全字段**（24 列，含 on/off_user、on/off_snapshot 与四种来源字段），另带 `kind` / `side` / `event_id`（`<记录id>:on|off`）供前端去重与渲染。
+- `state_attr` / `on_snapshot` / `off_snapshot` 在事件 payload、历史查询和传感器 `latest` 中统一解析为原生 JSON：`state_attr` 为空返回 `[]`，空 snapshot 返回 `""`，非法 JSON 保持原字符串。
+- 黑名单过滤：排除列表为空 = 全量推送；命中排除项或开关关闭则不发。任何异常都吞掉，绝不影响设备写库主流程。
+
+### 二、历史查询与配置（免重启）
+
+| 接口 | 用途 |
+|---|---|
+| `GET /api/ha_data_store/device_events` | 信息中心历史查询；支持 `entity_id`（逗号分隔）、`user_name`（on/off 两侧）、`action=on\|off`、`source_type`、`room`、`start` / `end`、`limit` / `offset`；`split=1` 返回 on/off 拆分事件 |
+| `GET/POST /api/ha_data_store/info_center_settings` | 启停、排除实体列表、`latest` 显示条数；存 `api_settings`，每次事件/查询重新读配置，保存即时生效 |
+
+- `start` / `end` 在原有 `YYYY-MM-DD` 语义上扩展到 `YYYY-MM-DD HH:MM:SS`：纯日期的 `start` 补 `00:00:00`，`end` 补 `23:59:59`。
+- `split=1`：同一会话拆成 `<id>:on` / `<id>:off` 两条事件，按实际事件时间倒序；`limit` / `offset` / `total` 全部按事件计，返回 `event_time`、`has_more`、`next_offset`，前端不再自行拆分、排序。默认 `split=0` 仍保持一条会话一条记录。
+- 配置键：`info_center_enabled`（默认开）、`info_center_exclude_entities`（JSON/逗号/换行兼容）、`info_center_attr_limit`（0~200，默认 10）。
+- **修复**：`DeviceEventsView` 原先把查询参数作为关键字参数传给 `_exec_in_executor()`，触发 `unexpected keyword argument 'entity_id'`；改为 `functools.partial` 封装后再提交线程池，查询接口恢复正常。
+
+### 三、传感器
+
+- `sensor.py` 新增 `DeviceEventsSensor`：`sensor.ha_data_store_device_events`，state = 今日会话数，`latest` 按事件时间倒序、条数取配置值（默认 10）。同一会话拆成开启/关闭两条事件，关闭时间不会再丢；先取当天全部会话再截 N 条，避免“较早开启但很晚关闭”的关闭事件被会话 LIMIT 漏掉。
+- `latest` / `event` 加入 `_unrecorded_attributes`，不写 recorder，避免 16KB 属性上限与 WebSocket 状态膨胀。
+- 事件发出后旁路刷新该传感器；刷新失败只记 debug，不影响事件。
+
+### 四、改动文件
+
+| 文件 | 改动 |
+|---|---|
+| `const.py` | 事件名、传感器 ID、4 秒延迟常量 |
+| `info_center.py` | 新模块：配置、黑名单、延迟事件、全字段 payload、`build_stats`、两个独立 View |
+| `__init__.py` | 注册两个 View；on/off 写库成功后各挂一次 `schedule_event`；`_update_device_off_record` 返回记录 id |
+| `sensor.py` | 新增并注册 `DeviceEventsSensor` |
+| `db_viewer.html` | 系统配置新增「📨 信息中心」子页（启停 / 排除实体 / `latest` 条数）；API 工具查询类型新增「📨 信息中心」独立接口分组与参数区 |
+| `docs/CHANGELOG.md` | 本节 |
+
+`http_api.py` 未改动。
+
+### 五、验证
+
+- `manifest.json` 与 `const.VERSION` 均为 `6.5.0`，版本一致性校验通过。
+- `python -m py_compile const.py info_center.py sensor.py __init__.py` 通过。
+- 内存断言脚本 **55 项全过**：4 秒常量与事件名、默认/黑名单/禁用配置、全字段 payload 与 `event_id`/`side`、来源与用户入 payload、四类延迟事件行为（正常/黑名单/禁用/单次登记）、`start`/`end` 日期与时刻边界、entity/user/action/source/room/limit/offset 全部查询条件、`build_stats`。
+- 模拟 `DeviceEventsView.get()` 调用通过：`entity_id/start/end/limit/offset` 经 `partial` 正确进入线程池，返回 1 条记录且 `event_id=1:off`。
+- JSON 字段断言通过：`state_attr` 解析为数组、`on_snapshot` / `off_snapshot` 解析为对象；空 `state_attr` 为 `[]`，空 snapshot 为空串，非法 JSON 原样保留。
+- 关闭事件断言通过：同一会话同时进入 `latest` 的 `on` / `off` 两条，按事件时间倒序；`limit=2` 时仍能取到“较早开启但 11:00 才关闭”的关闭事件。
+- `device_events?split=1` 断言通过：5 条事件按 `event_time` 分页为 2/2/1，`has_more` / `next_offset` 正确；`action` / `source_type` / `user_name` 过滤和 `split=0` 兼容模式均通过。
+- `db_viewer.html` 全部内联脚本由 Node `vm.Script` 解析通过；信息中心配置页的读取/保存请求体断言通过（黑名单拆分、启停、`latest` 条数）；API 工具「信息中心」地址生成断言通过（全部参数编码、时间/动作/来源）。
+- 临时 SQLite 库用 24 列夹具重建后已删除；验证全程未改动 `C:\HA\ha_data_store.db`。
+
+## 2026-12-07 — 未发版（不升版本号）：device_history 控制来源加固 + HA 原生自动化归因
+
+> **需求**：把「谁让设备开关」的执行方标进 `device_history`，卡片侧此前做了一半且 12/02 起停写；本次修 bug 并补齐 HA 原生自动化。
+> **边界**：只标注 `device_history` 已有的会话行，**不改任何历史数据**（用户明确要求）；不新增表、不新增接口、不改采集实体范围。
+
+### 一、四种执行方（单数命名）
+
+| 值 | 含义 | source_id |
+|---|---|---|
+| `hds_automation` | 本集成内部自动化（`automations` 表） | `automations.id` |
+| `ha_automation` | HA 原生自动化（`automations.yaml` / UI） | `automation.<slug>` |
+| `timer` | 定时精灵（一次性/周期） | `timer_id` |
+| `card` | 卡片内操作 | `user_actions.id` |
+
+`external`（物理开关 / HA 面板 / 语音 / 第三方）与 `''`（老数据）保留为兜底值，不是执行方类型。
+旧值 `automation` 仅作查询别名归到 `hds_automation`，**库里原值不动**（现存 20 行）。
+
+### 二、修 12/02 卡片来源停写（根因）
+
+`api_action_log.py` 的 `_link_device_history_to_actions` 用了 `datetime` / `timedelta` 却**从未 import**。
+只要批次里有一条操作精确匹配失败（表外实体，如 `input_select.theme`、指示灯、童锁），进入容差分支即抛 `NameError`，
+被最外层 `try` 吞掉 → **整批回填中止**。12 月起表外操作变多（12/05 有 131 条），表现为卡片来源"完全停写"。
+
+修复：
+- 补 `from datetime import datetime, timedelta`；
+- **逐条独立事务**，单条失败只 rollback 这一条并告警，不再拖垮整批；
+- 直写兜底路径 `matched_items` 补 `action` / `user_action_id` / `state_log`（此前缺失导致 `source_id` 为空）；
+- 用 `state_log`（`off→on` / `on→off`）判定盖 on 还是 off 侧，避免同秒双命中误盖；
+- 写会话行时新增竞态补偿 `_recent_card_source`：操作记录先入库、设备状态后到（慢设备）时，反查 ±8 秒 `user_actions` 补盖 card + 用户 + 快照。
+
+### 三、HA 原生自动化归因
+
+- `source_registry.py` 新增 context 映射：纯内存、有界（500）、TTL 10 分钟（覆盖自动化里的 `delay` 动作），支持沿 `parent_id` 上溯 3 层（自动化 → 脚本 → 服务调用）。
+- `__init__.py` 注册 `automation_triggered` / `script_started` 监听：`automation_triggered.event.context.id` → 自动化 entity_id + 友好名；卸载时取消监听并 `clear()`。
+- `_async_state_changed` 取 `new_state.context.id` 透传到 on/off 写库；`_stamp_device_source` 先消费引擎队列（本集成自动化/定时器），未命中再查 HA context，都没有才写 external。
+- 所有来源写入改为**按优先级判断**（`SOURCE_PRIORITY`），高优先级不被低优先级覆盖（跨天续接继承来源后尤其重要）。
+- `automations.py` 内部自动化常量改用 `SOURCE_TYPE_HDS_AUTOMATION`（兼容别名 `SOURCE_TYPE_AUTOMATION` 保留）。
+
+### 四、验证
+
+- 6 个改动文件全部 `py_compile` 通过。
+- 内存断言脚本 20 项全过：四种类型命名与优先级、旧别名、context 映射（父子链/命中/未命中/清空）、`state_log` 方向判定、坏时间戳不拖垮整批、card 来源与 ua_id 回填、高优先级不被覆盖、竞态补偿盖 card + 用户。
+- 验证全程用 `:memory:` / 临时 DB，**未改动 `C:\HA\ha_data_store.db`**。
+
+### 五、涉及文件
+
+| 文件 | 改动 |
+|---|---|
+| `const.py` | 四种来源类型 + 旧值别名 + `SOURCE_PRIORITY` |
+| `source_registry.py` | context 映射（登记/父子链/上溯查找/TTL/容量/clear） |
+| `api_action_log.py` | 补 datetime 导入、单条事务、方向判定、直写路径补字段 |
+| `action_log_inbox.py` | `matched_items` 补 `state_log` |
+| `automations.py` | 内部自动化改盖 `hds_automation` |
+| `__init__.py` | context 监听 + 透传 + 优先级写入 + 竞态补偿 + 卸载清理 |
+| `docs/CHANGELOG.md` | 本节 |
+
+## 2026-12-07 — 未发版（不升版本号）：数据库浏览新增「🧮 批量计算」
+
+> **需求**：在「数据库浏览」里选中多行，对同一字段批量赋值；值可以是固定值、同一行另一字段的值，或简单数学/逻辑表达式。
+> **边界**：纯前端实现（只改 `db_viewer.html`），不新增后端接口、不开 SQL 开关；使用说明内置在计算弹窗底部的折叠区。
+
+### 一、实现
+
+| 项 | 改动 |
+|---|---|
+| 入口 | `tab-db` 工具栏加 `🧮 批量计算` 按钮（紧挨批量删除），点击弹 `calcModal`；样式照 `sqlModal`，用独立 id 避免互相干扰 |
+| 写入通道 | 复用 `POST /api/ha_data_store/db_viewer/update`（`{table,row_id,column,value}`），参数化写入 + 表/列校验 + `[db_edit] old→new` 审计；**没有**走 `/db_viewer/sql`（后者受 `db_sql_enabled` 默认关限制、无审计、值要自己转义） |
+| 取数 | 选中行 ID 来自 `getSelectedRowIds()`，行对象从 `currentTableData.rows` 按 `_rowid` 取；字段下拉用 `currentAllCols`，**含被「显示字段」隐藏的列** |
+| 表达式 | 受限解析器（tokenizer + 递归下降）：数字/字符串/`{字段}`/`NULL`、`+ - * / %`、比较、三元 `? :`、括号、一元正负、`Math.round/floor/ceil/abs/min/max`；**不用 `new Function` / `eval`** |
+| 流程 | 选字段 → 填表达式 → 预览（原值/新值逐行对照，异常行标红跳过）→ confirm → 逐条写入 → 汇总成功/失败行号 |
+
+### 二、关键坑
+
+| 坑 | 说明 |
+|---|---|
+| `=` 语义冲突 | 「导入数据」的 `resolveMapValue()` 里 `=xxx` 是**固定值前缀**，裸字段名才是列引用；本功能反过来（固定值裸写、字段用 `{列名}`）。弹窗说明里明确写了这一点，避免误用 |
+| token 类型 | 词法阶段单字符运算符的 `t` 曾写成字符本身，parser 却按 `'op'` 匹配，导致所有四则运算报「表达式尾部有多余内容」。必须把 `+ - * / % > < .` 标成 `op`，`? : ( ) ,` 保留字符型 |
+| 裸文本/中文 | 标识符正则要包含 `\u0080-\uFFFF`，且非关键字 word 要转成字符串字面量，否则 `abc` / `打开` 这类固定值会报「不支持的标识符」；含空格文本需引号 |
+| NULL 传播 | 字段为 SQL NULL 时任何运算结果都是 NULL（不会当 0）；除零/非有限数在 `calcCoerce` 拦下并让该行跳过 |
+| 保护表 | `update` 的 POST 没有 `_PROTECTED_TABLES` 校验（只有 DELETE 有），前端补了黑名单：`api_*` / `*_configs` / `*_type_defs` / `custom_routes` / `push_targets` / `entity_groups` 等 |
+| 非原子 | 逐条 commit，中途失败会部分生效；预览先行 + 二次 confirm，结束后报成功 X / 失败 Y |
+
+### 三、附加修复（长期存在问题）：筛选无结果后表格无法恢复
+
+**现象**：筛选命中 0 行（或改库后数据不再满足条件）时显示"该表无数据"是对的；但清除条件后表格仍回不来。
+
+**根因链**：
+
+1. `renderDbTable()` 的 0 行分支把 `currentAllCols` 清空、不调 `showFilterBar()`、也不调 `bindDblClickEdit()`（导致 `currentTableName` 不更新）；
+2. `loadTable()` 收到 `false` 后又执行 `filterBar.style.display = 'none'`，**清除按钮被彻底藏起来**；
+3. 即便筛选栏回来，`getCurrentColumns()` 只从 `dataTable` DOM 取列，而 0 行时 `dataTable` 已被换成提示 div，列数组为空 → `addFilter()` 提示"请先加载表数据"，条件行建不出来。
+
+**修复**：0 行分支保留 `d.columns` 作为 `currentAllCols`、显示更准确的提示、调用 `showFilterBar()` 和 `bindDblClickEdit()`；`loadTable()` 的 0 行与异常分支不再隐藏筛选栏；`getCurrentColumns()` 优先从 `currentAllCols` 取列、DOM 仅作兜底。
+
+### 四、验证
+
+- 两段内嵌 `<script>` 均通过 `vm.Script` 语法检查。
+- 用 Node 从页面提取表达式解析器代码块，跑 32 条断言全过（固定值/中文/字段引用/四则/比较/三元/六个 Math 函数/NULL 传播/除零拦截/类型覆盖/不存在字段/代码注入与非白名单函数拦截）。
+- 用 Node + mock DOM 跑 10 条断言覆盖筛选 0 行场景：筛选栏保持可见、列信息保留、`addFilter` 仍能取列、`currentTableName` 同步、清除条件后恢复表格渲染。
+
 ## 2026-12-03 — 未发版（不升版本号）：足迹文件导入健壮性修复
 
 > **现象**：2026-12-03 的足迹数据只入库到 `17:53:09`，之后再没有点。

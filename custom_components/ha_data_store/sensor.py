@@ -21,7 +21,8 @@ from .const import (DOMAIN, TABLE_ENTITY_CONFIGS, TABLE_EXPORT_CONFIGS,
     TABLE_DEVICE_HISTORY,
     TODAY_IN_HISTORY_SENSOR_ID, TODAY_IN_HISTORY_RANGE_ENTITY_ID,
     COMM_TYPE_NAME_ENTITY_ID, MANAGER_PATH,
-    NOTIFICATION_SENSOR_ID, NOTIFICATION_TODAY_LATEST_MAX)
+    NOTIFICATION_SENSOR_ID, NOTIFICATION_TODAY_LATEST_MAX,
+    INFO_CENTER_SENSOR_ID)
 from .bridge_entities import get_bridge_entities_for_platform, get_bridge_device_info
 from .daily_summary import build_daily_summary_sync
 from .recent_devices import compute_device_last_used_sync, get_window_days
@@ -574,6 +575,42 @@ class ReportedEntitiesHealthSensor(SensorEntity):
         self._attr_native_value = data.get("offline", 0)
         self._attr_extra_state_attributes = data
         self.async_write_ha_state()
+
+
+class DeviceEventsSensor(SensorEntity):
+    """信息中心传感器：state = 今日会话数，latest = 最近 N 条（默认极简）。
+
+    N 由 api_settings.info_center_attr_limit 控制（0~200），默认 10。
+    latest 不写 recorder（16KB 上限），仅随状态推送给订阅的前端。
+    """
+
+    _attr_has_entity_name = False
+    _attr_name = "信息中心"
+    _attr_icon = "mdi:information-outline"
+    _attr_native_unit_of_measurement = "条"
+    _unrecorded_attributes = frozenset({"latest", "event"})
+
+    def __init__(self, hass, device_info):
+        self._hass = hass
+        self._attr_unique_id = f"{DOMAIN}_device_events"
+        self.entity_id = INFO_CENTER_SENSOR_ID
+        self._attr_device_info = device_info
+        self._attr_native_value = 0
+        self._attr_extra_state_attributes = {}
+
+    async def async_added_to_hass(self):
+        await self.async_refresh_now()
+
+    async def async_refresh_now(self, now=None):
+        try:
+            from .info_center import build_stats
+            db_path = self._hass.data.get(DOMAIN, {}).get("db_path")
+            data = await self._hass.async_add_executor_job(build_stats, db_path)
+            self._attr_native_value = int(data.get("today") or 0)
+            self._attr_extra_state_attributes = data
+            self.async_write_ha_state()
+        except Exception as exc:
+            _LOGGER.debug("[HDS] 信息中心传感器刷新失败: %s", exc)
 
 
 class NotificationSensor(SensorEntity):
@@ -1818,6 +1855,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     timer_elves_sensor = TimerElvesSensor(hass, device_info)
     today_in_history_sensor = TodayInHistorySensor(hass, device_info)
     notification_sensor = NotificationSensor(hass, device_info)
+    device_events_sensor = DeviceEventsSensor(hass, device_info)
     # 实体编组（挂在「编组设备」下）：
     #   sensor.ha_data_store_entity_groups  目录 sensor，属性即全量快照
     #   sensor.ha_data_store_group_entities 所有编组实体，属性只留 icon/name
@@ -1830,13 +1868,14 @@ async def async_setup_entry(hass, entry, async_add_entities):
     hass.data.setdefault(DOMAIN, {})["all_entities_sensor"] = all_entities_sensor
     hass.data.setdefault(DOMAIN, {})["timer_elves_sensor"] = timer_elves_sensor
     hass.data.setdefault(DOMAIN, {})["notification_sensor"] = notification_sensor
+    hass.data.setdefault(DOMAIN, {})["device_events_sensor"] = device_events_sensor
     entities = [sensor, report_sensor, summary_sensor, user_actions_sensor,
                 automation_status_sensor, db_viewer_url_sensor,
                 helper_summary_sensor, power_all_sensor, whole_usage_sensor,
                 all_entities_sensor,
                 cpu_sensor, mem_sensor, disk_sensor, timer_elves_sensor,
-                today_in_history_sensor, notification_sensor, entity_group_sensor,
-                group_entities_sensor]
+                today_in_history_sensor, notification_sensor, device_events_sensor,
+                entity_group_sensor, group_entities_sensor]
     # db_viewer 访问地址：启动时立即获取一次，后续低频刷新
     url, attrs = await db_viewer_url_sensor._fetch_url()
     db_viewer_url_sensor._attr_native_value = url

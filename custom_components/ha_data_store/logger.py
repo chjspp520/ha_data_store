@@ -129,6 +129,10 @@ class DailyRotatingLogger:
         self._logger = logging.getLogger("ha_data_store_local")
         self._logger.setLevel(logging.DEBUG)
         self._logger.handlers.clear()
+        # 只写自己的日志文件，不再向 HA 根日志传播：
+        # 否则启动时几十个实体的 [device]/[attr] 记录会把 HA 日志刷到 200 条限流。
+        # 管理页「日志」仍直接读 logs/*.log，不受影响。
+        self._logger.propagate = False
 
         os.makedirs(log_dir, exist_ok=True)
 

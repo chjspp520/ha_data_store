@@ -16,6 +16,7 @@ TABLE_DEVICE_HISTORY = "device_history"
 TABLE_CUSTOM_ROUTES = "custom_routes"
 TABLE_API_ENDPOINTS = "api_endpoints"
 TABLE_ATTR_TYPE_DEFS = "attr_type_defs"
+TABLE_ATTR_POLL_STATE = "attr_poll_state"
 TABLE_EXPORT_CONFIGS = "export_configs"
 TABLE_FILE_SOURCE_CONFIGS = "file_source_configs"
 TABLE_API_SOURCE_CONFIGS = "api_source_configs"
@@ -54,32 +55,48 @@ DAILY_STATS_MANUFACTURER = "HA数据存储 — 日积月累"
 
 # ── 设备控制来源（device_history.on/off_source_*）────────────────────────────
 # 记录「这次状态变化是被什么控制的」，前端只看 device_history 一张表即可展示来源：
-#   card      卡片内操作  → source_id = user_actions.id
-#   automation 统一存储自动化 → source_id = automations.id
-#   timer     定时精灵（一次性/周期） → source_id = timer_id
-#   external  三类之外的任何控制（HA 面板、语音、物理开关、第三方集成）→ source_id = ''
+#   hds_automation  本集成内部自动化（automations 表）→ source_id = automations.id
+#   ha_automation   HA 原生自动化（automations.yaml / UI）→ source_id = automation.<slug>
+#   timer           定时精灵（一次性/周期） → source_id = timer_id
+#   card            卡片内操作  → source_id = user_actions.id
+#   external        四类之外的任何控制（HA 面板、语音、物理开关、第三方集成）→ source_id = ''
 #   ''（空串）老数据 / 无记录 → 前端显示「未知」
 SOURCE_TYPE_CARD = "card"
-SOURCE_TYPE_AUTOMATION = "automation"
+SOURCE_TYPE_HDS_AUTOMATION = "hds_automation"
+SOURCE_TYPE_HA_AUTOMATION = "ha_automation"
 SOURCE_TYPE_TIMER = "timer"
 SOURCE_TYPE_EXTERNAL = "external"
+
+# 历史遗留值：旧版本集成内部自动化写作 "automation"。不再写入；查询层归到 hds_automation，
+# 历史数据本身不动（用户明确要求不纠正历史）。
+SOURCE_TYPE_AUTOMATION_LEGACY = "automation"
+# 兼容旧导入路径：外部 if 引用 SOURCE_TYPE_AUTOMATION 时指向新值，不再产出旧字符串
+SOURCE_TYPE_AUTOMATION = SOURCE_TYPE_HDS_AUTOMATION
 
 # 预留（暂不写入）：voice / scheduler / bridge / script / scene
 SOURCE_TYPES_KNOWN = (
     SOURCE_TYPE_CARD,
-    SOURCE_TYPE_AUTOMATION,
+    SOURCE_TYPE_HDS_AUTOMATION,
+    SOURCE_TYPE_HA_AUTOMATION,
     SOURCE_TYPE_TIMER,
     SOURCE_TYPE_EXTERNAL,
 )
 
+# 查询层别名（只读归组，不改库）：旧 automation → hds_automation
+SOURCE_TYPE_ALIASES = {
+    SOURCE_TYPE_AUTOMATION_LEGACY: SOURCE_TYPE_HDS_AUTOMATION,
+}
+
 # 来源优先级：数值越大越"硬"，回填时不允许被低优先级覆盖
-#   automation / timer 是引擎侧写死的，卡片回填只能覆盖 external / 空
+#   引擎侧（hds/ha automation、timer）写死；卡片回填只能覆盖 external / 空
 SOURCE_PRIORITY = {
     "": 0,
     SOURCE_TYPE_EXTERNAL: 1,
     SOURCE_TYPE_CARD: 2,
-    SOURCE_TYPE_AUTOMATION: 3,
+    SOURCE_TYPE_HDS_AUTOMATION: 3,
+    SOURCE_TYPE_HA_AUTOMATION: 3,
     SOURCE_TYPE_TIMER: 3,
+    SOURCE_TYPE_AUTOMATION_LEGACY: 3,  # 老数据等同 hds_automation
 }
 
 # 传感器类：每种指标独立建表，表名前缀
@@ -134,6 +151,10 @@ COMM_FIELDS: tuple[tuple[str, str, str, bool], ...] = (
     ("location_coordinate", "TEXT", "我的坐标",   False),
     ("party_isp",           "TEXT", "对方运营商", False),
     ("party_coordinate",    "TEXT", "对方坐标",   False),
+    # v6.5.x 追加：只加不改；location 仍是「市」，这三列是显式的省/市/区县
+    ("province",            "TEXT", "我的省",     False),
+    ("city",                "TEXT", "我的市",     False),
+    ("district",            "TEXT", "我的区县",   False),
 )
 
 # 通讯列名白名单（顺序即建表顺序）
@@ -340,6 +361,12 @@ ENTITY_GROUP_DOMAIN_SERVICE_MAP = {
     },
 }
 
+# ── 信息中心（device_history 事件流）─────────────────────────────────────────
+# 事件名 / sensor 固定 ID；实现见 info_center.py
+INFO_CENTER_EVENT = "ha_data_store_device_event"
+INFO_CENTER_SENSOR_ID = "sensor.ha_data_store_device_events"
+INFO_CENTER_DELAY_SECONDS = 4  # 写死：等 user_actions 异步回填的窗口
+
 # ── 通知中心（v6.1.0）────────────────────────────────────────────────────────
 # 通道只有 HA 官方推送 notify.*：后端统一投递 + 落库，前端读 sensor / API 展示。
 NOTIFICATION_LEVELS = ("info", "success", "warning", "error")
@@ -445,7 +472,7 @@ FOOTPRINT_DIRTY_MAX_DAYS = 60
 FOOTPRINT_MAX_FILES_PER_SCAN = 20
 
 # 系统版本号（与 manifest.json 同步）
-VERSION = "6.4.0"
+VERSION = "6.7.0"
 
 # ── 自动化执行引擎版本 ──
 # 独立于集成版本（VERSION）：引擎能力单独演进，集成版本跟整个仓库走。

@@ -48,7 +48,6 @@ from datetime import datetime, timedelta
 
 from aiohttp import web
 
-from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.core import Event, HomeAssistant, State, callback
@@ -66,6 +65,7 @@ from .const import (
     TABLE_DAILY_STATS_CONFIGS,
     TABLE_DAILY_STATS_SESSIONS,
 )
+from .api_base import _BaseDBView
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1170,14 +1170,14 @@ class DailyStatsManager:
 # =========================================================================== #
 #  HTTP API                                                                    #
 # =========================================================================== #
-class _DailyStatsBaseView(HomeAssistantView):
-    """日积月累 API 公共基类（鉴权口径与其它模块一致）。"""
+class _DailyStatsBaseView(_BaseDBView):
+    """日积月累 API 公共基类（鉴权由 _BaseDBView 统一强制：必须带 API Key）。"""
 
     requires_auth = False
     cors_allowed = True
 
     def __init__(self, db_path: str) -> None:
-        self._db_path = db_path
+        super().__init__(db_path)
 
     async def _exec(self, hass: HomeAssistant, func, *args):
         return await hass.async_add_executor_job(func, *args)

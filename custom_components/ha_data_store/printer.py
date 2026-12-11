@@ -36,11 +36,11 @@ import sqlite3
 from datetime import datetime
 
 from aiohttp import web
-from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
 from .logger import get_logger
 from .const import DOMAIN
+from .api_base import _BaseDBView
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -679,14 +679,14 @@ def query_printer_detail(db_path: str, name: str, date: str) -> dict:
 # =========================================================================== #
 #  HTTP API Views                                                               #
 # =========================================================================== #
-class _PrinterBaseView(HomeAssistantView):
-    """打印机 API 视图公共基类。"""
+class _PrinterBaseView(_BaseDBView):
+    """打印机 API 视图公共基类（鉴权由 _BaseDBView 统一强制：必须带 API Key）。"""
 
     requires_auth = False
     cors_allowed = True
 
     def __init__(self, db_path: str) -> None:
-        self._db_path = db_path
+        super().__init__(db_path)
 
     async def _exec(self, hass: HomeAssistant, func, *args):
         return await hass.async_add_executor_job(func, *args)

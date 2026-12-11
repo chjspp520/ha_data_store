@@ -4,9 +4,10 @@
 --------
 本模块 **不含采集逻辑**。数据由「系统配置 → 属性提取」的 **通讯数据采集模式**
 （`mode=comm`，默认 `type_name=comm_records`）从 HA 实体的属性数组中采集，
-写入动态表 `attr_comm_records`，字段固定为 const.py 中 `COMM_FIELDS` 定义的 16 列：
+写入动态表 `attr_comm_records`，字段固定为 const.py 中 `COMM_FIELDS` 定义的 21 列：
 my_number / party_number / party_place / party_name / time / location /
-msg_type / channel / call_type / duration / cost / content
+msg_type / channel / call_type / duration / cost / content /
+location_coordinate / party_isp / party_coordinate / province / city / district
 
 采集时对值做了规范化：`time` 统一为 'YYYY-MM-DD HH:MM:SS'；`duration` 支持
 '3分53秒' / '27秒' / '1小时2分3秒' / '3:53'（分:秒）/ '233'（秒）等写法，
@@ -221,6 +222,8 @@ _OUTPUT_COLUMNS = (
     "time", "location", "msg_type", "channel", "call_type",
     "duration", "cost", "traffic_usage", "traffic_type", "content", "image_path",
     "location_coordinate", "party_isp", "party_coordinate",
+    # 追加列（只增不改；老库补列前由 _select_expr 自动过滤）
+    "province", "city", "district",
 )
 
 # 排行榜维度白名单：参数值 → 列名
@@ -230,6 +233,10 @@ _RANK_DIMENSIONS = {
     "location": "location",
     "party_place": "party_place",
     "my_number": "my_number",
+    # 追加维度：只增不改；location 仍是「市」
+    "province": "province",
+    "city": "city",
+    "district": "district",
     "channel": "channel",
     "msg_type": "msg_type",
     "call_type": "call_type",

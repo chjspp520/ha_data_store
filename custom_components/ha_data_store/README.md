@@ -49,6 +49,7 @@ ha_data_store 是一款 Home Assistant 自定义集成：**无需修改 `configu
   - [26. 日积月累（按实体采集每日开启/关闭/使用量）](#26-日积月累按实体采集每日开启关闭使用量)
   - [27. 文件接收（上传接口）](#27-文件接收上传接口)
   - [28. 一生足迹（轨迹采集与统计）](#28-一生足迹轨迹采集与统计)
+  - [29. 个人健康（多来源健康数据）](#29-个人健康多来源健康数据)
 - [API 接口文档](#api-接口文档)
   - [数据查询接口](#数据查询接口)
   - [配置管理接口](#配置管理接口)
@@ -111,6 +112,7 @@ ha_data_store 是一款 Home Assistant 自定义集成：**无需修改 `configu
 | 📆 **日积月累** | 独立模块 `daily_stats.py` + 两张新表（`daily_stats_configs` / `daily_stats_sessions`）：在「系统配置 → 📆 日积月累」选一个源实体，**每次「开启↔关闭」记录一段会话**（开/关时间、时长、可选使用量：会话读数差 或 固定功率），并投影成 `sensor.hds_ds_<stat_id>`（设备「日积月累」）；state 可选 今日次数 / 今日使用量 / 今日开启时长 / 当前状态，属性 `daylist` 全量（含逐段会话）、`monthlist` / `yearlist` 按需生成（实时聚合不落表）；**只在判定翻转时写库与写状态**（零轮询，仅午夜拆段），跨日自动拆段、重启自动对账；不配置则无实体、无设备；API 工具与系统监控页均已接入 |
 | 📤 **文件接收（上传）** | 独立模块 `file_inbox.py`：其他应用用 `POST /api/ha_data_store/file/upload` 提交文件（multipart 字段 `file` 或 raw `application/octet-stream`，单文件 ≤15MB）。**磁盘文件名 = 上传时的原始文件名**（同名直接覆盖，本地日志写「同名覆盖，旧文件 N 字节」）；目录布局 = `dir`（一级子目录，可选）× `date_dir`（是否再按日期分子目录），四种组合任意；文件**不进数据库**、也不进整库备份；配套列表（扫描目录）/ 下载（支持 Range）/ 删除接口；总闸为开关 `switch.has_file_in_box`（默认关闭，用户操作后跨重启保留），落盘 `config/storage/ha_data_store_in_file/` |
 | 👣 **一生足迹** | 独立模块 `footprint.py`：目录监控（默认 10 秒自动扫描）或 `POST` 采集轨迹点（CSV 前 5 列：`时间戳,经度,纬度,海拔,精度`，WGS-84），按人按天归档；日汇总算**路径总长**、**5 点窗口速度**、**交通工具**（按速度分类 + 10 分钟段合并）、**行政区**（`regions.csv`，省/市/区县 + STRtree）；实体 `date.hds_footprint_date`（查询日期）+ 每人一个 `sensor.hds_<id>`（当日里程 km）+ `button.hds_footprint_scan`（立即扫描）+ `switch.has_footprint_auto_scan`（自动扫描，默认开）；另含常走线路 / 常去地点 / 出行规律 / 总览 / 行政区统计 5 个分析接口 |
+| ❤️ **个人健康** | 独立子包 `health/`：**多来源**健康数据（Apple 健康、华为/小米/三星健康、Garmin、Zepp 等导出的 CSV/JSON，或任意脚本直接 POST）按人/指标/天入库，表统一 `ph_*`；每人独立上报地址 `POST /ph/ingest/{token}`（**必须带全局 API Key**，token 只负责归属）；点与区间共用 `ph_samples`，日汇总 `ph_daily`；**同天重复上传不产生重复行**（可覆盖未结束区间）；内置 **49 个指标**（步数/距离/心率/HRV/睡眠/体重/血压 + 体温/血氧/血糖/腰围/BMI 等 20 个新增，见 [29.6](#296-内置指标)），支持自动注册新指标；按出生日期/性别/年龄段解析阈值并落库 `ref_status`；**49 种查询**（含 13 个 `ph_ref_*` 状态查询、**通用查询** `ph_query`、**时段明细** `ph_records`/`ph_detail`）；实体 `sensor.health_<key>` 输出 7 天紧凑快照；实体数据源支持「实体变化/间隔采集 × 实体值/差值」；坐标/省市区由「一生足迹」自动或手动回填 |
 
 ---
 
@@ -394,6 +396,18 @@ sensor: 卧室, sensor.illuminance, 15
 1. 在 `attr_type_defs` 表中定义属性类型
 2. 在 `entity_configs` 表中添加对应属性实体配置
 3. 系统自动为每种属性类型创建 `attr_{type_name}` 表
+
+**总开关（v6.6.2）**：「系统配置 → 属性提取」标题栏的 **⏸ 停用自动采集 / ▶️ 启用自动采集**。停用后不再执行定时轮询与状态变化采集，**手动「⚡ 触发」仍可用**；切换立即生效（存 `api_settings.attr_enabled`，默认开启）。
+
+调度侧同时做了三件事：轮询**防重入**（上一轮没跑完跳过本轮）、重启后按实体**错峰**（不再全部同一分钟开跑）、采集连接**超时 5 秒 / 重试 2 次**（避免一个实体把线程占住 90 秒）。采集模式、字段映射与回填逻辑不变（去重行为在 v6.6.3 有调整，见下）。
+
+**重启后的节奏（v6.6.2）**：上次采集时间持久化在 `attr_poll_state` 表，重启后按「上次时间 + 间隔」判断是否到期，**不会立刻重采**；停机超过一个间隔则立即补采；从未采集过的配置才走 0~5 分钟错峰首采。采集失败会记 `last_ok=0`，连续失败少于 3 次时 5 分钟后重试，之后恢复常规间隔。手动「⚡ 触发」也会更新这个时间，避免紧接着又被轮询采一次。
+
+**去重与索引（v6.6.3，避免库被长事务锁死）：**
+
+- 每张属性表自动建 `(entity_id, key 列)` 索引（`idx_<表>_entity_<键列>`，每进程每表一次，百万行约 1~2 秒）。没有它时，列表模式命中已有 key 的 `UPDATE` 会退化成按实体扫全表——实测 67.6 万行的表 282 ms/次，一轮几百次更新就把写锁占成分钟级，其它模块全部 `database is locked`。
+- 列表 / 通讯模式的去重比较**跳过 `datetime`（采集时间）**，与字段快照模式一致：数据没变就不写，不再每轮把已存在行整批 UPDATE 一遍；值真的变化时才更新并刷新 `datetime`。
+- 去重键不唯一时打 WARNING（表名 / entity_id / 键列 / 窗口行数 / 重复行数 / 出现最多的键，每实体每小时一次），提示检查 `key_field`。已有重复行不会被自动删除。
 
 ---
 
@@ -1861,8 +1875,8 @@ const list = slim.attributes.groups;    // [{name, entity_id, icon, entities: [.
 curl 示例、错误码、成员 `extra` 可用键都在
 [实体编组接口](#实体编组接口) 一节**；这里只给前端 `fetch` 写法。
 
-鉴权简版：带 `?key=<API Key>`（或 `Authorization` 头）→ 走 Key 校验，需开「API 访问」；
-不带 → 只校验总开关，HA 同源前端（已登录）可直接调；写操作另需「数据库修改」开关。
+鉴权简版：**所有请求都必须带** `?key=<API Key>`（或 `Authorization: Bearer`），需开「API 访问」；
+不带 key 一律 403（v6.6.6 起不再有「同源免 key」旁路）；写操作另需「数据库修改」开关。
 
 列表 + 推导实体 id：
 
@@ -2828,9 +2842,655 @@ GET /api/ha_data_store/heatmap
 
 ---
 
+### 29. 个人健康（多来源健康数据）
+
+独立子包 `health/`：把手机 / 手表 / 手环的健康数据按人、按指标、按天入库，供卡片、语音助手和自动化查询。**不绑定平台**——iOS（Apple 健康）、Android（华为运动健康 / 小米运动健康 / 三星健康等）、Garmin / 佳明、Zepp / 华米、Oura、Withings 等，只要能导出 CSV/JSON 或能发 HTTP `POST`，清洗成下面的样本格式就能入库。表统一 **`ph_`** 前缀，API 统一 `/api/ha_data_store/ph/...`；与旧 `health_records`（血压/体温手工记录，见「其他表」）互不影响，旧表保持不动。
+
+#### 29.1 数据流
+
+```
+任意来源（Apple 健康 / 华为 / 小米 / 三星 / Garmin / Zepp 导出 CSV·JSON，
+           或自建脚本、快捷指令、Tasker、Node-RED 直接 POST）
+        │  先由外部脚本清洗时区/单位/来源/睡眠阶段/锻炼字段
+        │  POST /api/ha_data_store/ph/ingest/{token}?key=<全局 API Key>
+        │
+        │  或：HA 实体（sensor / input_number 等）
+        │  HealthSourceManager：实体变化 / 间隔轮询 × 实体值 / 差值
+        ▼
+ph_samples（原始样本：点与区间共用一张表）
+        ├─→ ph_daily（日汇总）──→ sensor.health_<key> 的 7 天属性快照
+        ├─→ ph_workouts（锻炼，起点/终点各一套位置）
+        └─→ 一生足迹回填 lon/lat/province/city/district
+```
+
+- **后端不做清洗**：时区、单位、来源、睡眠阶段、百分比、锻炼字段拆分全部由外部脚本完成，进来什么存什么；平台差异（HealthKit 的 `HKQuantityTypeIdentifier…`、华为的 `步数(步)`、Garmin 的 `totalSteps`）都在这一层映射成统一的 `metric`；
+- **任何能发 HTTP 的客户端都能接**：iOS 快捷指令、Android 的 Tasker / MacroDroid / Termux、Node-RED、Python 脚本、NAS 定时任务都走同一个地址；
+- **原始样本永久保留**，不设保留天数（8 年约 109 万条样本、日汇总 2.5 万行，查询只扫日汇总或按索引取区间）；
+- 每人独立上报地址；token 只决定归属，**写权限靠全局 API Key**，因此地址泄露也无法写库。
+
+#### 29.2 表结构
+
+| 表 | 作用 | 关键字段 |
+|---|---|---|
+| `ph_users` | 用户 | `person_key`（唯一，建后不可改）/ `name` / `gender` / `lifestage` / **`birth_date`（必填）** / `token`（上报地址）/ `auto_geo` / `enabled` / `color` / `remark` / `last_post_at` / `last_post_ip` |
+| `ph_metrics` | 指标字典 | `metric_key` / `title` / `category` / `unit` / `agg`（sum·avg·min·max·count·first·last·duration·bool_sum）/ `agg_policy`（sum·max_source·priority·avg·last·merge）/ `day_rule` / `loc_rule` / `source_priority` / `aliases` / `card_enabled` / `sort_order` / **`derived` / `derived_formula`** |
+| `ph_samples` | 原始样本 | `metric_key` / `start_ts` / `end_ts` / `duration_sec` / `date` / `time_str` / `value_num` / `value_text` / `unit` / `source_key` / `via_post` / `external_id` / `meta` / **`age_months` / `ref_status` / `ref_ver` / `ref_checked_at`** + 位置列。**`start_ts`/`end_ts` 是「字面墙钟当 UTC」的数值编码**（反解出来等于 `date`+`time_str`），库里不存任何时区偏移；`source_name` / `product_type` / `timezone` / `is_user_entered` / `batch_id` / `loc_ts` / `loc_gap_sec` / `loc_updated_at` / `created_at` / `updated_at` 已删除 |
+| `ph_daily` | 日汇总 | `n` / `v_sum`（策略值）/ `v_sum_all`（全源相加）/ `v_max_src` / `v_avg` / `v_min` / `v_max` / `v_first` / `v_last` / `extra` / `covered_sec` / `src_json` / `policy` / `flags` / **`ref_status` / `ref_ver` / `ref_checked_at`（按天判定指标的状态）** |
+| `ph_workouts` | 锻炼 | `activity_type` / `start_ts` / `end_ts` / `duration_sec` / `energy_kcal` / `distance_m` / `avg_mets` / `indoor` + `start_*` / `end_*` 两套位置 |
+| `ph_metric_refs` | 正常范围阈值 | `metric_key` / `gender` / `lifestage` / `age_min` / `age_max` / `ref_kind`（range·min·max·bmi·空=不判定）/ `ref_low` / `ref_high` / `warn_low` / `warn_high` / `ref_scope` / `ref_note` |
+| `ph_sources` | 实体数据源 | `person_key` / `metric_key` / `entity_id` / `collect_mode`（change·interval）/ `interval_sec` / `value_mode`（absolute·delta）/ `enabled` / `last_value` / `last_ts` / `last_poll_at` / `last_error` |
+
+- 唯一键：`ph_samples(person_key, metric_key, source_key, start_ts, end_ts)`、`ph_daily(person_key, metric_key, date)`、`ph_metric_refs(metric_key, gender, lifestage, age_min, age_max)`、`ph_sources(person_key, metric_key)`；
+- `age_months` 在入库时按「样本 `date` − 用户 `birth_date`」计算；`ref_status` 由年龄命中的 `ph_metric_refs` 计算；
+- 阈值表 `ph_metric_refs` 中 `age_min <= age_years < age_max`，0–121 表示全年龄；`ref_kind` 为空表示该年龄不判定（儿童 BMI/体重当前如此，等生长百分位）；
+- 点与区间共用一张表：点数据 `end_ts = start_ts`、`duration_sec = 0`；区间跨天按重叠秒数分摊到各天；
+- 位置列：`lon` / `lat` / `province` / `city` / `district` / `coord_source` / `loc_status`（空 = 未处理，`ok` = 已定位，`no_footprint` = 当天无足迹；另预留 `too_far` / `error`）/ `loc_kind`（`interp`·`hold_static`·`hold_last`·`prev_day`·`first_day`）/ `loc_ts` / `loc_gap_sec` / `loc_updated_at`；
+- 索引 `ix_ph_samples_*` 按 `(person_key, date)`、`(person_key, metric_key, start_ts)` 等建立，日汇总与查询都不扫全表。
+- **存储瘦身（v6.6.1）**：删掉 `source_name`（恒等于 `source_key`）、`product_type` / `timezone` / `is_user_entered`（从未有值）、`batch_id`（只写不读）、`loc_ts` / `loc_gap_sec` / `loc_updated_at`（可推导或从未使用）、`created_at` / `updated_at`（无读取）以及 `tz_offset`；同时删除 `ix_ph_samples_batch` 与 `ix_ph_samples_external`（`external_id` 当前全空）。上报响应里仍会返回 `batch_id`，只是不再落库。
+
+#### 29.3 创建用户（拿到上报地址）
+
+「系统配置 → ❤️ 个人健康 → 用户」新建，或直接调接口（**所有调用都需 `?key=`**；管理页会自动带上）：
+
+```http
+POST /api/ha_data_store/ph/users
+{"person_key":"pobaby","name":"宝宝","birth_date":"2015-06-15",
+ "gender":"boy","lifestage":"child","auto_geo":true,"enabled":true}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `person_key` | 小写字母/数字/下划线，**建后不可改**，查询参数 `person` 用它 |
+| `name` | 显示名（可中文），实体名与上报返回里用它 |
+| **`birth_date`** | **必填**，`YYYY-MM-DD`；用于按样本日期反推年龄、匹配年龄段阈值。老用户为空时需编辑补全 |
+| `gender` | `boy` / `girl`，空 = 通用阈值；影响儿童血压、腰围等性别差异 |
+| `lifestage` | `child` / `adult` / `elder`，空 = 通用；有生日时年龄段优先，此字段只作无生日老用户兜底 |
+| `auto_geo` | 上报后自动补当天坐标（默认开） |
+| `enabled` | 停用后上报 403、实体移除（样本保留） |
+| `color` / `remark` | 仅展示 |
+
+新建后返回 `user.token`，上报地址：
+
+```
+http://<HA 地址>/api/ha_data_store/ph/ingest/<token>?key=<全局 API Key>
+```
+
+- `/ph/post/<token>` 是同一入口的备用路径，两者完全等价；
+- 地址泄露或想换：`POST /ph/users/token {"person":"pobaby"}`，旧地址立刻失效；
+- 只有**创建过用户**之后该地址才有效，token 不存在返回 404。
+
+#### 29.4 上报格式
+
+```http
+POST /api/ha_data_store/ph/ingest/<token>?key=<API Key>
+Content-Type: application/json
+```
+
+单条对象、数组、或 `{"source":"…","samples":[…],"workouts":[…]}` 三种都接受：
+
+```json
+{
+  "source": "iphone15pro",
+  "samples": [
+    {"metric": "steps", "start": "2026-12-08 16:00:33", "end": "2026-12-08 16:01:29", "value": 80, "unit": "count"},
+    {"metric": "heart_rate", "start": "2026-12-08T08:12:00+08:00", "value": 62},
+    {"metric": "sleep", "start": "2026-12-07 23:40:00", "end": "2026-12-08 07:20:00", "value": "in_bed", "duration": 27600}
+  ],
+  "workouts": [
+    {"type": "Running", "start": "2026-12-08 07:00:00", "end": "2026-12-08 07:32:00",
+     "energy_kcal": 310, "distance_m": 5200, "mets": 9.1, "indoor": false}
+  ]
+}
+```
+
+样本字段：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `metric` | 是 | 指标 key（`steps`）或标题/别名（`步数`）；**不认识的指标自动注册**并出现在 `auto_metrics` |
+| `start` | 是（或用 `date`+`time`） | **时间点**。别名：`ts` / `start_ts` / `timestamp` / `datetime` / `at` / `time_point`；也可用 `date` + `time` 分开给（见 29.4.1）。支持 `2026-12-08`、`2026-12-08 16:00`、`2026-12-08 16:00:00`、带偏移 `+08:00`、10/13 位 epoch；**都只取字面墙钟入库，时区偏移不落库、不做换算** |
+| `date` / `time` | 与 `start` 二选一 | 只有 `date` = 当天 `00:00:00`；`date` + `time`（如 `16:00`）会拼成时间点，适合快捷指令日期、时间分两个字段 |
+| `end` | 否 | 区间结束；不传 = 点数据（`end = start`） |
+| `duration` | 否 | 只有 `end` 缺失时才生效（秒） |
+| `value` | 否 | 数字入 `value_num`，字符串入 `value_text`（睡眠阶段用 `in_bed`/`asleep`/`core`/`deep`/`rem`/`awake`） |
+| `unit` | 否 | 必须与指标字典一致，否则整条 `ignored`（`unit_mismatch`） |
+| `source` | 否 | 来源标识（默认取批量 `source`，再默认 `shortcut`）；同指标同天的多来源按 `agg_policy` 合并 |
+| `external_id` / `uuid` / `sample_id` | 否 | 客户端样本 ID（iOS 为 HealthKit UUID，其他平台可填自己的记录 ID）；给了就按它做精确去重，重复上传永远覆盖同一行 |
+| `post` / `via_post` | 否 | 客户端标记「这是实时上报」，存进 `via_post`（=1）；不带则 NULL，代表历史导入。更新时不会被清除 |
+| `product_type` / `timezone` / `is_user_entered` / `meta` | 否 | 原样保存，便于追溯设备与原始字段 |
+
+锻炼字段：`type`（或 `activity_type` / `activity`）/ `start` / `end` / `energy_kcal` / `distance_m` / `mets`（或 `avg_mets`）/ `indoor` / `source`。
+
+返回：
+
+```json
+{"success": true, "person": "宝宝", "batch_id": "a1b2c3d4e5f6",
+ "received": 3, "inserted": 2, "updated": 1, "ignored": 0, "deduped": 0,
+ "ignored_details": [], "auto_metrics": [],
+ "workouts_inserted": 1, "workouts_updated": 0, "workouts_ignored": 0,
+ "dates_recomputed": ["2026-12-08"], "rebuild_error": ""}
+```
+
+**去重规则**（重复的计入 `deduped`，不会报错）：
+
+1. 有 `external_id` → 按 `(person, metric, external_id)` 找旧行；
+2. 否则按 `(person, metric, source_key, start_ts)` 找；
+3. 找到后：**较短的新区间不收缩已有区间**（跳过）；`end`/值/单位完全没变也跳过；
+4. 区间变长或值变化 → 更新**同一行**（所以「今日步数」反复上传只有一行）；
+5. 重算日汇总前再按 `(source, start)` 做一次防御性去重。
+
+`?defer_rollup=1`：只写原始样本、不重算日汇总（批量导入时先全量导入，最后统一 `POST /ph/rebuild` 快得多）。
+
+**派生指标**：`bmi` / `pulse_pressure` / `waist_hip_ratio` 不允许上报（`derived_metric`），查询时按最新原始值计算；`age_months` 与 `ref_status` 由后端在入库时计算，不需要客户端传。
+
+##### 29.4.1 只有「时间点 + 值」怎么传（没有 start / end）
+
+快捷指令、Tasker、脚本常常只拿得到「某一刻 + 一个数」（例如「现在的步数」、一次心率），没有区间。**这种情况只传时间点即可，`end` 不用传**——后端按「点样本」存：`end_ts = start_ts`、`duration_sec = 0`。
+
+时间点的字段名任选其一：`start`、`ts`、`start_ts`、`timestamp`、`datetime`、`at`、`time_point`；也支持 `date` + `time` 分开给。
+
+下面几种写法都落到 `2026-12-08 16:00:00`（epoch 按 **UTC 墙钟**解读，所以要传 16:00Z 对应的 `1796745600`）：
+
+| 写法 | JSON 片段 | 说明 |
+|---|---|---|
+| `start` | `"start":"2026-12-08 16:00:00"` | 最直观，推荐 |
+| `at` | `"at":"2026-12-08T16:00:00+08:00"` | 带偏移也只看字面墙钟，存进去还是 `16:00` |
+| `date` + `time` | `"date":"2026-12-08","time":"16:00"` | 快捷指令把日期、时间拆成两个变量时直接用 |
+| `timestamp` | `"timestamp":1796745600` | 10 位秒 / 13 位毫秒都认；按 UTC 墙钟 → `16:00:00` |
+| `ts`（字符串） | `"ts":"1796745600"` | 有些客户端会把数字变成字符串 |
+
+一次传多条（点样本 + 只看日期 + epoch）的完整例子：
+
+```http
+POST /api/ha_data_store/ph/ingest/<token>?key=<API Key>
+Content-Type: application/json
+```
+
+```json
+{"source":"shortcut","samples":[
+  {"metric":"steps","date":"2026-12-08","time":"16:00","value":2195},
+  {"metric":"heart_rate","timestamp":1796716800,"value":62},
+  {"metric":"weight","date":"2026-12-08","value":65.2}
+]}
+```
+
+```json
+{"success":true,"received":3,"inserted":3,"updated":0,"ignored":0,"deduped":0,
+ "dates_recomputed":["2026-12-08"]}
+```
+
+规则：
+
+- **不做任何时区换算**：你传 `2026-12-08 06:53:52`，库里就是 `date=2026-12-08`、`time_str=06:53:52`，查询返回的 `start` 也是这个字面值；`start_ts` 只是同一个墙钟的数值编码（反解等于 `date`+`time_str`），用于排序/去重；
+- **带偏移的字符串也只看字面**：`2026-12-08T06:53:52+08:00` 存进去还是 `06:53:52`，偏移不落库——要换时区请在**上传前**自己算好；
+- **`end` 省略 = 点样本**，查询、日汇总、实体照常工作；
+- `time` 只给 `16:00` 时**必须同时给 `date`**；单独给 `time` 会判 `bad_time`；
+- 只给 `date` = 当天 `00:00:00`（适合体重、体脂这类只关心哪天的数据）；
+- **epoch 按 UTC 墙钟解读**：`1796716800` = `2026-12-08 08:00:00`。想存北京时间 16:00，要么用字符串，要么传 `1796745600`；`tz_offset` 字段已废弃，传了也会被忽略；
+- 同一条 `samples` 里可以混用不同写法：同一时刻的 `"2026-12-08 06:53:52"`、`"2026-12-08T06:53:52+08:00"`、`1796712832` 会得到**同一个 `start_ts`**，正常去重成一行。
+
+> ⚠️ **「当天累计值」不要每次换新时间点**
+>
+> - 去重键是 `(人, 指标, 来源, 开始时间)`：**同一时间点重传会覆盖同一行**，不会越传越多；
+> - 但**不同时间点**是不同的点样本，而日汇总对**同一来源**是**相加**的（`max_source` 只在多个来源之间取最大）。所以「今日步数 1000 → 1500 → 2000」若各用一个新时间点上传，当天会记成 **4500**；
+> - 正确做法二选一：① 累计值固定用当天同一个时间点（如 `23:59:00`），每次上传覆盖同一行；② 或上传**增量**（每段新增的步数），时间点用该段起始/结束时刻。
+
+#### 29.5 日汇总口径
+
+| 项 | 规则 |
+|---|---|
+| **按天归属** | `day_rule=start`（默认，按开始时间）或 `end`（按结束时间，睡眠用） |
+| **区间分摊** | 跨天按各天重叠秒数比例分摊，入睡跨午夜也能正确落到两天 |
+| **多来源合并** | 先按**来源**汇总（同一来源当天的多条点样本**相加**），再在来源之间按策略取：`sum` 全加；`max_source` 取最大的那个来源（默认，避免手机+手表重复计步）；`priority` 按 `source_priority` 顺序取；`avg` 取平均；`merge` / `last` 用于睡眠、体重 |
+| **睡眠** | 只累加 `asleep/core/deep/rem` 的分钟，`in_bed/awake` 记 0；没有阶段文本、只带数值的样本（单段睡眠）按 `asleep` 计；`extra` 另存 `in_bed_min/core_min/deep_min/rem_min/awake_min` |
+| **`v_sum` vs `v_sum_all`** | `v_sum` = 按策略选出的值（卡片与统计都用它）；`v_sum_all` = 全来源相加，用于核对重复计数 |
+| **重算** | 上报自动重算受影响日期；也可 `POST /ph/rebuild {"person":"pobaby","start":"2025-01-01","end":"2025-12-31"}` 按区间重建 |
+
+**正常范围状态与年龄维护（v7.19+）**
+
+- 入库时按 `birth_date` + 样本日期计算 `age_months`，再从 `ph_metric_refs` 按「性别 + 年龄段 → 阶段 → 全年龄」选阈值，写入 `ref_status` / `ref_ver` / `ref_checked_at`；
+- **口径分两种**（看阈值的 `ref_scope`）：
+  - `sample`：心率、血压、体重、血氧等点测量，按**每个样本**判定，状态写 `ph_samples`；
+  - `per_day`：步数、锻炼分钟、站立、活动能量、饮水、睡眠、咖啡因、纤维、钠等**按天累计**指标，单个样本只是当天的增量/片段，**不判定**，状态写在 **`ph_daily`**（`v_sum` = 按策略选出的当天合计）；
+  - 好处：一天走 3000 步不会再被拆成几十条「偏低」；「零散 4 步」「192 步」这类增量样本不再出现在异常明细里；
+- 状态：`normal` / `high` / `low` / `borderline_high` / `borderline_low`；无阈值/儿童 BMI 等为 `''`（未判定）；
+- 改阈值或生日**不会自动重算**：管理页「数据维护」提供
+  - **年龄维护**：按生日 + 样本日期回填年龄并重算状态（同时重算日汇总状态）；
+  - **重算待更新**：只写 `ref_ver` 不一致的行；
+  - **只补空值**：只处理 `ref_status=''`；
+  - **全部重算**：逐行重算并强制写回（结果相同也写，`updated=total`、`skipped=0`）；
+- 升级后的第一次启动会自动给旧库 `ph_daily.ref_status` 补空值（只补空，不覆盖已有状态）；
+- 时间段可选；全量扫描 100 万行较慢，建议先用日期段。
+
+##### 29.5.1 从 HA 实体采集（数据源）
+
+除了外部 POST，也可以直接把 HA 实体接到某个指标；**这是“让健康数据自动来自 HA 实体”的入口**，不需要写快捷指令。
+
+**配置步骤**
+
+1. 系统配置 → ❤️ 个人健康 → 用户；
+2. 找到目标用户，点「数据源」（或行内展开）；
+3. 填：指标、实体 ID、采集方式、取值、间隔；
+4. 保存后立即按当前实体值采集一次，之后按配置持续采集。
+
+**字段**
+
+| 字段 | 说明 |
+|---|---|
+| `metric_key` | 目标指标，如 `steps` / `heart_rate` / `weight`；派生指标不能配 |
+| `entity_id` | HA 实体，如 `sensor.xxx` / `input_number.xxx`；实体状态必须是数字 |
+| `collect_mode` | `change` 实体变化 / `interval` 间隔轮询 |
+| `interval_sec` | 间隔模式秒数，最小 5，默认 300 |
+| `value_mode` | `absolute` 实体值 / `delta` 本次−上次 |
+| `enabled` | 停用后不再采集（历史样本保留） |
+
+**两种采集方式**
+
+| 方式 | 触发 | 同值处理 |
+|---|---|---|
+| `change` | 实体状态变化立即采集 | 同一来源近 24 小时同值跳过（避免状态抖动刷库） |
+| `interval` | 每 `interval_sec` 秒轮询一次 | **每次轮询都写一条**（同值也写），时间用轮询时刻 |
+
+**两种取值方式**
+
+| 取值 | 样本值 | 适用 |
+|---|---|---|
+| `absolute` | 实体当前值 | 心率、体重、体温、血氧等点值指标 |
+| `delta` | 本次实体值 − 上次实体值 | 步数、距离、活动能量、饮水等累计/增量指标 |
+
+- `last_value` 始终保存实体绝对值，不会因 `delta` 变成差值；
+- 首次采集没有上次值 → 按当前实体值作为第一条；
+- 计数器清零/回绕（本次 < 上次）→ 本次值当增量；
+- 间隔模式差值为 0 也会写一条 0，保证时间序列连续；日汇总不会重复累加。
+
+**示例**
+
+```http
+POST /api/ha_data_store/ph/sources
+{"id": 5, "person_key":"cs", "metric_key":"steps", "entity_id":"input_number.ce_shi_2",
+ "collect_mode":"interval", "interval_sec":60, "value_mode":"delta", "enabled":true}
+```
+
+`POST` 不带 `id` 为新增，带 `id` 为修改；同一用户同一指标只能一条（重复会 400）。
+`GET /ph/sources?person=cs` 查看状态：`last_value` / `last_ts` / `last_poll_at` / `last_error`；
+`DELETE /ph/sources?id=5` 删除（已采集样本保留）。
+
+**写入链路**
+
+实体 → `HealthSourceManager` → `ingest_batch` → `ph_samples`（自动算 `age_months` / `ref_status`、更新 `ph_daily`）→ 卡片/查询/实体快照。
+
+**注意**
+
+- 实体不可用、状态非数字、单位无法换算时只记 `last_error`，不写样本；
+- 间隔是 1 秒 tick 检查到期，实际触发可能在设定值 +1 秒左右；
+- 频率过高（如 5 秒）会产生大量样本，长期使用建议 ≥30 秒或改用 `change`；
+- 累加类指标务必用 `value_mode=delta`，否则每次轮询记录累计值会让日汇总重复累加。
+
+#### 29.6 内置指标
+
+内置 **49 个指标**（`ph_metrics.builtin=1`，字典可在「系统配置 → ❤️ 个人健康 → 指标」里改标题/单位/聚合/别名/卡片展示）。上报时 `metric` 可以写 key、标题或任一别名（大小写、空格不敏感）；**不在表里的指标会自动注册**，不会报错。
+
+- `agg`：单条样本的聚合方式（`sum` 累加 / `avg` 平均 / `last` 取最后 / `duration` 按时长 / `first` 取首个）；
+- `多源`：同一天有多个来源（手机+手表+第三方 App）时的合并策略，`max_source` = 取最大值防重复计步，`sum` = 全加，`avg` = 平均，`last` = 取最新来源，`merge` = 按阶段合并（睡眠）；
+- `卡片`：`card_enabled`，是否进入实体 7 天快照与卡片首页；常用指标默认开启，其余可在字典里打开。
+
+| `metric_key` | 名称 | 单位 | 类别 | `agg` | 多源 | 卡片 | 别名（上报时可用） |
+|---|---|---|---|---|---|---|---|
+| `steps` | 步数 | count | activity | sum | max_source | ✓ | 步数、步数计数、step_count、stepcount |
+| `distance` | 步行+跑步距离 | km | activity | sum | max_source | ✓ | 距离、步行距离、跑步距离、distance_walking_running |
+| `flights` | 爬楼层数 | count | activity | sum | max_source | ✓ | 爬楼、爬楼层数、flights_climbed |
+| `active_energy` | 活动能量 | kcal | activity | sum | sum | ✓ | 活动能量、活动热量、activeenergyburned |
+| `basal_energy` | 基础能量 | kcal | activity | sum | sum | ✓ | 基础能量、静息能量、basalenergyburned |
+| `exercise_minutes` | 锻炼分钟 | min | activity | sum | sum | ✓ | 锻炼分钟、锻炼时间、exercise、exercise_time |
+| `stand_minutes` | 站立分钟 | min | activity | sum | sum | ✓ | 站立分钟、站立时间、stand、stand_time |
+| `heart_rate` | 心率 | bpm | vitals | avg | avg | ✓ | 心率、heartrate |
+| `resting_hr` | 静息心率 | bpm | vitals | avg | avg | ✓ | 静息心率、resting_heart_rate |
+| `hrv` | 心率变异性 | ms | vitals | avg | avg | ✓ | 心率变异性、hrv_sdnn、sdnn |
+| `respiratory_rate` | 呼吸频率 | 次/分 | vitals | avg | avg | ✓ | 呼吸频率、呼吸率、respiratoryrate |
+| `sleep` | 睡眠 | min | sleep | duration | merge | ✓ | 睡眠、睡眠阶段、睡眠分析、sleep_stage、sleepanalysis |
+| `weight` | 体重 | kg | body | last | last | ✓ | 体重、body_mass、bodymass |
+| `body_fat` | 体脂率 | % | body | last | last | ✓ | 体脂率、体脂、body_fat_percentage、bodyfatpercentage |
+| `height` | 身高 | cm | body | last | last | ✓ | 身高 |
+| `bp_systolic` | 收缩压 | mmHg | body | last | last | ✓ | 收缩压、高压、systolic、blood_pressure_systolic |
+| `bp_diastolic` | 舒张压 | mmHg | body | last | last | ✓ | 舒张压、低压、diastolic、blood_pressure_diastolic |
+| `vo2max` | 最大摄氧量 | mL/min·kg | vitals | last | last | ✓ | 最大摄氧量、vo2_max |
+| `walking_speed` | 步行速度 | km/h | activity | avg | avg | — | 步行速度、walkingspeed |
+| `step_length` | 步长 | cm | activity | avg | avg | — | 步长、walking_step_length、steplength |
+| `double_support` | 双支撑占比 | % | activity | avg | avg | — | 双支撑、双支撑占比、walking_double_support |
+| `walking_asymmetry` | 步行不对称 | % | activity | avg | avg | — | 步行不对称、walkingasymmetry |
+| `walking_steadiness` | 步行稳定性 | % | activity | avg | avg | — | 步行稳定性、walkingsteadiness |
+| `walking_hr_avg` | 步行心率 | bpm | vitals | avg | avg | — | 步行心率、walkingheartrateaverage |
+| `lean_mass` | 去脂体重 | kg | body | last | last | — | 去脂体重、瘦体重、leanbodymass |
+| `mindful` | 正念 | min | lifestyle | duration | sum | — | 正念、正念分钟、mindful_session、mindfulsession |
+| `handwashing` | 洗手 | min | lifestyle | duration | sum | — | 洗手、handwashingevent |
+| `env_audio` | 环境音量 | dB | audio | avg | avg | — | 环境音量、environmental_audio_exposure |
+| `headphone_audio` | 耳机音量 | dB | audio | avg | avg | — | 耳机音量、headphone_audio_exposure |
+| `body_temperature` | 体温 | ℃ | vitals | avg | avg | ✓ | 体温、body_temperature、temperature、bodytemp |
+| `blood_oxygen` | 血氧 | % | vitals | avg | avg | ✓ | 血氧、血氧饱和度、blood_oxygen、spo2、oxygen_saturation |
+| `blood_glucose` | 空腹血糖 | mmol/L | vitals | avg | avg | ✓ | 血糖、空腹血糖、blood_glucose、glucose、fasting_glucose |
+| `blood_glucose_post` | 餐后2h血糖 | mmol/L | vitals | avg | avg | ✓ | 餐后血糖、餐后2h血糖、blood_glucose_post、postprandial_glucose |
+| `waist` | 腰围 | cm | body | last | last | ✓ | 腰围、waist、waist_circumference |
+| `hip` | 臀围 | cm | body | last | last | — | 臀围、hip、hip_circumference |
+| `bmi` | BMI | — | body | last | last | ✓ | bmi、体质指数、body_mass_index（派生，不可上报） |
+| `pulse_pressure` | 脉压 | mmHg | body | last | last | — | 脉压、pulse_pressure（派生，不可上报） |
+| `waist_hip_ratio` | 腰臀比 | — | body | last | last | — | 腰臀比、waist_hip_ratio、whr（派生，不可上报） |
+| `body_water` | 体水分 | % | body | last | last | — | 体水分、body_water、water_percentage |
+| `muscle_mass` | 肌肉量 | kg | body | last | last | — | 肌肉量、muscle_mass、skeletal_muscle_mass |
+| `bone_mass` | 骨量 | kg | body | last | last | — | 骨量、bone_mass |
+| `visceral_fat` | 内脏脂肪等级 | 级 | body | last | last | — | 内脏脂肪、内脏脂肪等级、visceral_fat、visceral_fat_level |
+| `dietary_water` | 饮水量 | ml | lifestyle | sum | sum | — | 饮水、饮水量、喝水、dietary_water、water_intake |
+| `caffeine` | 咖啡因 | mg | lifestyle | sum | sum | — | 咖啡因、caffeine |
+| `fiber` | 膳食纤维 | g | lifestyle | sum | sum | — | 膳食纤维、纤维、fiber、dietary_fiber |
+| `protein` | 蛋白质 | g | lifestyle | sum | sum | — | 蛋白质、protein、dietary_protein |
+| `carbohydrates` | 碳水 | g | lifestyle | sum | sum | — | 碳水、碳水化合物、carbohydrates、carbs |
+| `fat` | 脂肪 | g | lifestyle | sum | sum | — | 脂肪、fat、dietary_fat |
+| `sodium` | 钠 | mg | lifestyle | sum | sum | — | 钠、sodium、dietary_sodium |
+
+注意：
+
+- **单位必须与上表一致**（大小写和空格不敏感），否则整条样本 `ignored`，原因 `unit_mismatch`；不确定就干脆不传 `unit`，后端会补指标字典里的单位；
+- 睡眠是**区间样本**：一条记录一个阶段（`value` 填 `in_bed` / `asleep` / `core` / `deep` / `rem` / `awake`），跨午夜由系统按重叠秒数分摊；
+- 华为 / 小米等把「睡眠」导出成一整段（只有总时长）也能用：直接 `metric=sleep`、`value=<分钟数>`、`unit=min`，后端会按 `asleep` 计入，不要求阶段拆分；
+- **BMI / 脉压 / 腰臀比**是派生指标，不能上报；查询 `ph_latest` 时按最新原始值现算；
+- **儿童 BMI/体重**当前阈值表标记为「不判定」（需生长百分位），不会给出成人 BMI 的正常/异常结论。
+
+#### 29.7 查询
+
+统一入口（**所有调用都需 `?key=`**，管理页会自动带上；GET / POST 均可，POST 可把参数放 JSON body）：
+
+```http
+GET /api/ha_data_store/ph?type=ph_daily&person=pobaby&metric=steps&from=2026-12-01&to=2026-12-08&key=<API Key>
+```
+
+返回统一 `{"success": true, "type": "ph_daily", "data": {…}}`。
+
+| type | 主要参数 | 用途 |
+|---|---|---|
+| `ph_users` | — | 用户列表（不含 token） |
+| `ph_metrics` | `category?`、`enabled?` | 指标字典 |
+| `ph_overview` | `person?`、`days`、`to?` | 7 天紧凑快照（实体同口径）；`users[]` 含 `gender` / `lifestage` / **`birth_date`** |
+| `ph_daily` | `person`、`metric(s)?`、`from`、`to`、`days?`、`fill?` | 日序列（缺失日期可补 `null`/`0`） |
+| `ph_trend` | `person`、`metric(s)`、`bucket=year\|month\|day\|hour`、`from/to/days?`、`year?`、`month?`、`date?`、`agg?`、`fill?`、`limit?`、`province?`/`city?`/`district?` | **趋势下钻聚合**：年→月→日→时，只回少量桶点；可按地点过滤（睡眠除外） |
+| `ph_series` | `person`、`metric`、`from`、`to`、`bucket=auto\|day\|hour\|raw` | 时序；`raw` 返回逐条 start/end |
+| `ph_summary` | `person`、`metric(s)?`、`from`、`to`、`compare=prev\|yoy` | 区间统计 + 环比/同比 |
+| `ph_latest` | `person` | 各指标最新值 + 距今天数 + `status` / `stale` / `ref` / `age_months` |
+| `ph_audit` | `person`、`date` | 单日多来源核对（`src_json` / `v_sum` / `v_sum_all`） |
+| `ph_calendar` | `person`、`year`、`month?` | 日历热力 |
+| `ph_hourly` | `person`、`date` | 当天 0–23 时分布 |
+| `ph_weekday` | `person`、`metric(s)?`、`from`、`to` | 周几分布 |
+| `ph_query` | 见下 | **通用查询**：聚合 + 分组 + 筛选 |
+| `ph_records` / `ph_detail` | 见下 | **时段明细**（精确到秒） |
+| `ph_status` | `person` | 上报时间、样本数、各指标覆盖、坐标覆盖率 |
+| `ph_user_sources` | `person?` | 实体数据源列表（采集方式/间隔/取值模式/最后状态） |
+| `ph_metric_refs` | `metric?`、`person?` | 阈值矩阵；带 `person` 时返回按年龄解析后的 `effective` |
+| `ph_metric_ref` | `metric`、`person?` | 单指标阈值（等价于 `ph_metric_refs?metric=`） |
+| `ph_ref_check` | `person`、`metric?`、`from`、`to` | 历史状态检查：各状态计数、待更新数、最近异常 |
+| `ph_compare` | `person`、`metric`、`period=week\|month\|year` | 本期 vs 上期 |
+| `ph_rank` | `metric`、`from`、`to` | 多用户排行 |
+| `ph_sources` | `person`、`from`、`to` | 来源分布（核对重复来源） |
+| `ph_meta` | `person?` | 数据总量、时间跨度、指标数 |
+| `ph_periods` | `person`、`metric?` | 有数据的年/年月/年月日 |
+| `ph_geo_summary` | `person`、`metric?`、`from`、`to`、`level=province\|city\|district`、`bucket=total\|day\|month` | 按省/市/县汇总；`metric` 留空 = 按样本数统计。每行带 `lon/lat/days/samples/last_ts` |
+| `ph_geo_agg` | `person`、`metric(s)`/`categories`、`from/to/days`、`bucket=day\|week\|month\|year`、`group=region/date/weekday/metric`、`level`、`cities/provinces/districts`、`agg`、`order/limit/min_days`、`home/exclude_home/only_away` | **通用地理聚合**：多城市 × 日期/类型；行带 `sum/count/samples/avg/min/max/first/last` |
+| `ph_city_stats` | `person`、`metric(s)`、`from/to/days`、`level`、`cities`、`agg` | 城市×指标汇总（对比矩阵） |
+| `ph_city_series` | 同上 + `bucket` | 多城市时序（region+metric） |
+| `ph_city_rank` | 同上 + `order/limit` | 城市排行 |
+| `ph_city_matrix` | 同上 + `bucket` | 城市×日期矩阵（热力） |
+| `ph_city_hours` | `person`、`date`、`metric(s)`、`level`、`cities`、`agg` | 某天城市×0–23 时 |
+| `ph_trips` | `person`、`from/to/days`、`metric(s)`、`max_trips`、`merge_gap_hours`、`min_hours` | 行程 + 每趟指标 + `km` + `home_metrics` |
+| `ph_geo_points` | `person`、`from`、`to`、`limit` | 带 `lon/lat` 的样本点（地图/散点） |
+| `ph_city_timeline` | `person`、`from`、`to` | 城市时间线（连续同城合并） |
+| `ph_sleep` | `person`、`from`、`to` | 睡眠会话 + 各阶段分钟 |
+| `ph_workouts` | `person`、`from`、`to`、`type?` | 锻炼记录（含起终点省市区） |
+| `ph_ref_summary` | `person?`、`metric?`、`from/to/days` | 状态总汇总（正常/异常/未判定/异常率 + 按用户） |
+| `ph_ref_persons` | `metric?`、`from/to` | 按用户统计状态/异常率 |
+| `ph_ref_metrics` | `person?`、`metric?`、`from/to` | 按指标统计状态/异常率/待更新 |
+| `ph_ref_timeline` | `person?`、`metric?`、`bucket=day\|week\|month\|year`、`from/to` | 状态趋势 |
+| `ph_ref_series` | `person`、`metric`、`from/to`、`limit/offset` | 单指标状态序列；`per_day` 指标返回每天合计（`daily=true`、`time` 为空） |
+| `ph_ref_abnormal` | `person?`、`metric?`、`status`、`from/to`、`limit/offset` | 异常明细；`status=abnormal` 等价于排除正常/未判定；`per_day` 指标一行 = 一天（`scope=day`、`value` 为日合计），点测量指标仍按样本 |
+| `ph_ref_latest` | `person`、`abnormal_only?`、`status?` | 各指标最新状态，可只看异常 |
+| `ph_ref_coverage` | `person?`、`metric?`、`from/to` | 已判/未判/待更新/年龄缺失覆盖率 |
+| `ph_ref_rank` | `person?`、`metric?`、`from/to`、`min_total/limit` | 指标异常率排行 |
+| `ph_ref_source` | `person?`、`metric?`、`from/to` | 按来源统计状态分布 |
+| `ph_ref_hour` | `person?`、`metric?`、`from/to` | 按小时统计状态分布 |
+| `ph_ref_streaks` | `person?`、`metric?`、`from/to`、`limit` | 连续异常天数排行 |
+| `ph_workout_stats` | `person`、`from/to`、`type?` | 运动类型/次数/总时长/能量/距离汇总 |
+
+**健康维护接口（非查询类型）**
+
+| 方法/路径 | 用途 |
+|---|---|
+| `GET/POST/DELETE /ph/users` | 用户增删改（`birth_date` 必填）、token 查看 |
+| `POST /ph/users/token` | 重置某用户上报地址 |
+| `GET/POST/DELETE /ph/sources` | 实体数据源列表/新增/修改（带 `id`）/删除 |
+| `GET/POST /ph/metrics`、`POST /ph/metrics/create`、`DELETE /ph/metrics?metric=` | 指标字典增删改（有样本的指标只停用） |
+| `GET/POST /ph/metrics/refs` | 读取/整体替换某指标的年龄段阈值矩阵 |
+| `POST /ph/ref_rebuild`、`GET /ph/ref_rebuild` | 启动状态/年龄重算并查询进度（`refresh_age=true` = 年龄维护） |
+| `POST /ph/rebuild`、`POST /ph/dedupe` | 重建日汇总、清理重复样本 |
+
+**状态（`ref_status`）查询族（v7.19+）**
+
+所有 `ph_ref_*` 都是只读查询，统一支持 `person`（部分类型可空 = 全部用户）、`metric`、`from`/`to`/`days`；返回里的状态值为 `normal` / `high` / `low` / `borderline_high` / `borderline_low` / `unchecked`（空字符串在聚合中显示为 `unchecked`）。
+
+```bash
+# 某用户最近 30 天状态汇总
+GET /ph?type=ph_ref_summary&person=cm&days=30
+# 所有用户异常率
+GET /ph?type=ph_ref_persons&days=30
+# 步数最近 30 天按日状态趋势
+GET /ph?type=ph_ref_timeline&person=cm&metric=steps&days=30&bucket=day
+# 步数样本级状态序列
+GET /ph?type=ph_ref_series&person=cm&metric=steps&days=30&limit=500
+# 只看高危/偏低异常
+GET /ph?type=ph_ref_abnormal&person=cm&status=high,low&days=30
+# 最新状态只看异常
+GET /ph?type=ph_ref_latest&person=cm&abnormal_only=1
+# 状态覆盖率（已判/未判/待更新）
+GET /ph?type=ph_ref_coverage&person=cm&days=30
+# 连续异常
+GET /ph?type=ph_ref_streaks&person=cm&days=90
+```
+
+**地理聚合族（v6.7.0）的公共口径**
+
+- 每天归到**当天停留最长**的城市（`day_rule=longest|last|first`），从 `ph_city_timeline` 的时间线推导；
+- 指标取当天的 `ph_daily`；`count`=有值天数、`samples`=原始样本数、`avg/sum/min/max/first/last` 全给；
+- 多城市用 `cities=西安市,青岛市`；省/县用 `provinces`/`districts`；`level` 决定分组粒度；
+- 睡眠 0（只有卧床、没有阶段）默认不计；`sleep_zero=include` 可放开；
+- `ph_trips` 的 `home` 默认样本最多城市，`km` 用 `data/china_city.json` 城市中心算。
+
+**「最新 N 天」：所有带 `from`/`to` 的查询都支持 `days=N`**
+
+不传 `from` 时，`days=N` 自动取截至 `to`（默认今天）的**最近 N 天**；显式 `from` 优先，
+原有 `from/to` 调用完全不受影响。返回里的 `from`/`to` 是解析后的真实区间，便于核对。
+URL 不带日期 ⇒ 可以固定写进 REST 传感器 / 自动化，每天自动滚动：
+
+```bash
+# 最近 30 天，步数 + 心率 + 睡眠 的按日矩阵（ph_daily 的 series 结构）
+GET /ph?type=ph_daily&metrics=steps,heart_rate,sleep&days=30
+
+# 最近 7 天，步数按日聚合（扁平 rows，适合排行/筛选）
+GET /ph?type=ph_query&metrics=steps&days=7&group=day&agg=sum
+
+# 最近 14 天的原始明细（精确到秒）
+GET /ph?type=ph_records&metrics=heart_rate&days=14
+```
+
+适用类型：`ph_daily`、`ph_trend`、`ph_series`、`ph_summary`、`ph_weekday`、`ph_rank`、`ph_sources`、
+`ph_query`、`ph_records`、`ph_sleep`、`ph_workouts`、`ph_geo_summary`、`ph_geo_points`、
+`ph_city_timeline`。`ph_overview` 的 `days` 本来就是快照天数，语义不变。
+
+**趋势下钻 `ph_trend`（v6.6.8）**
+
+把 `ph_daily`（小时桶用 `ph_samples`）按桶聚合成少量点，专供趋势图「全部年份 → 年 → 月 → 日 → 时」下钻；
+**不返回原始行**，十年数据也只回几十个桶点。
+
+| 参数 | 取值 | 说明 |
+|---|---|---|
+| `person` | — | 只有一个用户时可省略 |
+| `metric` / `metrics` | `weight` / `bp_systolic,bp_diastolic` | 逗号分隔多个；每个指标按自己的 agg |
+| `bucket` | `year`（默认）/`month`/`day`/`hour` | 桶粒度 |
+| `from` / `to` | 日期 | 优先于 `year/month/date`；也支持 `days=N` |
+| `year` / `month` / `date` | `2026` / `5` / `2026-05-04` | 下钻定位；`hour` 用 `date` |
+| `agg` | `sum/avg/min/max/count/first/last` | 覆盖指标自身口径；默认：sum→求和，duration→平均每晚，last→年末/月末值，其余平均 |
+| `fill` | `0/1` | 1 = 补齐空桶为 `null`，年/月/日/时连续 |
+| `limit` | 2000 | 最大点数，超出保留最近部分 |
+| `province` / `city` / `district` | `陕西省` / `西安市` / `未央区` | **按地点过滤**：只统计有坐标（`loc_status=ok`）的样本；睡眠暂不支持 |
+
+返回：
+
+```json
+{"person":"cm","bucket":"year","agg":"auto","from":"2016-01-01","to":"2026-12-31",
+ "series":[{"metric":"weight","title":"体重","unit":"kg","decimals":1,"agg":"avg",
+            "points":[{"key":"2016","label":"2016","value":3.55,"sum":7.1,"avg":3.55,
+                       "min":3.5,"max":3.6,"n":2,"days":2,"first":"2016-10-21","last":"2016-10-22"}]}]}
+```
+
+`key` 就是下一级下钻参数：年 `"2026"`、月 `"2026-05"`、日 `"2026-05-04"`、时 `"2026-05-04 14"`。
+
+```bash
+# 全部年份（体重年平均；fill=1 补齐 2017-2019 空年）
+GET /ph?type=ph_trend&person=cm&metrics=weight&bucket=year&agg=avg&fill=1
+# 2026 年按月
+GET /ph?type=ph_trend&person=cm&metrics=weight&agg=avg&year=2026&bucket=month&fill=1
+# 2026-05 按日
+GET /ph?type=ph_trend&person=cm&metrics=weight&agg=avg&year=2026&month=5&bucket=day&fill=1
+# 2026-05-04 按小时（步数）
+GET /ph?type=ph_trend&person=cm&metrics=steps&agg=sum&date=2026-05-04&bucket=hour&fill=1
+# 只看西安市的步数（有坐标样本）
+GET /ph?type=ph_trend&person=pobaby&metrics=steps&bucket=year&agg=sum&city=西安市
+# 城市分布（metric 留空 = 样本数 + 经纬度，供地图）
+GET /ph?type=ph_geo_summary&person=pobaby&level=city&days=90
+```
+
+**通用查询 `ph_query`**
+
+| 参数 | 取值 | 说明 |
+|---|---|---|
+| `person` | — | 只有一个用户时可省略 |
+| `metric` / `metrics` | `steps,heart_rate` | 逗号分隔多个；留空 = 全部启用指标 |
+| `from` / `to` | `2026-12-01` 或 `2026-12-01 08:00:00` | 时间段，可精确到秒 |
+| `days` | 数字 | 只在没给 `from` 时生效：最近 N 天（截至 `to`，默认今天），固定 URL 用 |
+| `agg` | `sum`（默认）`avg` `min` `max` `count` `first` `last` | 聚合方式 |
+| `group` | `day`（默认）`week` `month` `year` `weekday` `hour` `metric` `source` `province` `city` `district` `none` | 分组维度 |
+| `source` | 来源标识 | 只看某个来源 |
+| `loc` | `ok` / `missing` / `none` / `no_footprint` | 位置筛选（已定位 / 未定位 / 无坐标 / 无足迹） |
+| `min_value` / `max_value` | 数字 | 单条样本数值范围 |
+| `category` | `activity` / `vitals` / `body` / `sleep` / `lifestyle` / `audio` | 按指标类别收窄 |
+| `dedupe` | `1`（默认）/ `0` | `1` = 同天同分组多来源只取一个（与 `ph_daily.v_sum` 同口径）；`0` = 全来源累加 |
+| `order` | `value_desc` / `value_asc` / `desc` / `asc` | 默认按时间正序 |
+| `limit` / `offset` | 数字 | 默认 1000 / 0 |
+
+```bash
+# 2025 年每个城市走了多少步（同天多来源只算一个）
+GET /ph?type=ph_query&metric=steps&from=2025-01-01&to=2025-12-31&group=city&agg=sum&order=value_desc
+
+# 2026-12-08 每小时步数
+GET /ph?type=ph_query&metric=steps&from=2026-12-08&to=2026-12-08&group=hour&agg=sum
+
+# 2025 年周几平均步数
+GET /ph?type=ph_query&metric=steps&from=2025-01-01&to=2025-12-31&group=weekday&agg=avg
+
+# 2026-12 合计（只给一行）
+GET /ph?type=ph_query&metric=steps&from=2026-12-01&to=2026-12-31&group=none&agg=sum
+```
+
+返回 `rows` 每行：`{metric, title, unit, key, value, n, periods}`（`key` 是分组值，如日期/城市/小时；`n` 是原始样本数，`periods` 是参与聚合的天数）。
+
+**时段明细 `ph_records`（别名 `ph_detail`）**
+
+| 参数 | 说明 |
+|---|---|
+| `person` / `metric(s)` | 同上 |
+| `from` / `to` | **可精确到秒**：`2026-12-08 16:00:00`；只给日期按整天 |
+| `source` | 只看某来源 |
+| `loc` | `ok` / `missing` / `none` / `no_footprint` |
+| `min_value` / `max_value` | 单条样本数值范围 |
+| `order` | `desc`（默认）/ `asc` |
+| `limit` / `offset` | 默认 200，单页最多 5000 |
+
+```bash
+# 某天 16:00~17:00 的逐条步数（含起止时间、来源、位置）
+GET /ph?type=ph_detail&metric=steps&from=2026-12-08 16:00&to=2026-12-08 17:00&loc=ok&order=asc
+```
+
+返回 `{from,to,total,limit,offset,stats:{sum,avg,min,max},rows:[…]}`，每行含 `start` / `end`（可读时间）、`start_ts` / `end_ts`（机器时间）、`duration_sec`、`value`、`unit`、`source`、`province/city/district`、`lon/lat`、`loc_status`。
+
+**时间参数约定**（所有查询通用）：
+
+- `from`/`to` 既接受 `2026-12-08`（按整天），也接受 `2026-12-08 16:00`、`2026-12-08T16:00:00`（精确到秒）；
+- **时间段按字面时间比较，不做时区换算**：库里存的是 `date` + `time_str`，`from=06:00&to=07:00` 命中的就是「库里时间为 06:00~07:00」的样本，与上传时写的字面值一致；
+- 所有返回样本的查询都输出可读时间（`start` / `end` / `at`，形如 `2026-12-08 16:01:32`），`start_ts` / `end_ts` 仅供机器排序/去重；
+- 管理页「API 工具 → 查询类型 → ❤️ 个人健康」会按类型列出全部参数，`ph_query` / `ph_records` 用日期时间选择器。
+
+#### 29.8 实体
+
+设备「个人健康」（identifier `ha_data_store / personal_health`），每个启用用户一个 `sensor.health_<person_key>`：
+
+- `state` = 最近一条样本的时间（`device_class: timestamp`）；
+- 属性：`range`（最近 7 天日期）、`values`（每指标每天一个值）、`metrics`（标题/单位/聚合）、`latest`（各指标最新值 + 时间）、`location`（最新位置，含省市区与经纬度）、`cities_7d`、`counts`；其中 `range` / `values` / `metrics` / `latest` / `location` / `cities_7d` 标记为**不写 recorder**，避免撑大数据库；
+- 上报后立即刷新（dispatcher），另有 5 分钟兜底刷新；删除或停用用户会移除实体，用户为 0 时连设备一起移除。
+- 卡片：用户切换标签显示年龄（按 `birth_date` 计算），hero 右上角显示年龄徽标；点击异常条 chip 或状态胶囊会弹窗列出该用户最近 30 天异常值与正常范围（数据来自 `ph_ref_abnormal`）：弹窗按**异常指标分选项卡**（血压收缩/舒张合并为「血压」），步数/锻炼/饮水等按天指标显示**当天合计**（今天标「今日累计」），点遮罩关闭。
+
+#### 29.9 坐标回填（一生足迹）
+
+- **自动**：`auto_geo=1` 时，上报后对本次涉及的日期后台回填，不阻塞上报；
+- **手动**：「一生足迹 → 维护 → 📍 回填坐标」，目标选「仅健康」或「通讯 + 账单 + 健康」，模式 `missing` 只补没补过的；
+- 复用足迹的 9 种定位情况（当天插值 / 静止保持 / 最后一点 / 跨天沿用 / 首日兜底 …），按指标 `loc_rule` 取区间参考时刻（`start` / `mid` / `end`，睡眠用 `mid`）；
+- 足迹匹配**不区分 user**（谁的足迹都能用来定位），写入 `lon/lat/province/city/district/coord_source/loc_kind/loc_ts`；
+- 已有非空省市县不覆盖；没有足迹的日期记 `loc_status=no_footprint`，下次 `mode=missing` 不会重复扫；
+- 足迹历史只覆盖有记录的时段（本机为 2024-12-15 起），更早的健康样本保持 `no_footprint`。
+
+#### 29.10 管理页入口
+
+| 位置 | 功能 |
+|---|---|
+| 系统配置 → ❤️ 个人健康 | 用户增删改（出生日期必填）、上报地址、指标字典/阈值矩阵、数据源、数据维护（年龄维护/状态重算）、测试上报、清理重复样本 |
+| 系统监控 → ❤️ 个人健康 | 用户数 / 样本量 / 锻炼数 / 坐标覆盖率 / 各指标最新日期 |
+| API 工具 → 查询类型 → ❤️ 个人健康 | 49 种查询的地址生成器，参数可填可选，生成后可直接复制给卡片 |
+
+**安全与凭据（v7.19+）**
+
+- API Key 与管理密码均以哈希落库：API Key 为 `sha256:<hash>`，管理密码为 PBKDF2-SHA256；旧 Key / 旧密码启动时自动迁移且继续可用；
+- 管理页不再显示旧 Key 全文（只能看前缀），新建 Key 只显示一次；db_viewer 登录后使用一次性页面会话 Key，数据库同样只存哈希；
+- 默认管理密码仍是 `admin` 时，任何能访问 db_viewer 的局域网用户都可登录并拿到页面会话 Key，请立即在「API 工具 → 修改管理员密码」改强密码；
+- 健康上报必须同时具备全局 API Key + 用户 token；token 只负责归属，泄露 token 不能单独写库；
+- db_viewer 数据/改单元格接口已隐藏并拒绝对 `api_keys`、`api_settings` 等内部表操作；登录页 `error` 参数已转义，`hds_auth` 会话令牌改为随机 secret + 密码哈希派生；
+- 改管理密码会删除所有 `__db_viewer__` 页面会话 Key，HA 重启也会清理；旧页面/旧 cookie 随即失效；
+- 「数据库浏览 → 显示全部表」必须通过后端 `POST /admin/verify` 校验管理员密码（不再只弹系统 prompt）；删除/清空表、API Key 确认统一使用自定义密码弹窗，输入显示为星号。
+
+#### 29.11 常见问题
+
+- **上报 403**：没带 `key`、API Key 未启用/不匹配，或用户已停用；
+- **上报 404**：token 不存在（可能重置过地址）；
+- **上报 400 `unit_mismatch`**：`unit` 与指标字典不一致，去掉 `unit` 或改成字典里的单位；
+- **不是 iOS / 不是 Apple 健康怎么接**：只要能拿到「时间 + 指标 + 数值」，用任意脚本（Python / Node-RED / Tasker / 快捷指令 / NAS 定时任务）批量 `POST` 到同一个地址即可；`metric` 写表里的 key 或任一别名，没收录的指标会被自动注册，单位对不上就先不传 `unit`（后端按字典补）；
+- **数据没进日汇总**：用了 `?defer_rollup=1`，需要再 `POST /ph/rebuild`；
+- **步数比手机多**：同一天有多个来源（手机 + 手表 + 第三方 App），把该指标的 `agg_policy` 改成 `max_source`，或在 `source_priority` 里指定优先来源；
+- **想看某天某小时的原始数据**：用 `ph_detail`（或等价的 `ph_records`），`from`/`to` 写到秒，`limit` 默认 200、单页最多 5000；
+- **`birth_date` 必填**：老用户为空时管理页编辑补全；之后到「数据维护 → 年龄维护」回填历史样本年龄；
+- **`ref_status` 为空**：可能是指标没有阈值、儿童 BMI/体重当前不判定，或样本年龄缺失；步数/锻炼/饮水等 `per_day` 指标的样本状态**本来就为空**（状态在 `ph_daily`）；用 `ph_ref_coverage` 查已判/未判；
+- **改了阈值但状态没变**：先确认改的是命中的年龄段行（如 18–65），不是全年龄/旧阶段兜底；然后「重算待更新」；
+- **间隔采集不产生样本**：确认采集方式=间隔、取值模式；累加类指标（步数/距离/能量）建议「差值」，点值指标（心率/体重）可用「实体值」；
+- **旧 `health_records`**：两张表互不影响，旧表只留历史，后续可自行废弃。
+
+---
+
 ## API 接口文档
 
 所有 API 通过 `/api/ha_data_store/` 路径访问。外部访问需在 URL 或 Header 中携带 API Key。
+
+> **鉴权（v6.6.6 起，统一强制）**：除纯静态资源（`footprint/embed.js`、`footprint/geo`、
+> `ph/ui.js`）、db_viewer 页面本身与登录接口外，**所有接口都必须带有效 API Key**
+> （`?key=` 或 `Authorization: Bearer`）；缺 Key / Key 停用一律 403。
+> 「实体→网络」的 `push_data/{push_token}`、`push_control/{control_token}`、
+> `push_capabilities/{control_token}` 用路径里的随机 token 作密钥（不是匿名）。
+> db_viewer 登录后由服务端生成**一次性页面会话 Key**（数据库只存哈希，明文仅本次 HTML），
+> 页面内所有请求由全局 `fetch` 包装自动附加；外部长期使用请新建 Key。
+> `hds_auth` 登录会话只用于「密钥管理 / 改管理口令 / 日志」这类管理接口，
+> **不作为普通数据接口的通行证**。
+> **API Key 和管理密码都已哈希存储**：旧 Key/旧密码继续可用，但管理页无法再查看完整旧 Key，只能看前缀；新建 Key 只显示一次。
+> 默认管理密码仍是 `admin` 的实例请立即修改，否则局域网内可登录 db_viewer 获取页面会话 Key。
 
 ### 数据查询接口
 
@@ -3033,9 +3693,9 @@ POST   /api/ha_data_store/printer/configs/recollect?name=xxx   → 主动重采�
 
 **鉴权**
 
-- 带 `?key=<API Key>` 或 `Authorization` 头 → 走 API Key 校验，需开启「API 访问」开关；
-- 不带 → 只校验总开关，HA 同源前端（已登录）可直接调用；
-- **写操作**（POST / PUT / PATCH / DELETE）另需开启「数据库修改」开关。
+- **所有接口都必须带 `?key=<API Key>` 或 `Authorization: Bearer <API Key>`**（v6.6.6 起统一强制）；
+  不再有「不带 key + 同源」的旁路。
+- 写操作（POST / PUT / PATCH / DELETE）另需开启「数据库修改」开关。
 
 **接口一览**
 
@@ -3382,6 +4042,30 @@ curl ".../entity_groups/version?key=$KEY"
 | `/unified/day` | GET | **联合查询**：某天足迹 + 通讯 + 账单，字段可选 |
 | `/heatmap` | GET | **地图热力图**：日期段 + 小时段 + 网格聚合，`{lng,lat,count}` |
 
+### 个人健康接口
+
+独立路径（不走 `/query?type=`），鉴权 = API Key（受「API 访问」总开关控制）。
+完整字段、去重规则与示例见 [29. 个人健康](#29-个人健康多来源健康数据)。
+
+**上报**
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/api/ha_data_store/ph/post/{token}` | POST | 上报样本/锻炼；**必须带 `?key=<全局 API Key>`**，token 只决定归属。body 支持单条对象、数组或 `{"source":"…","samples":[…],"workouts":[…]}`；返回 `received/inserted/updated/ignored/deduped/dates_recomputed`。`?defer_rollup=1` 跳过日汇总 |
+| `/api/ha_data_store/ph/ingest/{token}` | POST | 同上（等价备用路径） |
+| `/api/ha_data_store/ph/ping` | POST | 连通性自检（带 `?key=`） |
+
+**查询**
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/api/ha_data_store/ph?type=ph_*` | GET / POST | 49 种查询，参数见 [29.7](#297-查询)；POST 可把参数放 JSON body |
+| `/api/ha_data_store/ph/users` | GET / POST / DELETE | 用户列表（`with_token=1` 才返回 token）/ 新建或编辑 / 删除（`?person=`，样本保留） |
+| `/api/ha_data_store/ph/users/token` | POST | 重置上报地址：`{"person":"pobaby"}`，旧地址立即失效 |
+| `/api/ha_data_store/ph/metrics` | GET / POST | 指标字典：列表 / 更新（标题、单位、聚合、别名、排序、启用、卡片展示） |
+| `/api/ha_data_store/ph/dedupe` | POST | 清理历史重复样本并重建日汇总：`{"person":"pobaby"}`（省略 = 全部用户；可带 `from`/`to` 限范围） |
+| `/api/ha_data_store/ph/rebuild` | POST | 重建日汇总：`{"person":"pobaby","start":"2020-01-01","end":"2026-12-31","metric":"steps"}`（`start`/`end`/`metric` 均可省略 = 全量） |
+
 ### 管理接口（仅局域网）
 
 以下接口仅允许局域网同网段访问，需要管理员密码登录。
@@ -3565,6 +4249,20 @@ GET /api/ha_data_store/custom?q=SELECT...&key=xxx
 （见 [21. 通讯数据（采集 + 查询）](#21-通讯数据采集--查询)），并为
 `time`、`(party_number,time)`、`(party_name,time)`、`(location,time)` 建立索引。
 
+### 个人健康表（`ph_*`）
+
+见 [29. 个人健康](#29-个人健康多来源健康数据)。
+
+| 表名 | 说明 |
+|------|------|
+| `ph_users` | 用户与上报 token（`person_key` / `name` / `gender` / `lifestage` / **`birth_date`** / `token` / `auto_geo` / `enabled` / `color` / `remark` / `last_post_at` / `last_post_ip`） |
+| `ph_metrics` | 指标字典（单位 / 类别 / `agg` 聚合方式 / `agg_policy` 多源合并 / `day_rule` / `loc_rule` / 别名 / 卡片展示 / **`derived` / `derived_formula`**） |
+| `ph_samples` | 原始样本（点与区间共用；唯一键 `person+metric+source+start_ts+end_ts`；含 `external_id`、`via_post`、**`age_months` / `ref_status` / `ref_ver` / `ref_checked_at`**、位置列 `lon/lat/province/city/district/loc_*` 与样本本体；`start_ts`/`end_ts` 为字面墙钟编码，**无 `tz_offset`**） |
+| `ph_daily` | 日汇总（`v_sum` 策略值 / `v_sum_all` 全源相加 / `v_max_src` / `src_json` / `extra` / `covered_sec`，**`ref_status` / `ref_ver` / `ref_checked_at` 为按天判定指标的状态**），唯一键 `person+metric+date` |
+| `ph_workouts` | 锻炼记录（类型 / 时长 / 能量 / 距离 / METs + 起终点两套省市区与坐标） |
+| `ph_metric_refs` | 年龄段阈值矩阵（`gender` / `lifestage` / `age_min` / `age_max` / `ref_kind` / `ref_low` / `ref_high` / `warn_*` / `ref_scope` / `ref_note`） |
+| `ph_sources` | 实体数据源（`entity_id` / `collect_mode` / `interval_sec` / `value_mode` / `last_*`） |
+
 ### 配置表
 
 | 表名 | 说明 |
@@ -3703,6 +4401,29 @@ curl -X POST /api/ha_data_store/apikey/settings \
 ---
 
 ## 更新日志
+
+### v6.6.0 个人健康模块（`ph_*`）+ 通讯表省市县（2026-12-08）
+
+> 详细用法见 [29. 个人健康](#29-个人健康多来源健康数据)；完整变更见 `docs/CHANGELOG.md` 第 1 节。
+
+**一、个人健康（新模块）**
+
+| 能力 | 说明 |
+|---|---|
+| 上传 | 每人独立地址 `POST /ph/ingest/{token}?key=<全局 API Key>`；body 支持单条对象、数组、`{samples,workouts}`；时间支持 `2026-12-08` 与 `2026-12-08 16:00:00` |
+| 去重 | 同一 `(人, 指标, 来源, 开始时间)` 只保留一行；未结束区间重传是延长同一行；较短重传不收缩已有区间；`external_id` 精确匹配 |
+| 查询 | **49 种** `ph_*`；含 13 个 `ref_status` 查询、**通用查询** `ph_query`（7 种聚合 × 12 种分组 + 来源/位置/数值筛选）与**时段明细** `ph_records` / `ph_detail`（`from`/`to` 精确到秒） |
+| 实体 | `sensor.health_<key>`：state = 最近样本时间，属性 = 7 天紧凑快照（`values` / `latest` / `location` / `cities_7d`，不写 recorder） |
+| 位置 | 「一生足迹 → 维护 → 回填坐标」手动或上报后自动补 `lon/lat/province/city/district`；无足迹记 `no_footprint`，下次不重复扫 |
+| 管理页 | 系统配置「❤️ 个人健康」（用户/阈值/数据源/数据维护）、系统监控卡片、API 工具「查询类型 → ❤️ 个人健康」 |
+
+**二、通讯表省市县（兼容增量）**
+
+- `attr_comm_records` 末尾追加 `province` / `city` / `district` 三列（**旧字段名、顺序、类型、语义全部不动**），足迹回填与导入后自动补齐。
+
+**三、同日修复**
+
+- API 工具「个人健康」切换查询类型时地址不刷新（`ensureRow()` 的 `insertBefore` 参照点用错导致抛异常，地址停在上一个类型）——已修复，现在每个类型都会生成自己的地址并显示对应参数。
 
 ### v6.4.0 一生足迹增强：地铁补全 / 实体数据源 / 坐标回填 / 联合查询与热力图（2026-12-01）
 
@@ -4280,8 +5001,8 @@ name="编组设备", model="实体编组")`，编组相关的**所有**实体（
 `rev` 是单编组乐观锁（不匹配 → `409 conflict`）；`version` 是全局版本（任何写 +1）。
 `PRAGMA foreign_keys = ON` 在每个连接上开启，删除编组自动级联清成员。
 
-**二、接口**（前缀 `/api/ha_data_store`；带 `?key=` 走 API Key 校验，
-不带则按管理页惯例只校验总开关；写操作额外校验「数据库修改」开关）：
+**二、接口**（前缀 `/api/ha_data_store`；**所有请求都必须带 `?key=<API Key>`**
+（或 `Authorization: Bearer`），不带 key 一律 403；写操作额外校验「数据库修改」开关）：
 
 ```
 GET    /entity_groups                        列表（id/kind/entity/q/enabled/include_members/sort/limit/offset）

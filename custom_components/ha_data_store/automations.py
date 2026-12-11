@@ -49,7 +49,7 @@ from .const import (
     AUTOMATION_LOG_CLEANUP_EVERY,
     AUTOMATION_LOG_RETENTION_DAYS,
     AUTOMATION_TICK_SECONDS,
-    SOURCE_TYPE_AUTOMATION,
+    SOURCE_TYPE_HDS_AUTOMATION,
     DEFAULT_TIMEZONE,
     DOMAIN,
     TABLE_AUTOMATION_LOGS,
@@ -1381,7 +1381,7 @@ class AutomationManager:
         if auto is not None:
             try:
                 _push_source_many(
-                    [to], SOURCE_TYPE_AUTOMATION,
+                    [to], SOURCE_TYPE_HDS_AUTOMATION,
                     auto.get("id"), auto.get("name") or "",
                 )
             except Exception as exc:
@@ -1770,7 +1770,7 @@ class AutomationManager:
                 try:
                     _push_source_many(
                         self._target_entities(entity_id, data),
-                        SOURCE_TYPE_AUTOMATION,
+                        SOURCE_TYPE_HDS_AUTOMATION,
                         auto.get("id"),
                         auto.get("name") or "",
                     )

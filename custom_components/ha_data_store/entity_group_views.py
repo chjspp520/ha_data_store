@@ -117,12 +117,10 @@ class _BaseGroupView(_BaseDBView):
         return EntityGroupStore(self._db_path)
 
     # -- 鉴权 -----------------------------------------------------------
-    # 带 ?key= 时走 API Key 校验（与其它数据接口一致）；不带时按管理页惯例
-    # 只校验总开关，方便 HA 前端面板直接用登录态调用。
+    # 与其它数据接口一致：一律要求 API Key（由 _BaseDBView 的鉴权层兜底，
+    # 这里再调一次只是给「没被包到的特殊入口」留一道保险，命中请求缓存时零开销）。
     def check_read(self, request: web.Request) -> web.Response | None:
-        if request.query.get("key") or request.headers.get("Authorization"):
-            return self._check_api_enabled(request)
-        return self._check_master_switch(request.app["hass"])
+        return self._check_request_auth(request)
 
     def check_write(self, request: web.Request) -> web.Response | None:
         if (resp := self.check_read(request)):

@@ -36,6 +36,10 @@ from .const import DOMAIN, TABLE_POWER_ENERGY_DAILY, TABLE_POWER_METER_CONFIGS
 
 _LOGGER = logging.getLogger(__name__)
 
+# 已确认建过表的库路径（每进程一次）：避免 _open_db 每次调用都跑建表 + 归一化 UPDATE。
+# 该 UPDATE 是写操作，在事件循环线程里执行时一旦遇到 database is locked 会卡住整个 HA。
+_ENSURED_PATHS: set[str] = set()
+
 SAMPLE_SECONDS = 10        # 采样/积分间隔
 PERSIST_SECONDS = 60       # 日表落盘间隔
 GAP_DROP_SECONDS = 300     # 采样间隔超过此值丢弃该空窗（防 HA 停机误算）
@@ -58,6 +62,8 @@ def _today_str() -> str:
 
 def ensure_tables(db_path: str) -> None:
     """确保功率计量所需的两张表存在（幂等，供模块独立运行时兜底）。"""
+    if db_path in _ENSURED_PATHS:
+        return
     conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute(
@@ -207,6 +213,9 @@ def ensure_tables(db_path: str) -> None:
         conn.commit()
     finally:
         conn.close()
+    # 每个进程只做一次：_open_db 每次调用都会走到这里，重复执行等于
+    # 每 30 秒在事件循环线程里跑一次 UPDATE，库一忙就卡住整个 HA。
+    _ENSURED_PATHS.add(db_path)
 
 
 def _open_db(db_path: str):
@@ -887,7 +896,10 @@ class PowerEnergyManager:
         已归档（enabled=0）的登记不注册实体，但仍保留在配置表中，
         随时可从数据浏览器「回收站」恢复。
         """
-        configs = self.load_configs()
+        self.restore_from(self.load_configs())
+
+    def restore_from(self, configs: list[dict]) -> None:
+        """按已读出的配置注册实体（调用方保证在事件循环线程执行）。"""
         for cfg in configs:
             if not cfg.get("enabled"):
                 continue
@@ -901,7 +913,25 @@ class PowerEnergyManager:
     async def _tick(self, now=None) -> None:
         now_dt = datetime.now()
         date = now_dt.strftime("%Y-%m-%d")
-        for cfg in self.load_configs():
+        # 读配置走 executor：_tick 跑在事件循环线程，同步查库（尤其建表/UPDATE）
+        # 遇到 database is locked 会把整个 HA 卡住 30 秒。
+        try:
+            configs = await self._hass.async_add_executor_job(self.load_configs)
+        except Exception:
+            _LOGGER.debug("[power] 读取配置失败", exc_info=True)
+            return
+        if not configs:
+            # 登记被清空/全部归档：停掉 30s 采样，不再空转查库
+            self._stop_timer()
+            _LOGGER.info("[power] 无有效登记，已停止 30s 采样")
+            return
+        # 跨日切换（落盘昨日 + 恢复今日累计 + 重算基数）也放 executor：
+        # 午夜时它与「午夜拆分」同时发生，留在事件循环里容易被锁住
+        try:
+            await self._hass.async_add_executor_job(self._rollover, configs, date)
+        except Exception:
+            _LOGGER.debug("[power] 跨日切换失败", exc_info=True)
+        for cfg in configs:
             if not cfg.get("enabled"):
                 continue
             eid = cfg["entity_id"]
@@ -918,6 +948,27 @@ class PowerEnergyManager:
            (now_dt - self._last_persist_mono).total_seconds() >= PERSIST_SECONDS:
             self._last_persist_mono = now_dt
             await self._hass.async_add_executor_job(self._persist_all, date)
+
+    def _rollover(self, configs: list[dict], date: str) -> None:
+        """跨日切换（executor 内执行）：落盘昨日、恢复今日累计、重算月/年基数。
+
+        与原先 `_sample_one` 里的跨日分支一致，只是把 DB 操作移出事件循环；
+        `_sample_one` 里仍保留同样的兜底分支（此时 date 已对齐，不会再触发）。
+        """
+        for cfg in configs:
+            eid = cfg.get("entity_id") or ""
+            st = self._meters.get(eid)
+            if not st or st.get("date") == date:
+                continue
+            try:
+                self._persist_day(cfg, st["date"], st["cur"])
+                st["date"] = date
+                st["cur"] = self._get_day_row(eid, date)
+                st["last_ts"] = None
+                st["last_power_kw"] = None
+                self.recompute_bases(cfg, date)
+            except Exception:
+                _LOGGER.debug("[power] 跨日切换失败 %s", eid, exc_info=True)
 
     def _sample_one(self, cfg: dict, st: dict, now_dt: datetime, date: str) -> None:
         eid = cfg["entity_id"]
@@ -994,19 +1045,44 @@ class PowerEnergyManager:
         注意：register_entities 内部通过平台 add_cb 注册实体，
         add_cb 必须在事件循环线程中调用（不能放入 executor），
         否则会报 "loop is not the running loop" / coroutine never awaited。
-        DB 读取量很小，这里直接同步执行即可。
+        建表/迁移先丢到 executor 完成，避免启动时在事件循环里跑写操作。
+
+        **没有登记任何功率实体时直接跳过**：不注册实体、不启动 30s 采样，
+        这样未启用「用电计量」的用户完全不会碰这个模块的库。
         """
-        self.restore_all()
+        try:
+            await self._hass.async_add_executor_job(ensure_tables, self._db_path)
+            configs = await self._hass.async_add_executor_job(self.load_configs)
+        except Exception:
+            _LOGGER.debug("[power] 用电计量初始化失败", exc_info=True)
+            configs = []
+        if not configs:
+            _LOGGER.info("[power] 未配置用电计量，跳过启动（不启动 30s 采样）")
+            return
+        self.restore_from(configs)
+        self.ensure_timer()
+
+    def ensure_timer(self) -> None:
+        """按需启动 30 秒采样定时器（已有则跳过）。"""
+        if getattr(self, "_unsub", None):
+            return
         self._unsub = async_track_time_interval(
             self._hass, self._tick, timedelta(seconds=SAMPLE_SECONDS)
         )
 
+    def _stop_timer(self) -> None:
+        unsub = getattr(self, "_unsub", None)
+        if unsub:
+            try:
+                unsub()
+            except Exception:
+                pass
+            self._unsub = None
+
     async def async_stop(self) -> None:
-        # 停止前把内存累计落盘一次
+        # 停止前把内存累计落盘一次（没有登记时 _persist_all 内部也会直接返回）
         try:
             await self._hass.async_add_executor_job(self._persist_all, _today_str())
         except Exception as exc:
             _LOGGER.debug("power_energy.py:1009 忽略异常: %s", exc)
-        unsub = getattr(self, "_unsub", None)
-        if unsub:
-            unsub()
+        self._stop_timer()

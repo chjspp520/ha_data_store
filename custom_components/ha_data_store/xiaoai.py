@@ -32,12 +32,12 @@ import sqlite3
 from datetime import datetime
 
 from aiohttp import web
-from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
 from .logger import get_logger
 from .db_index import ensure_time_index
 from .const import DOMAIN, TABLE_API_KEYS, TABLE_API_SETTINGS
+from .api_base import _BaseDBView, _verify_api_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -266,14 +266,14 @@ def query_history_sync(
 # =========================================================================== #
 #  HTTP API Views                                                               #
 # =========================================================================== #
-class _XiaoaiBaseView(HomeAssistantView):
-    """小爱 API 视图公共基类。"""
+class _XiaoaiBaseView(_BaseDBView):
+    """小爱 API 视图公共基类（鉴权由 _BaseDBView 统一强制：必须带 API Key）。"""
 
     requires_auth = False  # 外部 UI 跨域免鉴权
     cors_allowed = True
 
     def __init__(self, db_path: str) -> None:
-        self._db_path = db_path
+        super().__init__(db_path)
 
     async def _exec(self, hass: HomeAssistant, func, *args):
         return await hass.async_add_executor_job(func, *args)
@@ -291,32 +291,7 @@ class _XiaoaiBaseView(HomeAssistantView):
         if not hass.data.get(DOMAIN, {}).get("api_enabled", True):
             return web.Response(status=403)
         key = request.query.get("key", "") or request.headers.get("Authorization", "").replace("Bearer ", "")
-        if not key:
-            return web.Response(status=403)
-
-        def _verify():
-            conn = sqlite3.connect(self._db_path)
-            try:
-                conn.execute(
-                    f"CREATE TABLE IF NOT EXISTS {TABLE_API_KEYS} ("
-                    "id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE,"
-                    "name TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,"
-                    "created_at TEXT NOT NULL DEFAULT '')"
-                )
-                conn.execute(
-                    f"CREATE TABLE IF NOT EXISTS {TABLE_API_SETTINGS} ("
-                    "skey TEXT PRIMARY KEY, svalue TEXT NOT NULL DEFAULT '')"
-                )
-                conn.commit()
-                row = conn.execute(
-                    f"SELECT id FROM {TABLE_API_KEYS} WHERE key = ? AND enabled = 1", (key,)
-                ).fetchone()
-                return row is not None
-            except Exception:
-                return False
-            finally:
-                conn.close()
-        if not _verify():
+        if not key or not _verify_api_key(self._db_path, str(key)):
             return web.Response(status=403)
         return None
 

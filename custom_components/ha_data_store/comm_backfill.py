@@ -475,12 +475,17 @@ def backfill(
         # 足迹才是真实位置；30 秒防抖，批量导入只跑一次
         if not dry_run:
             try:
-                from .footprint_geo_fill import fill_comm_coords
+                from .footprint_geo_fill import fill_comm_admin, fill_comm_coords
                 geo = fill_comm_coords(
                     db_path, comm_table=tbl, mode="all", debounce=True
                 )
                 if geo.get("matched"):
                     stats["footprint_matched"] = geo.get("matched", 0)
+                admin = fill_comm_admin(
+                    db_path, comm_table=tbl, mode="missing", debounce=True
+                )
+                if admin.get("filled"):
+                    stats["footprint_admin"] = admin.get("filled", 0)
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("[comm] 用足迹回填坐标失败: %s", exc)
         stats["filled"] = {k: v for k, v in stats["filled"].items() if v}

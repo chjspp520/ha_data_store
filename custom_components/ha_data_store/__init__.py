@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -28,6 +29,7 @@ from homeassistant.helpers import entity_registry as er
 
 # 控制来源登记队列（纯内存旁路；记录"这次变化是自动化/定时器干的"）
 from . import source_registry as _source_registry
+from .info_center import DeviceEventsView, InfoCenterSettingsView, schedule_event
 
 from .const import (
     DOMAIN,
@@ -39,6 +41,7 @@ from .const import (
     TABLE_CUSTOM_ROUTES,
     TABLE_API_ENDPOINTS,
     TABLE_ATTR_TYPE_DEFS,
+    TABLE_ATTR_POLL_STATE,
     TABLE_EXPORT_CONFIGS,
     TABLE_FILE_SOURCE_CONFIGS,
     TABLE_API_SOURCE_CONFIGS,
@@ -69,6 +72,9 @@ from .const import (
     TABLE_METRICS_CATALOG,
     TABLE_NOTIFICATIONS,
     SOURCE_TYPE_EXTERNAL,
+    SOURCE_TYPE_CARD,
+    SOURCE_TYPE_HA_AUTOMATION,
+    SOURCE_PRIORITY,
     CATEGORY_DEVICE,
     CATEGORY_ENVIRONMENT,
     CATEGORY_ATTRIBUTE,
@@ -91,7 +97,7 @@ from .const import (
     SHUTDOWN_THRESHOLD_SECONDS,
 )
 from .logger import get_logger
-from .db_index import ensure_time_index, ensure_open_rows_index
+from .db_index import ensure_time_index, ensure_open_rows_index, ensure_entity_key_index
 from .db_util import retry_on_locked
 
 _LOGGER = logging.getLogger(__name__)
@@ -625,6 +631,21 @@ def _init_database(db_path: str) -> None:
             """
         )
 
+        # 5.1) 属性采集状态：持久化「上次尝试时间」，重启后按间隔延续而不是立刻重采
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {TABLE_ATTR_POLL_STATE} (
+                entity_id  TEXT NOT NULL,
+                attr_type  TEXT NOT NULL,
+                last_ts    INTEGER NOT NULL DEFAULT 0,
+                last_ok    INTEGER NOT NULL DEFAULT 1,
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (entity_id, attr_type)
+            );
+            """
+        )
+
         # 6) 实体导出配置表
         conn.execute(
             f"""
@@ -686,6 +707,7 @@ def _init_database(db_path: str) -> None:
             CREATE TABLE IF NOT EXISTS {TABLE_API_KEYS} (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 key        TEXT NOT NULL UNIQUE,
+                key_prefix TEXT NOT NULL DEFAULT '',
                 name       TEXT NOT NULL DEFAULT '',
                 enabled    INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL DEFAULT ''
@@ -702,9 +724,18 @@ def _init_database(db_path: str) -> None:
             );
             """
         )
-        conn.execute(
-            f"INSERT OR IGNORE INTO {TABLE_API_SETTINGS} (skey, svalue) VALUES ('admin_password', 'admin')"
-        )
+        # 管理密码/API Key 迁移为哈希（不落明文）
+        conn.commit()
+        try:
+            from .api_base import ensure_security_storage
+            ensure_security_storage(db_path)
+            # 重启后旧页面会话 Key 全部失效，避免改密/重启后旧页面继续读数据
+            conn.execute(
+                f"DELETE FROM {TABLE_API_KEYS} WHERE name = '__db_viewer__'"
+            )
+            conn.commit()
+        except Exception as exc:
+            _LOGGER.warning("[HDS] 安全存储迁移失败: %s", exc)
 
         # 健康记录表
         conn.execute(
@@ -1021,6 +1052,10 @@ def _init_database(db_path: str) -> None:
         _migrate_database(conn)
         # 通讯表字段兜底升级：覆盖「采集配置记录已丢失、但表和数据仍在」的情况
         _ensure_all_comm_tables(conn)
+        # 21) 个人健康（ph_*）：建表 + 指标种子（子包自包含，现有文件只留钩子）
+        from .health import ensure_tables as _ensure_health_tables
+        _ensure_health_tables(conn)
+        conn.commit()
         if local_logger:
             local_logger.info("[db] 数据库初始化完成 path=%s", db_path)
         _LOGGER.warning("[HDS] 数据库初始化完成: %s", db_path)
@@ -1660,26 +1695,82 @@ def _get_all_env_entities(db_path: str) -> list[dict]:
 # =========================================================================== #
 #  设备类：控制来源（on/off_source_*）盖章                                        #
 # =========================================================================== #
+def _source_priority(value: str) -> int:
+    """来源优先级（未知值按 0 处理）。"""
+    try:
+        return SOURCE_PRIORITY.get(value or "", 0)
+    except Exception:
+        return 0
+
+
+def _recent_card_source(conn, entity_id: str, when: str, side: str) -> dict | None:
+    """反查最近 ±8 秒的 user_actions，补"操作先到、状态变化后到"的竞态。
+
+    只在引擎队列与 HA context 都未命中时调用；查表走 idx_user_actions_eid，
+    单次最多扫几十行。返回 {"type":"card","id":user_actions.id,"name":...} 或 None。
+    """
+    try:
+        want = "off→on" if side == "on" else "on→off"
+        dt = datetime.strptime(when, "%Y-%m-%d %H:%M:%S")
+        lo = (dt - timedelta(seconds=8)).strftime("%Y-%m-%d %H:%M:%S")
+        hi = (dt + timedelta(seconds=8)).strftime("%Y-%m-%d %H:%M:%S")
+        rows = conn.execute(
+            f"SELECT id, user_name, action, state_log, ts_text, action_snapshot "
+            f"FROM {TABLE_USER_ACTIONS} "
+            f"WHERE entity_id = ? AND ts_text BETWEEN ? AND ? ORDER BY ts_text DESC LIMIT 20",
+            (entity_id, lo, hi),
+        ).fetchall()
+        best = None
+        for row in rows:
+            r_id, r_user, r_action, r_log, r_ts, r_snap = row[:6]
+            normalized = (r_log or "").replace("->", "→").replace(" ", "").lower()
+            if normalized and normalized != want:
+                continue
+            diff = abs((datetime.strptime(r_ts, "%Y-%m-%d %H:%M:%S") - dt).total_seconds()) if r_ts else 99
+            if best is None or diff < best[0]:
+                name = " · ".join(x for x in ((r_user or "").strip(), (r_action or "").strip()) if x) or "卡片操作"
+                best = (diff, {
+                    "type": SOURCE_TYPE_CARD, "id": str(r_id), "name": name,
+                    "_user": (r_user or "").strip(), "_snap": (r_snap or "").strip(),
+                })
+        return best[1] if best else None
+    except Exception:
+        return None
+
+
 def _stamp_device_source(
     conn, record_id: int | None, side: str, entity_id: str, when: str,
+    ha_context_id: str = "",
 ) -> None:
     """给 device_history 的一行盖上控制来源（旁路，任何异常都吞掉）。
 
-    来源判定（优先级：automation = timer > card > external > 空）：
-      · 队列里有匹配（自动化/定时器在动作执行前登记过）→ 写 automation / timer
-      · 队列里没有 → 写 external 占位（表示"确实发生了三类之外的控制"）
-        —— 卡片操作走 user_actions 异步回填，稍后会把 external 覆盖成 card，
-           所以这里先记 external 不会让卡片操作"变成外部控制"
-      · 老数据没有这一步 → 保持空串，前端显示「未知」
+    来源判定（优先级：hds_automation / ha_automation / timer > card > external > 空）：
+      · 引擎登记队列命中（本集成自动化/定时器在动作执行前 push 过）→ 写 hds_automation / timer
+      · 队列未命中但 HA context 命中（原生自动化 automation_triggered 登记过）
+        → 写 ha_automation，source_id = automation.<slug>
+      · 都没有 → 写 external 占位，稍后由 user_actions 异步回填覆盖成 card
+      · 已存在更高优先级来源（如跨天继承）→ 不覆盖
 
     @param side 'on' | 'off'
     @param when on_time / off_time（本地时间字符串，用于和登记条目做 ±2 秒匹配）
+    @param ha_context_id 新状态对象的 context.id（HA 原生自动化归因用）
     """
     if record_id is None:
         return
     try:
         prefix = "on" if side == "on" else "off"
         hit = _source_registry.consume(entity_id, when)
+        if not (hit and hit.get("type")) and ha_context_id:
+            hit = _source_registry.lookup_context(ha_context_id)
+
+        # 竞态补偿：卡片操作记录先入库、设备状态变化稍晚到（慢设备可达数秒）时，
+        # 正常回填链路找不到会话行。这里在写会话行时反查最近 ±8 秒的 user_actions，
+        # 同实体 + 方向一致（off→on / on→off）就按 card 盖章。
+        if not (hit and hit.get("type")):
+            card_hit = _recent_card_source(conn, entity_id, when, side)
+            if card_hit:
+                hit = card_hit
+
         if hit and hit.get("type"):
             stype = hit.get("type")
             sid = hit.get("id") or ""
@@ -1688,12 +1779,33 @@ def _stamp_device_source(
             stype = SOURCE_TYPE_EXTERNAL
             sid = ""
             sname = ""
+
+        # 高优先级不被低优先级覆盖（跨天续接继承来源后尤其重要）
+        row = conn.execute(
+            f"SELECT {prefix}_source_type FROM {TABLE_DEVICE_HISTORY} WHERE id = ?",
+            (record_id,),
+        ).fetchone()
+        current = (row[0] if row else "") or ""
+        if _source_priority(current) > _source_priority(stype):
+            return
+
         conn.execute(
             f"UPDATE {TABLE_DEVICE_HISTORY} "
             f"SET {prefix}_source_type = ?, {prefix}_source_id = ?, {prefix}_source_name = ? "
             f"WHERE id = ?",
             (stype, sid, sname, record_id),
         )
+        # 竞态补偿命中时，用户/快照也一并补上（正常回填链路此时已跑过但找不到会话行）
+        if stype == SOURCE_TYPE_CARD and hit.get("_user"):
+            conn.execute(
+                f"UPDATE {TABLE_DEVICE_HISTORY} SET {prefix}_user = ? WHERE id = ?",
+                (hit["_user"], record_id),
+            )
+        if stype == SOURCE_TYPE_CARD and hit.get("_snap"):
+            conn.execute(
+                f"UPDATE {TABLE_DEVICE_HISTORY} SET {prefix}_snapshot = ? WHERE id = ?",
+                (hit["_snap"], record_id),
+            )
     except Exception as exc:
         _LOGGER.debug("__init__.py:1698 忽略异常: %s", exc)
 
@@ -1704,6 +1816,7 @@ def _stamp_device_source(
 def _insert_device_on_record(
     db_path: str, entity_id: str, name: str, on_time: str, on_power: float | None,
     room: str = "", pending_json_path: str = "", state_attr: str = "",
+    ha_context_id: str = "",
 ) -> int | None:
     """写入开机记录，返回新记录 id。若 pending_json_path 非空则同步写入 JSON。"""
     # 毫秒防护：截断可能的毫秒后缀
@@ -1723,7 +1836,7 @@ def _insert_device_on_record(
         record_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 
         # 控制来源：自动化/定时器执行前登记过 → 命中；否则记 external 占位
-        _stamp_device_source(conn, record_id, "on", entity_id, on_time)
+        _stamp_device_source(conn, record_id, "on", entity_id, on_time, ha_context_id)
 
         # 开机时写入初始 state_attr（兼容旧版设备无此字段则静默失败）
         if state_attr:
@@ -1776,8 +1889,8 @@ def _insert_device_on_record(
 @retry_on_locked(attempts=3, delay=0.2)
 def _update_device_off_record(
     db_path: str, entity_id: str, off_time: str, off_power: float | None,
-    pending_json_path: str = "",
-) -> None:
+    pending_json_path: str = "", ha_context_id: str = "",
+) -> int | None:
     # 毫秒防护：截断可能的毫秒后缀
     if len(off_time) > 19:
         off_time = off_time[:19]
@@ -1837,8 +1950,8 @@ def _update_device_off_record(
             f"WHERE id = ?",
             (off_time, off_power, energy_consumed, duration, record_id),
         )
-        # 控制来源（关闭侧）：命中队列 → automation/timer；否则 external（可被卡片回填覆盖）
-        _stamp_device_source(conn, record_id, "off", entity_id, off_time)
+        # 控制来源（关闭侧）：命中队列 → automation/timer；HA context → ha_automation；否则 external
+        _stamp_device_source(conn, record_id, "off", entity_id, off_time, ha_context_id)
         conn.commit()
         local_logger = get_logger()
         if local_logger:
@@ -1863,6 +1976,8 @@ def _update_device_off_record(
             _pending_json_remove(pending_json_path, entity_id)
         except Exception as exc:
             _LOGGER.debug("__init__.py:1865 忽略异常: %s", exc)
+
+    return record_id if 'record_id' in locals() else None
 
 
 # =========================================================================== #
@@ -3115,8 +3230,8 @@ def _comm_to_number(value: Any) -> float | int:
     text = str(value).strip()
     try:
         return int(text)
-    except ValueError as exc:
-        _LOGGER.debug("__init__.py:3119 忽略异常: %s", exc)
+    except ValueError:
+        pass  # 带单位的写法（如 0.00元）交给 float 兜底，不再逐行打 DEBUG
     try:
         return float(text)
     except ValueError:
@@ -3294,7 +3409,7 @@ def _ensure_attr_table(db_path: str, type_name: str, field_mapping: dict,
     返回表名。
     """
     tbl = get_attr_table_name(type_name)
-    conn = sqlite3.connect(db_path, timeout=30)
+    conn = sqlite3.connect(db_path, timeout=ATTR_DB_TIMEOUT)
     try:
         # 解析 extra_fields 为统一格式
         normalized_extra = _normalize_extra_fields(extra_fields)
@@ -3416,17 +3531,57 @@ def _ensure_attr_table(db_path: str, type_name: str, field_mapping: dict,
         conn.close()
 
 
+# 进程内「去重键索引已建」缓存：(表名, 键列) —— 每进程每表只尝试一次
+_ATTR_KEY_INDEX_READY: set[tuple[str, str]] = set()
+# 建索引失败后的重试时间：库繁忙时不要每轮都刷警告、也不要每轮都重试
+_ATTR_KEY_INDEX_RETRY_AT: dict[tuple[str, str], float] = {}
+# 去重键重复告警节流：(表名, entity_id, 键列) → 上次告警时间
+_ATTR_DUP_KEY_WARNED: dict[tuple[str, str, str], float] = {}
+
+
+def _ensure_attr_key_index(db_path: str, tbl: str, key_col: str) -> None:
+    """确保属性表有 `(entity_id, key_col)` 复合索引（每进程每表只建一次）。
+
+    用**独立连接 + 单独提交**，并且赶在采集连接开启前完成：建索引要扫全表
+    （百万行约 1~2 秒），不能让这段耗时落在采集的写事务里。失败（多为库被
+    占用）10 分钟后重试，期间不再刷日志。
+    """
+    sig = (tbl, key_col)
+    if sig in _ATTR_KEY_INDEX_READY:
+        return
+    now = time.time()
+    if now < _ATTR_KEY_INDEX_RETRY_AT.get(sig, 0):
+        return
+    name = None
+    try:
+        conn = sqlite3.connect(db_path, timeout=ATTR_DB_TIMEOUT)
+        try:
+            name = ensure_entity_key_index(conn, tbl, key_col)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 —— 建索引失败不应影响采集
+        _LOGGER.warning("[attr] 建去重键索引异常 table=%s key_col=%s: %s", tbl, key_col, exc)
+    if name:
+        _ATTR_KEY_INDEX_READY.add(sig)
+        _ATTR_KEY_INDEX_RETRY_AT.pop(sig, None)
+    else:
+        _ATTR_KEY_INDEX_RETRY_AT[sig] = now + 600
+
+
 # =========================================================================== #
 #  属性提取：核心采集逻辑                                                          #
 # =========================================================================== #
-@retry_on_locked(attempts=3, delay=0.2)
+@retry_on_locked(attempts=2, delay=0.3)
 def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
                               dt_str: str = "", force: bool = False) -> int:
     """对单个属性实体执行采集。
 
     cfg 包含: attr_type, mode, array_path, key_field, compare_limit, field_mapping, extra_fields, room
     dt_str: 采集时间字符串
-    force: 为 True 时跳过去重，强制写入
+    force: 为 True 时强制刷新。fields 模式不再与上一行比对、直接追加一条快照；
+           list/multi/comm 模式仍按 key 对齐——只更新变化的值与插入新 key，
+           不会产生重复 key 的行（手工「触发」不会再把整表重写一遍）。
     返回写入/更新的行数。
     """
     type_name = cfg.get("attr_type", "")
@@ -3459,6 +3614,16 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
     if not field_mapping:
         return 0
 
+    # 列表/通讯模式的去重键：提前解析。
+    # 去重、建索引、重复键告警必须用同一口径（类型级 key_field 对多实体共用一张表
+    # 时可能不适用，见 _resolve_collect_key）。
+    key_field = ""
+    key_target_col = ""
+    key_fallback = False
+    if mode in (ATTR_MODE_LIST, ATTR_MODE_MULTI, ATTR_MODE_COMM):
+        key_field, key_target_col, key_fallback = _resolve_collect_key(
+            field_mapping, cfg.get("key_field", ""))
+
     # 解析 extra_fields（附加标量字段，list/multi/fields 模式下附加到每行）
     extra_fields: dict = {}
     extra_fields_raw = cfg.get("extra_fields", "")
@@ -3478,7 +3643,7 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
     _dp_cfg = cfg.get("decimal_places")
     if _dp_cfg is None:
         try:
-            conn2 = sqlite3.connect(db_path, timeout=30)
+            conn2 = sqlite3.connect(db_path, timeout=ATTR_DB_TIMEOUT)
             row = conn2.execute(
                 f"SELECT decimal_places FROM {TABLE_ATTR_TYPE_DEFS} WHERE type_name = ?",
                 (type_name,),
@@ -3495,6 +3660,7 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
         decimal_places = 2
 
     # 确保表存在（传入 extra_fields 以便建列；实体级 field_types 优先）
+    # 进程内缓存：同一类型 + 同一映射只检查一次，避免每个实体每轮都跑 DDL 检查
     raw_types = cfg.get("field_types")
     if isinstance(raw_types, str):
         try:
@@ -3505,8 +3671,25 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
         cfg_types = raw_types
     else:
         cfg_types = {}
-    _ensure_attr_table(db_path, type_name, field_mapping, normalized_extra or None,
-                       cfg_types if isinstance(cfg_types, dict) and cfg_types else None)
+    extra_sig = tuple(sorted(
+        (k, (v or {}).get("target_col", "")) for k, v in (normalized_extra or {}).items()
+    ))
+    table_sig = (
+        type_name,
+        tuple(sorted(field_mapping.items())),
+        extra_sig,
+        tuple(sorted(cfg_types.items())) if isinstance(cfg_types, dict) else (),
+    )
+    if table_sig not in _ATTR_TABLE_READY:
+        _ensure_attr_table(db_path, type_name, field_mapping, normalized_extra or None,
+                           cfg_types if isinstance(cfg_types, dict) and cfg_types else None)
+        _ATTR_TABLE_READY[table_sig] = True
+
+    # 去重键索引：(entity_id, key_col)。没有它，命中已有键的 UPDATE
+    # （WHERE entity_id = ? AND key_col = ?）会退化成全表扫描——百万行表一轮
+    # 几百次更新就能把写锁占成分钟级，其它模块全部 database is locked。
+    if key_target_col:
+        _ensure_attr_key_index(db_path, tbl, key_target_col)
 
     # 提取独立列附加字段的值（从父实体属性中提取）
     extra_column_values: dict = {}   # {target_col: value}
@@ -3540,17 +3723,13 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
     local_logger = get_logger()
     written = 0
 
-    conn = sqlite3.connect(db_path, timeout=30)
+    conn = sqlite3.connect(db_path, timeout=ATTR_DB_TIMEOUT)
     try:
         if mode in (ATTR_MODE_LIST, ATTR_MODE_MULTI, ATTR_MODE_COMM):
             # --- 列表展开模式（含 multi 模式的列表部分、comm 通讯模式）---
             array_path = cfg.get("array_path", "")
-            key_field = cfg.get("key_field", "")
             compare_limit = int(cfg.get("compare_limit", 30))
-            # 去重键按「本实体映射」解析：类型级 key_field 可能不适用于本实体
-            # （多实体各写各的源字段名时），否则会因取不到 key 而整批被跳过。
-            key_field, key_target_col, key_fallback = _resolve_collect_key(
-                field_mapping, key_field)
+            # 去重键已在函数开头按「本实体映射」解析（建索引 / 去重 / 告警共用）
             if key_fallback and local_logger:
                 local_logger.warning(
                     "[attr] key_field=%r 不在实体 %s 的字段映射中，已自动改用 %r"
@@ -3578,8 +3757,34 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
             ).fetchall()
 
             lookup: dict[str, dict] = {}
+            key_counts: dict[str, int] = {}
             for row in existing_rows:
-                lookup[str(row[key_target_col])] = dict(row)
+                _k = str(row[key_target_col])
+                key_counts[_k] = key_counts.get(_k, 0) + 1
+                # 重复键保留 id 更大（更新）的那行，与原先「后写覆盖」一致
+                lookup[_k] = dict(row)
+
+            # 去重键不唯一时，同一 key 的历史行只能更新其中一行，其余永远匹配不上，
+            # 表会静默膨胀（真实事故：单表 67 万行，只因 key 全指向同一天）。
+            # 只在「窗口内重复行占比过半」或「不同键数不到数组元素数一半」时告警，
+            # 且每实体每小时最多一次，避免正常的新数据增长被误报成刷屏。
+            dup_rows = len(existing_rows) - len(lookup)
+            if local_logger and dup_rows > 0 and (
+                dup_rows * 2 >= len(existing_rows) or len(lookup) * 2 <= len(array)
+            ):
+                warn_sig = (tbl, entity_id, key_target_col)
+                now_ts = time.time()
+                if now_ts - _ATTR_DUP_KEY_WARNED.get(warn_sig, 0) >= 3600:
+                    _ATTR_DUP_KEY_WARNED[warn_sig] = now_ts
+                    dominant_key, dominant_n = max(key_counts.items(), key=lambda kv: kv[1])
+                    local_logger.warning(
+                        "[attr] 去重键疑似不唯一 table=%s entity_id=%s key_col=%s："
+                        "最近 %d 行只有 %d 个不同键（重复 %d 行，最多的是 %r 出现 %d 次）。"
+                        "重复行无法被去重更新、只会持续累积，请检查该类型的 key_field=%r "
+                        "是否指向每条记录唯一且稳定的字段",
+                        tbl, entity_id, key_target_col, len(existing_rows), len(lookup),
+                        dup_rows, dominant_key, dominant_n, cfg.get("key_field", ""),
+                    )
 
             # 首次采集：表中无数据，INSERT不带独立列，循环后仅给最新行追加
             # 后续采集：表中已有数据，INSERT/UPDATE随行写入独立列
@@ -3656,6 +3861,10 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
                     existing = lookup[key_str]
                     changed = False
                     for target_col, new_val in row_data.items():
+                        if target_col == "datetime":
+                            # 采集时间每轮都不同，参与比较等于「每轮必变」，
+                            # 会把整批已有行重复 UPDATE（与字段快照模式一致：跳过）
+                            continue
                         old_val = existing.get(target_col)
                         if old_val is None and new_val is None:
                             continue
@@ -3698,6 +3907,10 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
                     existing = lookup[key_str]
                     changed = False
                     for target_col, new_val in row_data.items():
+                        if target_col == "datetime":
+                            # 采集时间每轮都不同，参与比较等于「每轮必变」，
+                            # 会把整批已有行重复 UPDATE（与字段快照模式一致：跳过）
+                            continue
                         old_val = existing.get(target_col)
                         if old_val is None and new_val is None:
                             continue
@@ -3925,7 +4138,117 @@ def _get_all_attr_entities(db_path: str, collect_mode: str | None = None) -> lis
 # =========================================================================== #
 #  属性提取：定时轮询                                                              #
 # =========================================================================== #
+# 采集连接的等待时间：宁可本轮失败下一轮再来，也不要把 executor 线程占住几十秒
+ATTR_DB_TIMEOUT = 5
+# 进程内「表结构已验证」缓存：同一类型 + 同一映射只 ensure 一次
+_ATTR_TABLE_READY: dict[tuple, bool] = {}
+
+
+def _attr_enabled(hass: HomeAssistant) -> bool:
+    """属性提取总开关（系统配置 → 属性提取）。默认开启。"""
+    return bool(hass.data.get(DOMAIN, {}).get("attr_enabled", True))
+
+
+def _attr_phase(key: str, interval_min: int) -> int:
+    """首次采集的稳定相位（0 ~ interval*60 秒），用于把一批配置打散。"""
+    span = max(1, int(interval_min) * 60)
+    return int(hashlib.md5(key.encode("utf-8")).hexdigest()[:8], 16) % span
+
+
+def _attr_text_to_ts(text, tz_offset: int = 0) -> int:
+    """HA 本地时间字符串 → epoch；解析失败返回 0。
+
+    采集写入的是「UTC + tz_offset」的墙钟字符串，这里按同一口径反算，
+    不能直接用 strptime().timestamp()（容器 OS 时区可能不是 HA 配置的时区）。
+    """
+    s = str(text or "").strip()[:19]
+    if not s:
+        return 0
+    try:
+        dt = datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        return int(dt.timestamp()) - int(tz_offset or 0) * 3600
+    except ValueError:
+        return 0
+
+
+def _attr_state_load(db_path: str, pairs: list[tuple[str, str]], tz_offset: int = 0) -> dict:
+    """读取采集状态；没有记录的用「数据表最后一条 datetime」作为上次采集时间参考。"""
+    out: dict[tuple[str, str], dict] = {}
+    if not pairs:
+        return out
+    conn = sqlite3.connect(db_path, timeout=ATTR_DB_TIMEOUT)
+    try:
+        conn.row_factory = sqlite3.Row
+        for r in conn.execute(
+            f"SELECT entity_id, attr_type, last_ts, last_ok, fail_count "
+            f"FROM {TABLE_ATTR_POLL_STATE}"
+        ).fetchall():
+            out[(r["entity_id"], r["attr_type"])] = {
+                "last_ts": int(r["last_ts"] or 0),
+                "last_ok": int(r["last_ok"] or 0),
+                "fail_count": int(r["fail_count"] or 0),
+                "seeded": False,
+            }
+        for eid, atype in pairs:
+            key = (eid, atype)
+            if key in out or not atype:
+                continue
+            ts = 0
+            try:
+                r = conn.execute(
+                    f'SELECT MAX(datetime) AS t FROM "{get_attr_table_name(atype)}" '
+                    "WHERE entity_id = ?",
+                    (eid,),
+                ).fetchone()
+                if r and r["t"]:
+                    ts = _attr_text_to_ts(r["t"], tz_offset)
+            except sqlite3.Error:
+                ts = 0  # 孤儿类型：表还没建
+            out[key] = {"last_ts": ts, "last_ok": 1, "fail_count": 0, "seeded": True}
+        return out
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+
+
+def _attr_state_save(db_path: str, updates: dict) -> None:
+    """批量写入采集状态：{(entity_id, attr_type): (last_ts, ok, fail_count)}。"""
+    if not updates:
+        return
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = sqlite3.connect(db_path, timeout=ATTR_DB_TIMEOUT)
+    try:
+        conn.executemany(
+            f"INSERT INTO {TABLE_ATTR_POLL_STATE} "
+            "(entity_id, attr_type, last_ts, last_ok, fail_count, updated_at) "
+            "VALUES (?,?,?,?,?,?) ON CONFLICT(entity_id, attr_type) DO UPDATE SET "
+            "last_ts=excluded.last_ts, last_ok=excluded.last_ok, "
+            "fail_count=excluded.fail_count, updated_at=excluded.updated_at",
+            [
+                (eid, atype, int(ts), int(ok), int(fc), now)
+                for (eid, atype), (ts, ok, fc) in updates.items()
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
 async def _async_attr_poll(hass: HomeAssistant, db_path: str, now=None) -> None:
+    """每分钟入口：开关检查 + 防重入，再跑一轮采集。"""
+    if not _attr_enabled(hass):
+        return
+    if hass.data.get(DOMAIN, {}).get("attr_poll_running"):
+        # 上一轮还没跑完（例如某个实体等锁）：直接跳过，避免多轮叠加把线程池占满
+        return
+    hass.data[DOMAIN]["attr_poll_running"] = True
+    try:
+        await _attr_poll_round(hass, db_path, now)
+    finally:
+        hass.data[DOMAIN]["attr_poll_running"] = False
+
+
+async def _attr_poll_round(hass: HomeAssistant, db_path: str, now=None) -> None:
     """每分钟执行一次：检查哪些 poll 模式的属性实体到了采集时间。"""
     now_ts = time.time()
 
@@ -3948,6 +4271,17 @@ async def _async_attr_poll(hass: HomeAssistant, db_path: str, now=None) -> None:
     # 按类型累计本次采集写入数
     poll_stats: dict[str, int] = {}
 
+    # 读取持久化采集状态（重启后据此延续间隔，不再立刻重采）
+    try:
+        state_map = await hass.async_add_executor_job(
+            _attr_state_load, db_path,
+            [(e["entity_id"], e.get("attr_type", "")) for e in attr_entities],
+            tz,
+        )
+    except Exception:
+        state_map = {}
+    state_updates: dict[tuple[str, str], tuple[int, int, int]] = {}
+
     for ent in attr_entities:
         entity_id = ent["entity_id"]
         attr_type = ent.get("attr_type", "")
@@ -3955,30 +4289,46 @@ async def _async_attr_poll(hass: HomeAssistant, db_path: str, now=None) -> None:
         round_minute = int(ent.get("round_minute", 0))
         dedup_key = f"{entity_id}|{attr_type}"
         local_logger = get_logger()
+        key = (entity_id, attr_type)
 
-        if round_minute:
-            # 整分钟采集：只在分钟数为 interval 的整倍数时采集
-            if interval_min < 1:
-                interval_min = 1
-            current_minute = datetime.now().minute
-            if current_minute % interval_min != 0:
-                continue
-            # 防止同一分钟重复采集
-            last_minute = hass.data[DOMAIN].setdefault("last_attr_poll_minute", {}).get(dedup_key, -1)
-            if last_minute == current_minute:
-                if local_logger:
-                    local_logger.info("[attr] 跳过 %s (本分钟已采集) dedup_key=%s", entity_id, dedup_key)
-                continue
-        else:
-            # 普通间隔采集
-            last_ts = hass.data[DOMAIN].get("last_attr_poll", {}).get(dedup_key, 0)
-            if now_ts - last_ts < interval_min * 60:
-                continue
+        if interval_min < 1:
+            interval_min = 1
+        interval_sec = interval_min * 60
+
+        st = state_map.get(key) or {}
+        last_ts = int(st.get("last_ts") or 0)
+        last_ok = int(st.get("last_ok", 1))
+        fail_count = int(st.get("fail_count", 0))
+
+        if not last_ts:
+            if round_minute:
+                # 整分钟采集：交给分钟对齐决定（新配置最多等一个对齐点）
+                last_ts = int(now_ts - interval_sec)
+            else:
+                # 普通间隔：错峰 0~5 分钟内首采
+                last_ts = int(
+                    now_ts - interval_sec + _attr_phase(dedup_key, min(interval_min, 5))
+                )
+            state_updates[key] = (last_ts, 1, 0)
+        elif st.get("seeded"):
+            # 首次见到（升级后）：把「数据表最后一条」作为基准持久化，
+            # 避免之后每一轮都去 MAX(datetime) 查一遍
+            state_updates[key] = (last_ts, 1, 0)
+
+        # 失败重试：连续失败 < 3 次时 5 分钟后再试，之后恢复常规间隔
+        retry_sec = 300 if (not last_ok and fail_count < 3) else interval_sec
+        if now_ts - last_ts < retry_sec:
+            continue
+        # 整分钟采集：仍要求分钟对齐（间隔判断已在上面做过）
+        if round_minute and datetime.now().minute % interval_min != 0:
+            continue
 
         state_obj = hass.states.get(entity_id)
         if not state_obj:
             continue
 
+        written = 0
+        ok = True
         try:
             # 把 datetime 注入到 state_obj 的临时属性中（供 _attr_collect_for_entity 使用）
             cfg = dict(ent)
@@ -3991,18 +4341,27 @@ async def _async_attr_poll(hass: HomeAssistant, db_path: str, now=None) -> None:
                 if atype:
                     poll_stats[atype] = poll_stats.get(atype, 0) + written
         except Exception:
+            ok = False
             local_logger = get_logger()
             if local_logger:
                 local_logger.exception("[attr] 属性轮询写入异常 entity_id=%s", entity_id)
 
-        # 更新最后采集时间
-        hass.data[DOMAIN].setdefault("last_attr_poll", {})[dedup_key] = now_ts
-        if round_minute:
-            hass.data[DOMAIN].setdefault("last_attr_poll_minute", {})[dedup_key] = datetime.now().minute
+        # 记录本次尝试（成功清零失败计数；失败累计，用于 5 分钟退避）
+        state_updates[key] = (
+            int(now_ts),
+            1 if ok else 0,
+            0 if ok else fail_count + 1,
+        )
 
         if local_logger:
             local_logger.info("[attr] 采集完成 %s attr_type=%s written=%s dedup_key=%s",
                               entity_id, attr_type, written, dedup_key)
+
+    if state_updates:
+        try:
+            await hass.async_add_executor_job(_attr_state_save, db_path, state_updates)
+        except Exception:
+            _LOGGER.debug("[attr] 保存采集状态失败", exc_info=True)
 
     # 存储本次轮询的按类型统计
     if poll_stats:
@@ -4027,6 +4386,8 @@ async def _async_attr_manual_trigger(hass: HomeAssistant, db_path: str,
     dt_str = _get_local_now_str(tz)
     written_total = 0
     triggered = 0
+    per_type: dict[str, int] = {}
+    state_updates: dict[tuple[str, str], tuple[int, int, int]] = {}
 
     if local_logger:
         local_logger.info("[attr] 手动触发开始 type_name=%s", type_name or "_all")
@@ -4057,23 +4418,42 @@ async def _async_attr_manual_trigger(hass: HomeAssistant, db_path: str,
         state_obj = hass.states.get(eid)
         if not state_obj or state_obj.state in ("unavailable", "unknown", None):
             continue
+        ok = True
+        written = 0
         try:
             written = await hass.async_add_executor_job(
                 _attr_collect_for_entity, db_path, eid, cfg, state_obj, dt_str, True,
             )
             written_total += written
+            atype = str(cfg.get("attr_type") or "")
+            if atype:
+                per_type[atype] = per_type.get(atype, 0) + written
         except Exception:
+            ok = False
             if local_logger:
                 local_logger.exception("[attr] 手动触发采集异常 entity_id=%s", eid)
+        # 手动触发也算一次采集，写入状态避免紧接着又被定时轮询采一次
+        state_updates[(eid, str(cfg.get("attr_type") or ""))] = (
+            int(time.time()), 1 if ok else 0, 0 if ok else 1,
+        )
         triggered += 1
 
-    # 存储上次触发统计到 hass.data
+    if state_updates:
+        try:
+            await hass.async_add_executor_job(_attr_state_save, db_path, state_updates)
+        except Exception:
+            _LOGGER.debug("[attr] 保存手动触发状态失败", exc_info=True)
+
+    # 存储上次触发统计到 hass.data（按类型分别记录，「触发全部」也能刷新各类型）
     if not hass.data.get(DOMAIN):
         hass.data[DOMAIN] = {}
     stats = hass.data[DOMAIN].get("_attr_trigger_stats", {})
-    if type_name or not type_name:
-        label = type_name or "_all"
-        stats[label] = {"count": written_total, "time": dt_str}
+    if type_name:
+        stats[type_name] = {"count": written_total, "time": dt_str}
+    else:
+        for tn, cnt in per_type.items():
+            stats[tn] = {"count": cnt, "time": dt_str}
+        stats["_all"] = {"count": written_total, "time": dt_str}
     hass.data[DOMAIN]["_attr_trigger_stats"] = stats
 
     if local_logger:
@@ -4091,6 +4471,8 @@ async def _async_attr_manual_trigger(hass: HomeAssistant, db_path: str,
 async def _async_attr_event(hass: HomeAssistant, db_path: str, entity_id: str,
                              old_state, new_state) -> None:
     """处理 event 模式属性实体的状态变化事件。"""
+    if not _attr_enabled(hass):
+        return
     if not new_state:
         return
 
@@ -4627,6 +5009,13 @@ async def _async_state_changed(hass: HomeAssistant, db_path: str, event: Event) 
     entity_id = event.data.get("entity_id")
     old_state = event.data.get("old_state")
     new_state = event.data.get("new_state")
+    # HA 原生自动化归因：本次状态变化的 context.id（自动化动作携带自己的运行上下文）
+    ha_context_id = ""
+    try:
+        _ctx = getattr(new_state, "context", None) or getattr(event, "context", None)
+        ha_context_id = str(getattr(_ctx, "id", "") or "")
+    except Exception:
+        ha_context_id = ""
 
     if not entity_id or not new_state:
         return
@@ -4813,10 +5202,13 @@ async def _async_state_changed(hass: HomeAssistant, db_path: str, event: Event) 
             init_state_attr = f"[{entry}]"
 
         try:
-            await hass.async_add_executor_job(
+            _record_id = await hass.async_add_executor_job(
                 _insert_device_on_record, db_path, entity_id, name, now_str, on_power, room,
-                pending_json_path, init_state_attr,
+                pending_json_path, init_state_attr, ha_context_id,
             )
+            # 信息中心：延迟 4 秒读最终状态后发事件（旁路，不阻塞）
+            if _record_id:
+                schedule_event(hass, db_path, _record_id, "on")
         except Exception:
             local_logger = get_logger()
             if local_logger:
@@ -4848,10 +5240,13 @@ async def _async_state_changed(hass: HomeAssistant, db_path: str, event: Event) 
                 entity_id, now_str, off_power or "N/A", name or "N/A", room or "N/A",
             )
         try:
-            await hass.async_add_executor_job(
+            _off_record_id = await hass.async_add_executor_job(
                 _update_device_off_record, db_path, entity_id, now_str, off_power,
-                pending_json_path,
+                pending_json_path, ha_context_id,
             )
+            # 信息中心：延迟 4 秒读最终状态后发事件（旁路，不阻塞）
+            if _off_record_id:
+                schedule_event(hass, db_path, _off_record_id, "off")
         except Exception:
             local_logger = get_logger()
             if local_logger:
@@ -5191,9 +5586,11 @@ def _register_api_views(hass: HomeAssistant, db_path: str) -> None:
         ApiKeyView,
         ApiSettingsView,
         DBViewerLoginView,
+        AdminVerifyView,
         VacuumTypeDefsView,
         VacuumConfigsView,
         AttrManualTriggerView,
+        AttrSwitchView,
         DbMaintainView,
         ClearTableView,
         DbAlterTableView,
@@ -5283,7 +5680,7 @@ def _register_api_views(hass: HomeAssistant, db_path: str) -> None:
     hass.http.register_view(MetricsSchemaView(db_path))
     hass.http.register_view(MetricsTestView(db_path))
     hass.http.register_view(MetricsSyncView(db_path))
-    hass.http.register_view(LogDataView(hass))
+    hass.http.register_view(LogDataView(hass, db_path))
     hass.http.register_view(EntityMonitorView(db_path, hass))
     hass.http.register_view(EntityStateView(db_path, hass))
     hass.http.register_view(AttrTypesView(db_path))
@@ -5297,13 +5694,18 @@ def _register_api_views(hass: HomeAssistant, db_path: str) -> None:
     hass.http.register_view(ApiKeyView(db_path))
     hass.http.register_view(ApiSettingsView(db_path))
     hass.http.register_view(DBViewerLoginView(db_path))
+    hass.http.register_view(AdminVerifyView(db_path))
     hass.http.register_view(VacuumTypeDefsView(db_path))
     hass.http.register_view(VacuumConfigsView(db_path))
     hass.http.register_view(AttrManualTriggerView(db_path))
+    hass.http.register_view(AttrSwitchView(db_path))
     hass.http.register_view(DbMaintainView(db_path))
     hass.http.register_view(ClearTableView(db_path))
     hass.http.register_view(DbAlterTableView(db_path))
     hass.http.register_view(QueryCatalogView(db_path))
+    # 信息中心（事件推送 + 历史查询 + 配置），逻辑全在 info_center.py
+    hass.http.register_view(DeviceEventsView(db_path))
+    hass.http.register_view(InfoCenterSettingsView(db_path))
     hass.http.register_view(RoutesTestView(db_path))
     hass.http.register_view(CreateTableView(db_path))
     hass.http.register_view(BatchEntityStateView(db_path))
@@ -5409,6 +5811,10 @@ def _register_api_views(hass: HomeAssistant, db_path: str) -> None:
     # 一生足迹 API（独立模块：配置管理 + 点写入 / 导入 / 重算 + 查询）
     from .footprint import register_api_views as _footprint_register_api_views
     _footprint_register_api_views(hass, db_path)
+
+    # 个人健康 API（独立子包：上报 / 查询 / 用户 / 指标 / 重建 / UI）
+    from .health import register_views as _health_register_views
+    _health_register_views(hass, db_path)
 
 
 # =========================================================================== #
@@ -5540,8 +5946,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN]["db_path"] = db_path
     hass.data[DOMAIN]["log_dir"] = log_dir
     hass.data[DOMAIN]["last_poll"] = {}  # 记录每个环境实体最后采集时间
-    hass.data[DOMAIN]["last_attr_poll"] = {}  # 记录每个属性实体最后采集时间
+    # 属性提取的「上次采集时间」已持久化到 attr_poll_state 表（重启后继续按间隔执行）
     hass.data[DOMAIN]["timezone"] = entry.options.get("timezone", DEFAULT_TIMEZONE)
+    # db_viewer 管理会话令牌（仅 bootstrap 接口用：密钥管理 / 改管理口令）。
+    # 启动时算一次，改口令时由 ApiSettingsView 刷新；数据接口一律只认 API Key。
+    try:
+        from .api_base import _make_admin_token, admin_password_is_default
+        hass.data[DOMAIN]["admin_token"] = await hass.async_add_executor_job(
+            _make_admin_token, db_path)
+        if await hass.async_add_executor_job(admin_password_is_default, db_path):
+            _LOGGER.warning(
+                "[HDS] db_viewer 管理口令仍是默认 admin —— 请尽快在 "
+                "「API 工具 → 密钥管理」里修改，否则局域网内任何人都能登录管理页并读取 API Key"
+            )
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("[HDS] 初始化管理会话令牌失败: %s", exc)
     hass.data[DOMAIN].setdefault("api_enabled", True)
     hass.data[DOMAIN].setdefault("db_viewer_enabled", True)
     hass.data[DOMAIN].setdefault("db_edit_enabled", True)
@@ -6036,6 +6455,52 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     cancel_bus = hass.bus.async_listen("state_changed", _internal_state_listener)
     hass.data[DOMAIN]["cancel_bus_listener"] = cancel_bus
 
+    # HA 原生自动化归因：把 automation_triggered 的 context.id 登记为来源。
+    # 自动化动作（含 delay 后的动作）产生的 state_changed 携带同一 context，
+    # 写 device_history 时由 _stamp_device_source 反查，标成 ha_automation。
+    @callback
+    def _automation_triggered_listener(event: Event) -> None:
+        try:
+            ctx = getattr(event, "context", None)
+            if ctx is None:
+                return
+            auto_eid = (event.data.get("entity_id") or "").strip()
+            if not auto_eid:
+                return
+            auto_name = (
+                event.data.get("name")
+                or event.data.get("friendly_name")
+                or auto_eid
+            )
+            _source_registry.register_context(
+                getattr(ctx, "id", ""),
+                SOURCE_TYPE_HA_AUTOMATION,
+                auto_eid,
+                auto_name,
+                getattr(ctx, "parent_id", "") or "",
+            )
+        except Exception as exc:
+            _LOGGER.debug("__init__.py:automation_triggered 忽略异常: %s", exc)
+
+    cancel_auto_bus = hass.bus.async_listen("automation_triggered", _automation_triggered_listener)
+    hass.data[DOMAIN]["cancel_auto_trigger_listener"] = cancel_auto_bus
+
+    # 脚本 / 嵌套动作：把子 context 指回父 context，便于沿 parent_id 上溯找到自动化
+    @callback
+    def _script_started_listener(event: Event) -> None:
+        try:
+            ctx = getattr(event, "context", None)
+            if ctx is None:
+                return
+            _source_registry.register_context_parent(
+                getattr(ctx, "id", ""), getattr(ctx, "parent_id", "") or ""
+            )
+        except Exception as exc:
+            _LOGGER.debug("__init__.py:script_started 忽略异常: %s", exc)
+
+    cancel_script_bus = hass.bus.async_listen("script_started", _script_started_listener)
+    hass.data[DOMAIN]["cancel_script_started_listener"] = cancel_script_bus
+
     # 扫地机器人：监听 state_changed 事件（坐标变化时触发多实体快照采集）
     async def _vacuum_state_listener(event: Event) -> None:
         entity_id = event.data.get("entity_id")
@@ -6067,6 +6532,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN]["cancel_env_poll"] = cancel_poll
 
     # 属性类：整秒轮询（second=0 对齐分钟边界，确保 round_minute 整分钟采集精确）
+    # 总开关：系统配置 → 属性提取（默认开）；停用后只跳过自动采集，手动触发仍可用
+    try:
+        from .app_settings import get_value as _get_setting
+        hass.data[DOMAIN]["attr_enabled"] = (
+            await hass.async_add_executor_job(_get_setting, db_path, "attr_enabled", "1")
+        ) != "0"
+    except Exception:  # noqa: BLE001
+        hass.data[DOMAIN]["attr_enabled"] = True
+
     async def _attr_poll_callback(now=None) -> None:
         try:
             await _async_attr_poll(hass, db_path, now)
@@ -6249,6 +6723,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _LOGGER.exception("[daily_stats] 日积月累启动失败")
     hass.async_create_background_task(_start_daily_stats(), "start_daily_stats")
 
+    # 启动个人健康（后台：恢复用户实体 + 5 分钟兜底刷新）
+    from .health import async_start as _health_async_start
+    hass.async_create_background_task(
+        _health_async_start(hass, db_path), "start_personal_health"
+    )
+
     # 启动设备桥接（延迟后台，不阻塞 HA 启动）
     from .bridge import BridgeManager
     bridge_manager = BridgeManager(hass, db_path, entry.entry_id)
@@ -6333,10 +6813,18 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except Exception:
             _LOGGER.debug("[entity_group] 管理器停止异常", exc_info=True)
 
-    for key in ("cancel_bus_listener", "cancel_env_poll", "cancel_attr_poll", "cancel_file_src", "cancel_api_src", "cancel_midnight_split", "cancel_correction_scan", "cancel_daily_summary", "cancel_backup_tick"):
+    _source_registry.clear()
+    for key in ("cancel_bus_listener", "cancel_auto_trigger_listener", "cancel_script_started_listener", "cancel_env_poll", "cancel_attr_poll", "cancel_file_src", "cancel_api_src", "cancel_midnight_split", "cancel_correction_scan", "cancel_daily_summary", "cancel_backup_tick"):
         cancel = hass.data.get(DOMAIN, {}).get(key)
         if cancel:
             cancel()
+
+    # 停止个人健康（移除动态实体/设备，取消 dispatcher）
+    try:
+        from .health import async_unload as _health_async_unload
+        await _health_async_unload(hass)
+    except Exception:  # noqa: BLE001
+        _LOGGER.exception("[ph] 个人健康停止异常")
 
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:

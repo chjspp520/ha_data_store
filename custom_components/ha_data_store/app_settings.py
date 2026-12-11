@@ -20,6 +20,38 @@ from .const import TABLE_API_SETTINGS
 _LOGGER = logging.getLogger(__name__)
 
 
+def get_value(db_path: str, key: str, default: str = "") -> str:
+    """读取标量设置；记录缺失 / 库不可读 → 返回 default。"""
+    try:
+        conn = sqlite3.connect(db_path, timeout=30)
+        try:
+            row = conn.execute(
+                f"SELECT svalue FROM {TABLE_API_SETTINGS} WHERE skey = ?", (key,)
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        return default
+    if not row or row[0] is None:
+        return default
+    return str(row[0])
+
+
+def set_value(db_path: str, key: str, value) -> str:
+    """写入标量设置（字符串）。"""
+    text = str(value)
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        conn.execute(
+            f"INSERT OR REPLACE INTO {TABLE_API_SETTINGS} (skey, svalue) VALUES (?, ?)",
+            (key, text),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return text
+
+
 def get_list(db_path: str, key: str) -> list[str]:
     """读取列表设置；记录缺失 / JSON 非法 / 库不可读 → 一律返回空列表。"""
     try:

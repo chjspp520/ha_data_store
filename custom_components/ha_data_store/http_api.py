@@ -50,7 +50,8 @@
 """
 from __future__ import annotations
 
-import hashlib
+import hmac
+import html as _html
 import json
 import logging
 import os
@@ -129,7 +130,9 @@ from .const import (
 )
 from .api_base import (
     _BaseDBView, _format_ts_ms, _get_client_ip, _get_local_iso,
-    _is_internal_table, _json_field, _parse_id_list, _table_columns,
+    _is_internal_table, _json_field, _make_admin_token, _parse_id_list,
+    _table_columns, ensure_security_storage, hash_api_key, hash_password,
+    verify_admin_password,
 )
 from .api_action_log import ActionLogView, _link_device_history_to_actions
 from .api_automations import (AutomationItemView, AutomationLogsView,
@@ -182,7 +185,7 @@ from .recent_devices import (
     get_window_days,
     set_exclude_entities,
 )
-from .app_settings import get_list, set_list
+from .app_settings import get_list, get_value, set_list, set_value
 from .insights import build_timeline_sync, compute_room_occupancy_sync
 from .metrics import (
     compute_metrics_query_sync,
@@ -293,17 +296,8 @@ def _is_private_ip(ip: str) -> bool:
 
 
 def _make_auth_token(db_path: str) -> str:
-    pw = "admin"
-    try:
-        conn = sqlite3.connect(db_path, timeout=30)
-        row = conn.execute(
-            f"SELECT svalue FROM {TABLE_API_SETTINGS} WHERE skey='admin_password'"
-        ).fetchone()
-        if row: pw = row[0]
-        conn.close()
-    except Exception as exc:
-        _LOGGER.debug("http_api.py:246 忽略异常: %s", exc)
-    return hashlib.sha256(f"hds_auth_{pw}".encode()).hexdigest()
+    """db_viewer 登录会话令牌（实现已下沉到 api_base，供统一鉴权层复用）。"""
+    return _make_admin_token(db_path)
 
 
 
@@ -5844,14 +5838,17 @@ class DBViewerDataView(_BaseDBView):
             try:
                 conn.row_factory = sqlite3.Row
 
-                # 获取所有表名
+                # 获取可浏览表名（内部配置/密钥表不对 API Key 暴露）
                 cursor = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
                 )
-                tables = [row[0] for row in cursor.fetchall()]
+                tables = [row[0] for row in cursor.fetchall() if not _is_internal_table(row[0])]
 
                 result: dict[str, Any] = {"tables": tables}
 
+                if table and _is_internal_table(table):
+                    result["error"] = "内部表不允许通过数据库浏览器访问"
+                    return result
                 if not table or table not in tables:
                     return result
 
@@ -6017,6 +6014,8 @@ class DBViewerUpdateView(_BaseDBView):
 
         if not table or not column or row_id <= 0:
             return self.json({"success": False, "error": "缺少 table / row_id / column 参数"}, status_code=400)
+        if _is_internal_table(table):
+            return self.json({"success": False, "error": "内部表不允许通过数据库浏览器修改"}, status_code=400)
 
         # NULL 特殊处理：value 为 None 或空字符串时设为 None
         if value is None:
@@ -6739,10 +6738,15 @@ class MetricsSyncView(_BaseDBView):
 #     挂载路径: GET /api/device_energy/db_viewer                               #
 # ========================================================================== #
 class DBViewerView(_BaseDBView):
-    """数据库浏览器 HTML 页面（同网段 + 登录保护）。"""
+    """数据库浏览器 HTML 页面（同网段 + 登录保护）。
+
+    注意：这是唯一允许匿名的**页面**（未登录时只返回登录表单，不含任何数据）；
+    页面里注入的 API Key 才是后续所有数据接口的凭证。
+    """
 
     url = "/api/ha_data_store/db_viewer"
     name = "api:ha_data_store:db_viewer"
+    auth_public = True
 
     async def get(self, request: web.Request) -> web.Response:
         hass: HomeAssistant = request.app["hass"]
@@ -6762,23 +6766,42 @@ class DBViewerView(_BaseDBView):
         token = request.cookies.get("hds_auth", "")
         if token == _make_auth_token(self._db_path):
             html = await _load_db_viewer_html(hass)
-            # 注入第一个 API Key 到 JS 全局变量
+            # 页面会话 Key：DB 只存哈希，仅本次 HTML 注入明文（同旧行为，但不落库明文）
             first_key = ""
             try:
+                ensure_security_storage(self._db_path)
                 conn = sqlite3.connect(self._db_path)
-                row = conn.execute(
-                    f"SELECT key FROM {TABLE_API_KEYS} WHERE enabled = 1 ORDER BY id LIMIT 1"
-                ).fetchone()
-                if row: first_key = row[0]
-                conn.close()
+                try:
+                    conn.execute(
+                        f"DELETE FROM {TABLE_API_KEYS} WHERE name = '__db_viewer__'"
+                    )
+                    first_key = secrets.token_hex(16)
+                    conn.execute(
+                        f"INSERT INTO {TABLE_API_KEYS} (key, key_prefix, name, enabled, created_at) "
+                        "VALUES (?, ?, '__db_viewer__', 1, ?)",
+                        (hash_api_key(first_key), first_key[:8],
+                         datetime.utcnow().isoformat()),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
             except Exception as exc:
-                _LOGGER.debug("http_api.py:9690 忽略异常: %s", exc)
-            # 注入第一个 API Key + 集成版本号到 JS 全局变量
-            inject = 'window.__HDS_VERSION__="' + VERSION + '";\n'
+                _LOGGER.warning("创建 db_viewer 会话 Key 失败: %s", exc)
+            # 注入第一个 API Key + 集成版本号到 JS 全局变量。
+            # 注意：**不能匹配固定换行**——db_viewer.html 在 Windows 下是 CRLF，
+            # 旧写法 "<script>\n// ===..." 永远匹配不到（静默失败），页面拿不到 Key，
+            # v6.6.6 起所有管理接口都要 Key，表现就是「个人健康不能新增用户」。
+            # 这里直接插到第一个 <script> 之后，与换行符/注释内容无关。
+            inject = 'window.__HDS_VERSION__=' + json.dumps(VERSION) + ';\n'
             if first_key:
-                inject += 'window.__HDS_FIRST_KEY__="' + first_key + '";\n'
-            html = html.replace("<script>\n// ==============================",
-                                "<script>\n" + inject + "// ==============================")
+                inject += 'window.__HDS_FIRST_KEY__=' + json.dumps(first_key) + ';\n'
+            tag = "<script>"
+            pos = html.find(tag)
+            if pos >= 0:
+                pos += len(tag)
+                html = html[:pos] + "\n" + inject + html[pos:]
+            else:
+                _LOGGER.warning("db_viewer.html 中未找到 <script>，API Key 未注入")
             # 关键：禁止浏览器缓存本页面。
             # 页面是整份内联 HTML（含全部 JS/CSS），若被浏览器缓存，
             # 服务端虽已热重载新内容，浏览器仍会用旧副本 → 出现"界面/逻辑不更新"
@@ -6790,7 +6813,7 @@ class DBViewerView(_BaseDBView):
             )
         # 未登录 → 返回登录页
         error = request.query.get("error", "")
-        login_html = _LOGIN_HTML.replace("{error}", error)
+        login_html = _LOGIN_HTML.replace("{error}", _html.escape(str(error or "")))
         return web.Response(
             text=login_html, content_type="text/html", charset="utf-8",
             headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
@@ -6806,27 +6829,21 @@ class DBViewerLoginView(_BaseDBView):
 
     url = "/api/ha_data_store/db_viewer/login"
     name = "api:ha_data_store:db_viewer_login"
+    auth_public = True
 
     async def post(self, request: web.Request) -> web.Response:
         db_path = self._db_path
+        hass: HomeAssistant = request.app["hass"]
         try:
             body = await request.post()
             pw = body.get("password", "")
         except Exception:
             return web.Response(text="Invalid request", status=400)
-        # 校验密码
-        stored = ""
-        try:
-            conn = sqlite3.connect(db_path, timeout=30)
-            row = conn.execute(
-                f"SELECT svalue FROM {TABLE_API_SETTINGS} WHERE skey='admin_password'"
-            ).fetchone()
-            if row: stored = row[0]
-            conn.close()
-        except Exception as exc:
-            _LOGGER.debug("http_api.py:9742 忽略异常: %s", exc)
-        if pw and pw == stored:
+        # 校验密码（数据库只存 PBKDF2 哈希）
+        if pw and verify_admin_password(db_path, str(pw)):
             token = _make_auth_token(db_path)
+            # 会话令牌缓存：bootstrap 接口（密钥管理）用它放行；改口令时同步刷新
+            hass.data.setdefault(DOMAIN, {})["admin_token"] = token
             resp = web.Response(status=302, headers={"Location": "/api/ha_data_store/db_viewer"})
             resp.set_cookie("hds_auth", token, max_age=86400, httponly=True, samesite="Strict")
             return resp
@@ -6841,14 +6858,43 @@ class DBViewerLoginView(_BaseDBView):
 #     挂载路径: GET /api/ha_data_store/logs/data                               #
 #     参数: date (可选，指定日期返回日志内容; 不指定返回日志文件列表)                #
 # ========================================================================== #
+class AdminVerifyView(_BaseDBView):
+    """POST /api/ha_data_store/admin/verify — 校验管理员密码（不改变任何状态）。
+
+    仅用于 db_viewer 的前端二次确认（如「显示全部表」），密码仍以哈希校验。
+    """
+
+    url = "/api/ha_data_store/admin/verify"
+    name = "api:ha_data_store:admin_verify"
+    auth_allow_admin = True
+
+    async def post(self, request: web.Request) -> web.Response:
+        db_path = self._db_path
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        pw = str(body.get("password") or "").strip()
+        if not pw:
+            return self.json({"success": False, "error": "密码不能为空"}, status_code=400)
+        if not verify_admin_password(db_path, pw):
+            return self.json({"success": False, "error": "管理员密码错误"}, status_code=403)
+        return self.json({"success": True})
+
+
 class LogDataView(_BaseDBView):
     """日志查看数据 API：列出日志文件或读取指定日期日志内容。"""
 
     url = "/api/ha_data_store/logs/data"
     name = "api:ha_data_store:logs_data"
+    # 日志查看属于 db_viewer 管理功能：允许已登录的管理会话，
+    # 避免页面注入的 API Key 被禁用/删除后连日志都打不开。
+    auth_allow_admin = True
 
-    def __init__(self, hass: HomeAssistant) -> None:
-        super().__init__("")  # db_path not needed
+    def __init__(self, hass: HomeAssistant, db_path: str) -> None:
+        super().__init__(db_path)  # 管理会话校验 / 日志目录都依赖真实 db_path 上下文
         self._hass = hass
 
     async def get(self, request: web.Request) -> web.Response:
@@ -7626,6 +7672,16 @@ class AttrTypesView(_BaseDBView):
                     else:
                         row["collect_mode"] = ""
                         row["collect_interval"] = 30
+
+                # 每个类型「最后一条数据的 datetime」：重启后内存统计会清空，
+                # 前端用它兜底显示真实的采集时间（表不存在 = 孤儿类型，留空）
+                for row in rows:
+                    tbl = get_attr_table_name(row["type_name"])
+                    try:
+                        r = conn.execute(f'SELECT MAX(datetime) AS t FROM "{tbl}"').fetchone()
+                        row["last_data_time"] = (r[0] if r and r[0] else "")
+                    except sqlite3.Error:
+                        row["last_data_time"] = ""
 
                 return rows
             finally:
@@ -8468,31 +8524,31 @@ class StatsView(_BaseDBView):
 # ========================================================================== #
 #  API Key 管理                                                               #
 # ========================================================================== #
+def _verify_admin_password(db_path: str, pw: str) -> bool:
+    """校验 db_viewer 管理口令（密钥创建/删除的二次确认）。"""
+    if not pw:
+        return False
+    return verify_admin_password(db_path, str(pw))
+
+
 class ApiKeyView(_BaseDBView):
 
     url = "/api/ha_data_store/apikey"
     name = "api:ha_data_store:apikey"
+    # bootstrap：一个 Key 都没有时，管理页要靠登录会话进来创建第一枚
+    auth_allow_admin = True
 
     async def get(self, request: web.Request) -> web.Response:
         db_path = self._db_path
         def _query():
+            ensure_security_storage(db_path)
             conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
-                keys = [dict(r) for r in conn.execute(
-                    f"SELECT id, key, name, enabled, created_at FROM {TABLE_API_KEYS} ORDER BY id"
+                return [dict(r) for r in conn.execute(
+                    f"SELECT id, key_prefix, name, enabled, created_at FROM {TABLE_API_KEYS} "
+                    "WHERE name <> '__db_viewer__' ORDER BY id"
                 ).fetchall()]
-                if not keys:
-                    dk = secrets.token_hex(16)
-                    conn.execute(
-                        f"INSERT INTO {TABLE_API_KEYS} (key, name, enabled, created_at) VALUES (?, 'default', 1, ?)",
-                        (dk, datetime.utcnow().isoformat()),
-                    )
-                    conn.commit()
-                    keys = [dict(r) for r in conn.execute(
-                        f"SELECT id, key, name, enabled, created_at FROM {TABLE_API_KEYS} ORDER BY id"
-                    ).fetchall()]
-                return keys
             finally:
                 conn.close()
         try:
@@ -8513,14 +8569,23 @@ class ApiKeyView(_BaseDBView):
             body = await request.json()
         except Exception:
             return self.json({"success": False, "error": "请求体不是合法的 JSON"}, status_code=400)
+        if not isinstance(body, dict):
+            return self.json({"success": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
+        # 二次确认：即使带了 Key，创建密钥也必须知道管理口令
+        if not await self._exec_in_executor(
+                hass, _verify_admin_password, db_path, str(body.get("admin_password") or "")):
+            return self.json({"success": False, "error": "管理口令错误"}, status_code=403)
         name = body.get("name", "").strip()
         def _create():
+            ensure_security_storage(db_path)
             conn = sqlite3.connect(db_path, timeout=30)
             try:
                 nk = secrets.token_hex(16)
                 conn.execute(
-                    f"INSERT INTO {TABLE_API_KEYS} (key, name, enabled, created_at) VALUES (?, ?, 1, ?)",
-                    (nk, name or "new key", datetime.utcnow().isoformat()),
+                    f"INSERT INTO {TABLE_API_KEYS} (key, key_prefix, name, enabled, created_at) "
+                    "VALUES (?, ?, ?, 1, ?)",
+                    (hash_api_key(nk), nk[:8], name or "new key",
+                     datetime.utcnow().isoformat()),
                 )
                 conn.commit()
                 return nk
@@ -8537,6 +8602,11 @@ class ApiKeyView(_BaseDBView):
         hass: HomeAssistant = request.app["hass"]
         if (resp := self._check_master_switch(hass)):
             return resp
+        # 二次确认：即使带了 Key，删除密钥也必须知道管理口令
+        if not await self._exec_in_executor(
+                hass, _verify_admin_password, db_path,
+                str(request.query.get("admin_password") or "")):
+            return self.json({"success": False, "error": "管理口令错误"}, status_code=403)
         kid = request.query.get("id", "").strip()
         if not kid:
             return self.json({"success": False, "error": "缺少 id"}, status_code=400)
@@ -8555,6 +8625,8 @@ class ApiSettingsView(_BaseDBView):
 
     url = "/api/ha_data_store/apikey/settings"
     name = "api:ha_data_store:apikey_settings"
+    # 改管理口令属于 bootstrap：允许 db_viewer 登录会话（否则改完口令页面立刻失效）
+    auth_allow_admin = True
 
     async def post(self, request: web.Request) -> web.Response:
         db_path = self._db_path
@@ -8565,33 +8637,33 @@ class ApiSettingsView(_BaseDBView):
             body = await request.json()
         except Exception:
             return self.json({"success": False, "error": "请求体不是合法的 JSON"}, status_code=400)
+        if not isinstance(body, dict):
+            return self.json({"success": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
         old_pw = body.get("old_password", "")
         new_pw = body.get("new_password", "")
         if not old_pw or not new_pw:
             return self.json({"success": False, "error": "需要旧密码和新密码"}, status_code=400)
         # 校验旧密码
-        def _check():
-            conn = sqlite3.connect(db_path, timeout=30)
-            try:
-                row = conn.execute(
-                    f"SELECT svalue FROM {TABLE_API_SETTINGS} WHERE skey='admin_password'"
-                ).fetchone()
-                return row and row[0] == old_pw
-            finally:
-                conn.close()
-        if not _check():
+        if not await self._exec_in_executor(hass, _verify_admin_password, db_path, old_pw):
             return self.json({"success": False, "error": "旧密码错误"}, status_code=403)
         def _update():
             conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.execute(
                     f"UPDATE {TABLE_API_SETTINGS} SET svalue=? WHERE skey='admin_password'",
-                    (new_pw,),
+                    (hash_password(str(new_pw)),),
+                )
+                # 改密立即撤销所有 db_viewer 页面会话 Key（旧页面不能再继续读数据）
+                conn.execute(
+                    f"DELETE FROM {TABLE_API_KEYS} WHERE name = '__db_viewer__'"
                 )
                 conn.commit()
             finally:
                 conn.close()
         await self._exec_in_executor(hass, _update)
+        # 口令已变 → 旧会话令牌立即失效；同步刷新缓存（当前登录的页面需重新登录）
+        hass.data.setdefault(DOMAIN, {})["admin_token"] = await self._exec_in_executor(
+            hass, _make_admin_token, db_path)
         return self.json({"success": True, "message": "密码已更新"})
 
 
@@ -8994,6 +9066,40 @@ class AttrManualTriggerView(_BaseDBView):
             return self.json({"success": False, "error": str(exc)}, status_code=500)
 
 
+class AttrSwitchView(_BaseDBView):
+    """属性提取总开关：GET 读取 / POST 设置（管理页同源或 API Key）。"""
+
+    url = "/api/ha_data_store/attr_switch"
+    name = "api:ha_data_store:attr_switch"
+
+    async def get(self, request: web.Request) -> web.Response:
+        if (resp := self._check_manage_or_api(request)):
+            return resp
+        hass: HomeAssistant = request.app["hass"]
+        raw = await self._exec_in_executor(
+            hass, get_value, self._db_path, "attr_enabled", "1"
+        )
+        return self.json({"success": True, "enabled": str(raw) != "0"})
+
+    async def post(self, request: web.Request) -> web.Response:
+        if (resp := self._check_manage_or_api(request)):
+            return resp
+        hass: HomeAssistant = request.app["hass"]
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        enabled = bool(body.get("enabled", True))
+        await self._exec_in_executor(
+            hass, set_value, self._db_path, "attr_enabled", "1" if enabled else "0"
+        )
+        # 运行时缓存：轮询/事件立刻生效，无需重启
+        hass.data.setdefault(DOMAIN, {})["attr_enabled"] = enabled
+        return self.json({"success": True, "enabled": enabled})
+
+
 # ========================================================================== #
 #  数据库维护：VACUUM 压缩 + 删表                                               #
 # ========================================================================== #
@@ -9084,24 +9190,7 @@ def _verify_admin(db_path: str, password: str) -> bool:
     """验证管理员密码。"""
     if not password:
         return False
-    conn = sqlite3.connect(db_path, timeout=30)
-    try:
-        conn.execute(
-            f"CREATE TABLE IF NOT EXISTS {TABLE_API_SETTINGS} ("
-            "skey TEXT PRIMARY KEY, svalue TEXT NOT NULL DEFAULT '')"
-        )
-        conn.execute(
-            f"INSERT OR IGNORE INTO {TABLE_API_SETTINGS} (skey, svalue) VALUES ('admin_password', 'admin')"
-        )
-        conn.commit()
-        row = conn.execute(
-            f"SELECT svalue FROM {TABLE_API_SETTINGS} WHERE skey = 'admin_password'"
-        ).fetchone()
-        return row and password == row[0]
-    except Exception:
-        return False
-    finally:
-        conn.close()
+    return verify_admin_password(db_path, str(password))
 
 
 # ========================================================================== #
@@ -9601,6 +9690,8 @@ class PushDataView(_BaseDBView):
 
     url = "/api/ha_data_store/push_data/{push_token}"
     name = "api:ha_data_store:push_data"
+    # 路径里的 push_token 就是该实体的读密钥（随机生成、可重置），handler 会校验 enabled
+    auth_public = True
 
     async def get(self, request: web.Request, push_token: str = "") -> web.Response:
         try:
@@ -9729,6 +9820,8 @@ class PushControlView(_BaseDBView):
 
     url = "/api/ha_data_store/push_control/{control_token}"
     name = "api:ha_data_store:push_control"
+    # 路径里的 control_token 就是控制密钥（随机生成、可重置），handler 会校验 enabled
+    auth_public = True
 
     async def post(self, request: web.Request, control_token: str = "") -> web.Response:
         try:
@@ -9784,6 +9877,8 @@ class PushCapabilitiesView(_BaseDBView):
 
     url = "/api/ha_data_store/push_capabilities/{control_token}"
     name = "api:ha_data_store:push_capabilities"
+    # 同 PushControlView：control_token 即密钥
+    auth_public = True
 
     async def get(self, request: web.Request, control_token: str = "") -> web.Response:
         try:
@@ -11195,6 +11290,7 @@ class PowerEnergyView(_BaseDBView):
             await self._exec_in_executor(hass, mgr.save_config, cfg)
             # 注意 register_entities 涉及平台 add_cb，必须在事件循环中调用
             mgr.register_entities(cfg)
+            mgr.ensure_timer()  # 首次登记时启动 30s 采样（未配置时是停着的）
             _lg = _log_local()
             if _lg:
                 _lg.info("[power] 登记功率计量 entity_id=%s slug=%s", entity_id, id_slug)
@@ -11229,6 +11325,7 @@ class PowerEnergyView(_BaseDBView):
             if cfg:
                 try:
                     mgr.register_entities(cfg)
+                    mgr.ensure_timer()  # 从回收站恢复后重新开始采样
                 except Exception:
                     _LOGGER.exception("[power] 恢复登记时注册实体失败 %s", entity_id)
             _lg = _log_local()
@@ -11281,6 +11378,8 @@ class PowerEnergyView(_BaseDBView):
                     ok += 1
                 except Exception:
                     _LOGGER.exception("[power] 批量恢复时注册实体失败 %s", cfg.get("entity_id"))
+            if ok:
+                mgr.ensure_timer()
             _lg = _log_local()
             if _lg:
                 _lg.info("[power] 一键还原回收站：恢复 %s/%s 条", ok, len(restored))

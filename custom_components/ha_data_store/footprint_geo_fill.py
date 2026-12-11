@@ -157,7 +157,10 @@ def ensure_bill_columns(conn: sqlite3.Connection) -> None:
 
 
 def ensure_comm_columns(conn: sqlite3.Connection, table: str) -> None:
-    _ensure_columns(conn, table, {"coord_source": "TEXT"})
+    _ensure_columns(conn, table, {
+        "province": "TEXT", "city": "TEXT", "district": "TEXT",
+        "coord_source": "TEXT",
+    })
 
 
 def _load_index(
@@ -403,7 +406,10 @@ def _fill_common(
                     (lon, lat, province, city, district, COORD_SOURCE, rid)
                 )
             else:
-                updates.append((_COORD_FMT.format(lon, lat), city, COORD_SOURCE, rid))
+                updates.append(
+                    (_COORD_FMT.format(lon, lat), city, province, city, district,
+                     COORD_SOURCE, rid)
+                )
             matched += 1
             if len(updates) >= _BATCH:
                 _flush(conn, table, kind, updates)
@@ -437,8 +443,11 @@ def _flush(conn: sqlite3.Connection, table: str, kind: str, updates: list) -> No
         )
     else:
         conn.executemany(
-            f"UPDATE {table} SET location_coordinate = ?, location = ?, coord_source = ? "
-            "WHERE id = ?",
+            f"UPDATE {table} SET location_coordinate = ?, location = ?, "
+            "province = COALESCE(NULLIF(?, ''), province), "
+            "city = COALESCE(NULLIF(?, ''), city), "
+            "district = COALESCE(NULLIF(?, ''), district), "
+            "coord_source = ? WHERE id = ?",
             updates,
         )
     conn.commit()
@@ -569,6 +578,123 @@ def fill_bill_coords(
     return out
 
 
+def fill_comm_admin(
+    db_path: str,
+    comm_table: str = DEFAULT_COMM_TABLE,
+    mode: str = "missing",
+    days: list | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    debounce: bool = False,
+) -> dict:
+    """只补通讯表的 province / city / district，不动坐标与 location。
+
+    用于升级后存量通讯记录：已有坐标、但新三列为空的行。
+    """
+    if debounce and not _debounce("comm_admin"):
+        return {"success": True, "skipped": True, "reason": "30 秒内已跑过"}
+    t0 = time.time()
+    ok, why = has_footprint_data(db_path)
+    if not ok:
+        return {"success": False, "error": why}
+    if not table_ok(comm_table):
+        return {"success": False, "error": f"非法表名: {comm_table}"}
+
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        ensure_comm_columns(conn, comm_table)
+        day_list = sorted({str(d).strip() for d in (days or []) if str(d).strip()})
+        if day_list:
+            min_day, max_day = day_list[0], day_list[-1]
+            only_days = set(day_list)
+        else:
+            rng = conn.execute(
+                f"SELECT MIN(date), MAX(date) FROM {TABLE_FOOTPRINT_POINTS}"
+            ).fetchone()
+            if not rng or not rng[0]:
+                return {"success": False, "error": "足迹表没有日期"}
+            min_day = start or rng[0]
+            max_day = end or rng[1]
+            only_days = None
+        index, times, prev_last = _load_index(conn, min_day, max_day, only_days)
+        if not index:
+            return {"success": True, "scanned": 0, "filled": 0}
+
+        where = [
+            "(COALESCE(province, '') = '' OR COALESCE(city, '') = '' "
+            "OR COALESCE(district, '') = '')"
+        ]
+        args: list = []
+        if day_list:
+            where.append("time >= ? AND time <= ?")
+            args.extend([min_day + " 00:00:00", max_day + " 23:59:59"])
+        else:
+            where.append("time >= ? AND time <= ?")
+            args.extend([min_day + " 00:00:00", max_day + " 23:59:59"])
+        rows = conn.execute(
+            f"SELECT id, time, location, province, city, district FROM {comm_table} "
+            f"WHERE {' AND '.join(where)}", tuple(args),
+        ).fetchall()
+
+        # 老数据的 location 本来就是市：先补 city，不覆盖已有值
+        conn.execute(
+            f"UPDATE {comm_table} SET city = location "
+            "WHERE COALESCE(city, '') = '' AND COALESCE(location, '') <> '' "
+            "AND time >= ? AND time <= ?",
+            (min_day + " 00:00:00", max_day + " 23:59:59"),
+        )
+
+        updates: list = []
+        kinds: dict[str, int] = defaultdict(int)
+        filled = 0
+        for rid, ttext, _loc, prov, city, district in rows:
+            dt = _parse_dt(ttext)
+            if dt is None:
+                continue
+            hit = _locate(dt.strftime("%Y-%m-%d"), dt, index, times, prev_last)
+            if hit is None:
+                continue
+            _lon, _lat, nprov, ncity, ndistrict, kind = hit
+            if not (nprov or ncity or ndistrict):
+                continue
+            if not ((nprov and not prov) or (ncity and not city) or (ndistrict and not district)):
+                continue
+            kinds[kind] += 1
+            updates.append((
+                nprov or "", nprov or "",
+                ncity or "", ncity or "",
+                ndistrict or "", ndistrict or "",
+                rid,
+            ))
+            filled += 1
+            if len(updates) >= _BATCH:
+                _flush_comm_admin(conn, comm_table, updates)
+                updates = []
+        if updates:
+            _flush_comm_admin(conn, comm_table, updates)
+        conn.commit()
+        return {
+            "success": True, "scanned": len(rows), "filled": filled,
+            "kinds": dict(kinds), "elapsed_ms": int((time.time() - t0) * 1000),
+        }
+    except sqlite3.Error as exc:
+        return {"success": False, "error": str(exc)}
+    finally:
+        conn.close()
+
+
+def _flush_comm_admin(conn: sqlite3.Connection, table: str, updates: list) -> None:
+    conn.executemany(
+        f"UPDATE {table} SET "
+        "province = CASE WHEN COALESCE(province, '') = '' AND ? <> '' THEN ? ELSE province END, "
+        "city = CASE WHEN COALESCE(city, '') = '' AND ? <> '' THEN ? ELSE city END, "
+        "district = CASE WHEN COALESCE(district, '') = '' AND ? <> '' THEN ? ELSE district END "
+        "WHERE id = ?",
+        updates,
+    )
+    conn.commit()
+
+
 def backfill(
     db_path: str,
     comm_table: str = DEFAULT_COMM_TABLE,
@@ -578,26 +704,45 @@ def backfill(
     end: str | None = None,
     window: float | None = None,
 ) -> dict:
-    """手动回填入口（target=comm / bill / both）。"""
+    """手动回填入口（target=comm / bill / both / health / all）。"""
     ok, why = has_footprint_data(db_path)
     if not ok:
         return {"success": False, "error": why}
     target = (target or "both").lower()
-    if target not in ("comm", "bill", "both"):
+    if target not in ("comm", "bill", "both", "health", "all"):
         target = "both"
     out: dict = {"success": True, "target": target, "mode": mode}
-    if target in ("comm", "both"):
+    if target in ("comm", "both", "all"):
         out["comm"] = fill_comm_coords(
             db_path, comm_table=comm_table, mode=mode, start=start, end=end,
         )
-    if target in ("bill", "both"):
+        try:
+            out["comm"]["admin"] = fill_comm_admin(
+                db_path, comm_table=comm_table, mode="missing",
+                start=start, end=end,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("[footprint] 通讯省市县补齐失败: %s", exc)
+            out["comm"]["admin"] = {"success": False, "error": str(exc)}
+    if target in ("bill", "both", "all"):
         out["bill"] = fill_bill_coords(
             db_path, mode=mode, start=start, end=end,
         )
-    if not out.get("comm", {}).get("success", True) and not out.get("bill", {}).get("success", True):
+    if target in ("health", "all"):
+        try:
+            from .health import geo as _health_geo
+            out["health"] = _health_geo.fill_health_coords(
+                db_path, mode=mode, start=start, end=end,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.exception("[footprint] 健康坐标回填失败")
+            out["health"] = {"success": False, "error": str(exc)}
+    ok_flags = [v.get("success", True) for v in out.values() if isinstance(v, dict)]
+    if ok_flags and not any(ok_flags):
         out["success"] = False
-        out["error"] = (
-            out.get("comm", {}).get("error") or out.get("bill", {}).get("error") or "回填失败"
+        out["error"] = next(
+            (v.get("error") for v in out.values() if isinstance(v, dict) and v.get("error")),
+            "回填失败",
         )
     return out
 
@@ -613,13 +758,26 @@ def auto_fill_day(
         _LOGGER.debug("[footprint] 跳过坐标回填：%s", why)
         return {"success": True, "skipped": True, "reason": why}
     out: dict = {"success": True, "day": day}
-    if target in ("comm", "both"):
+    if target in ("comm", "both", "all"):
         out["comm"] = fill_comm_coords(
             db_path, comm_table=comm_table, mode="all",
             days=[day], debounce=True,
         )
-    if target in ("bill", "both"):
+        try:
+            out["comm"]["admin"] = fill_comm_admin(
+                db_path, comm_table=comm_table, mode="missing",
+                days=[day], debounce=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("[footprint] 自动补通讯省市县失败: %s", exc)
+    if target in ("bill", "both", "all"):
         out["bill"] = fill_bill_coords(
             db_path, mode="missing", days=[day], debounce=True,
         )
+    if target in ("health", "all"):
+        try:
+            from .health import geo as _health_geo
+            out["health"] = _health_geo.auto_fill_days(db_path, [day])
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("[footprint] 自动补健康坐标失败: %s", exc)
     return out

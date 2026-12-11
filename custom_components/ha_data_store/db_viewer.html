@@ -29,6 +29,21 @@
   .tab-panel.active { display: block; }
   /* toolbar */
   .toolbar { display: flex; gap: 12px; align-items: center; margin-bottom: 16px; flex-wrap: wrap; }
+  /* 危险操作：主工具栏收纳为右侧折叠菜单，默认不显示 */
+  .danger-wrap { position: relative; margin-left: auto; }
+  .danger-toggle { background: transparent; color: #e74c3c; border: 1px solid #c0392b;
+                   border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer; }
+  .danger-toggle:hover { background: rgba(192,57,43,.12); }
+  .danger-menu { display: none; position: absolute; right: 0; top: calc(100% + 6px); z-index: 40;
+                 width: 230px; background: var(--card); border: 1px solid #c0392b;
+                 border-radius: 8px; padding: 10px; box-shadow: 0 10px 28px rgba(0,0,0,.45); }
+  .danger-menu.open { display: block; }
+  .danger-title { font-size: 12px; font-weight: 600; color: #e74c3c; margin-bottom: 4px; }
+  .danger-hint { font-size: 11px; line-height: 1.5; color: var(--text2); margin-bottom: 8px; }
+  .danger-menu button { display: block; width: 100%; margin-top: 6px; border-radius: 6px;
+                        padding: 7px 9px; font-size: 12px; cursor: pointer; text-align: left; }
+  .danger-menu .danger-del { background: rgba(192,57,43,.16); color: #ff8a80; border: 1px solid #c0392b; }
+  .danger-menu .danger-clear { background: rgba(211,84,0,.14); color: #ffb74d; border: 1px solid #d35400; }
   select { background: var(--card); color: var(--text); border: 1px solid var(--border);
           padding: 8px 12px; border-radius: 6px; font-size: 14px; min-width: 220px; cursor: pointer;
           color-scheme: dark; }
@@ -266,6 +281,8 @@
   .sub-tab-btn:hover { background: var(--hover); color: var(--text); }
   .sub-tab-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
   .sub-tab-badge { display: none; position: absolute; top: -4px; right: -4px; min-width: 16px; height: 16px; background: var(--accent); color: #fff; font-size: 10px; line-height: 16px; text-align: center; border-radius: 8px; padding: 0 4px; }
+  /* 选中时按钮也是强调色，角标会“融”进去：加一圈白色描边保证可读 */
+  .sub-tab-btn.active .sub-tab-badge { box-shadow: 0 0 0 1.5px #fff; }
   .sub-tab-badge.show { display: inline-block; }
   /* API 工具子选项卡 */
   .api-sub-tab-btn { background: var(--card); color: var(--text2); border: 1px solid var(--border); padding: 6px 14px; font-size: 12px; cursor: pointer; border-radius: 6px; white-space: nowrap; }
@@ -341,12 +358,12 @@
 <div class="tabs">
   <button class="tab-btn active" onclick="switchTab('monitor')">系统监控</button>
   <button class="tab-btn" onclick="switchTab('manage')">系统配置</button>
-  <button class="tab-btn" onclick="switchTab('api')">API工具</button>
+  <button class="tab-btn" onclick="switchTab('automation')">自动化</button>
   <button class="tab-btn" onclick="switchTab('db')">数据库浏览</button>
+  <button class="tab-btn" onclick="switchTab('api')">API工具</button>
+  <button class="tab-btn" onclick="switchTab('user')">用户管理</button>
   <button class="tab-btn" onclick="switchTab('backup')">数据备份</button>
   <button class="tab-btn" onclick="switchTab('log')">日志查看</button>
-  <button class="tab-btn" onclick="switchTab('user')">用户管理</button>
-  <button class="tab-btn" onclick="switchTab('automation')">自动化</button>
 </div>
 </div>
 
@@ -362,8 +379,7 @@
     <button id="btnShowAll" class="btn-accent" onclick="toggleTableFilter()" style="font-size:12px;padding:6px 12px">显示全部表</button>
     <button class="btn-accent" onclick="initDbViewer()" style="font-size:12px;padding:6px 12px">🔄 刷新</button>
     <button id="btnBatchDel" class="btn-batch-del hidden" onclick="batchDeleteRows()" title="批量删除选中的数据行">🗑 批量删除</button>
-    <button class="btn-accent" onclick="deleteSelectedTable()" style="background:#c0392b;border-color:#c0392b;font-size:12px;padding:6px 12px" title="删除当前选中表（需管理员密码）">🗑 删表</button>
-    <button class="btn-accent" onclick="clearSelectedTable()" style="background:#d35400;border-color:#d35400;font-size:12px;padding:6px 12px" title="清空当前表的全部数据，并让自增 ID 从 1 重新开始（需管理员密码）">🧹 清空表</button>
+    <button id="btnBatchCalc" class="btn-accent" onclick="openCalcModal()" style="background:#8e44ad;border-color:#8e44ad;font-size:12px;padding:6px 12px" title="对勾选行的同一字段批量赋值（固定值 / 字段引用 / 表达式）">🧮 批量计算</button>
     <button class="btn-accent" onclick="openCreateTableModal()" style="background:#2ecc71;border-color:#2ecc71;font-size:12px;padding:6px 12px" title="新建自定义数据表">➕ 新建表</button>
     <button class="btn-accent" onclick="openAlterTablePanel()" style="background:#16a085;border-color:#16a085;font-size:12px;padding:6px 12px" title="查看/添加/删除当前表的字段">🧬 字段管理</button>
     <button id="btnVacuum" class="btn-accent" onclick="vacuumDatabase()" style="background:var(--orange);border-color:var(--orange);font-size:12px;padding:6px 12px" title="压缩数据库文件">🗜 压缩</button>
@@ -377,6 +393,15 @@
     </span>
     <span class="info" id="tableInfo"></span>
     <span class="batch-info" id="batchInfo"></span>
+    <span class="danger-wrap">
+      <button class="danger-toggle" type="button" onclick="toggleDangerMenu(event)" aria-haspopup="true" aria-expanded="false">⚠ 危险操作 ▾</button>
+      <div class="danger-menu" id="dangerMenu" role="menu">
+        <div class="danger-title">危险操作</div>
+        <div class="danger-hint">需先选择表并输入管理员密码，操作不可撤销。日常请勿打开。</div>
+        <button class="danger-del" type="button" onclick="deleteSelectedTable()">🗑 删除当前表</button>
+        <button class="danger-clear" type="button" onclick="clearSelectedTable()">🧹 清空当前表</button>
+      </div>
+    </span>
   </div>
 
   <div id="filterBar" class="filter-bar" style="display:none">
@@ -512,6 +537,70 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   </div>
 </div>
 
+<!-- 🧮 批量计算弹窗：纯前端，仅复用 /db_viewer/update 逐行写入 -->
+<div id="calcModalOverlay" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:1001" onclick="closeCalcModal()"></div>
+<div id="calcModal" style="display:none;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px 20px;z-index:1002;width:80%;max-width:900px;max-height:85vh;overflow:hidden;box-shadow:0 8px 32px rgba(0,0,0,.6)">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+    <h4 style="color:var(--accent);margin:0">🧮 批量计算：<span id="calcTableName" style="font-family:monospace"></span></h4>
+    <button onclick="closeCalcModal()" style="background:transparent;border:none;color:var(--text2);cursor:pointer;font-size:18px;padding:0 4px">✕</button>
+  </div>
+  <div id="calcSummary" style="margin-bottom:10px;font-size:12px;color:var(--text2);background:var(--bg);padding:8px;border-radius:6px;border:1px dashed var(--border)"></div>
+
+  <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+    <label style="font-size:13px;font-weight:600">① 目标字段</label>
+    <select id="calcTargetCol" style="padding:6px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;min-width:180px"></select>
+    <span style="font-size:12px;color:var(--text2)">（含被隐藏的列）</span>
+  </div>
+
+  <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+    <label style="font-size:13px;font-weight:600">② 值表达式</label>
+    <input id="calcExpr" type="text" placeholder="固定值直填 · 字段用 {列名} · 例：{price} * 1.1" style="flex:1;min-width:260px;padding:7px 8px;font-family:monospace;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box">
+    <label style="font-size:12px">结果类型</label>
+    <select id="calcValueType" style="padding:6px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px">
+      <option value="auto">自动推断</option>
+      <option value="text">文本</option>
+      <option value="number">数字</option>
+      <option value="null">NULL</option>
+    </select>
+  </div>
+
+  <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
+    <button class="btn-accent" onclick="calcPreview()" style="padding:6px 14px">👀 预览</button>
+    <button class="btn-green" onclick="calcExecute()" style="padding:6px 14px">▶ 执行写入</button>
+    <button onclick="calcReset(true)" style="padding:6px 12px">重置</button>
+    <span id="calcStatus" style="font-size:12px;color:var(--text2)"></span>
+  </div>
+
+  <div id="calcPreview" style="max-height:calc(85vh - 330px);overflow:auto;border:1px solid var(--border);border-radius:6px"></div>
+
+  <details style="margin-top:10px">
+    <summary style="cursor:pointer;color:var(--accent);font-size:13px">📖 表达式说明 / 使用须知（点开）</summary>
+    <div style="margin-top:6px;font-size:12px;line-height:1.8;color:var(--text2)">
+      <div style="color:var(--accent);font-weight:600">入口与权限</div>
+      <div>「数据库浏览」勾选行 → 🧮 批量计算。写入复用 <code>/api/ha_data_store/db_viewer/update</code>，依赖全局「数据库修改」开关（默认开）。每次写入都会在 HA 日志留下 <code>[db_edit] 单元格修改 old=… new=…</code>。</div>
+      <div style="color:var(--accent);font-weight:600;margin-top:8px">流程</div>
+      <div>选目标字段 → 填值表达式 → <b>预览</b> → 确认后执行。未预览不能直接执行。</div>
+      <div style="color:var(--accent);font-weight:600;margin-top:8px">语法</div>
+      <table style="border-collapse:collapse;font-size:12px">
+        <tr><td style="padding:2px 12px 2px 0"><code>18</code> / <code>abc</code></td><td>固定值（裸写）</td></tr>
+        <tr><td style="padding:2px 12px 2px 0"><code>{price}</code></td><td>取<b>同一行</b> price 列的值（隐藏列也能引用）</td></tr>
+        <tr><td style="padding:2px 12px 2px 0"><code>{a} + {b}</code></td><td>四则运算 <code>+ - * / %</code>，支持括号与一元负号</td></tr>
+        <tr><td style="padding:2px 12px 2px 0"><code>{a} &gt; 1 ? '高' : '低'</code></td><td>比较 <code>== != &gt; &lt; &gt;= &lt;=</code> + 三元 <code>? :</code></td></tr>
+        <tr><td style="padding:2px 12px 2px 0"><code>Math.round({a})</code></td><td>仅允许 <code>Math.round/floor/ceil/abs/min/max</code></td></tr>
+        <tr><td style="padding:2px 12px 2px 0"><code>NULL</code></td><td>写入 SQL NULL</td></tr>
+      </table>
+      <div style="color:var(--accent);font-weight:600;margin-top:8px">规则与限制</div>
+      <div>· <b>文本</b>：不含空格可直接写（中文也行），含空格请用引号，如 <code>'北京 朝阳'</code>。<br>
+      · <b>NULL 传播</b>：字段值为 SQL NULL 时，任何运算结果都是 NULL，该行写回 NULL（不会当 0）。<br>
+      · <b>类型</b>：默认按结果自动推断（数字→数字，文本→文本，NULL→NULL）；下拉可强制覆盖。<br>
+      · <b>范围</b>：只能计算<b>当前页已加载</b>的行；跨页全表需逐页操作。<br>
+      · <b>非原子</b>：逐条写入，中途失败会部分生效；结果会汇总成功 X / 失败 Y 及行号。<br>
+      · <b>保护表</b>：核心配置表（<code>api_*</code>、<code>*_configs</code>、<code>*_type_defs</code>、<code>custom_routes</code>、<code>push_targets</code> 等）禁止批量修改。<br>
+      · <b>注意</b>：这里不用 <code>=字段名</code> —— 那是「导入数据」里的固定值前缀，含义相反；本功能字段引用一律用 <code>{列名}</code>。</div>
+    </div>
+  </details>
+</div>
+
 <!-- 字段管理模态框 -->
 <div id="alterTableModalOverlay" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:999" onclick="closeAlterTableModal()"></div>
 <div id="alterTableModal" style="display:none;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px 20px;z-index:1000;width:80%;max-width:900px;max-height:85vh;overflow:hidden;box-shadow:0 8px 32px rgba(0,0,0,.6)">
@@ -625,11 +714,16 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
     <button class="sub-tab-btn" onclick="switchSubTab('recent')">🕘 近期使用设备<span class="sub-tab-badge" id="badge-recent"></span></button>
     <button class="sub-tab-btn" onclick="switchSubTab('onthisday')">📜 历史今日<span class="sub-tab-badge" id="badge-onthisday"></span></button>
     <button class="sub-tab-btn" onclick="switchSubTab('metrics')">📊 指标管理<span class="sub-tab-badge" id="badge-metrics"></span></button>
+    <button class="sub-tab-btn" onclick="switchSubTab('health')">❤️ 个人健康<span class="sub-tab-badge" id="badge-health"></span></button>
     <button class="sub-tab-btn" onclick="switchSubTab('dailystats')">📆 日积月累<span class="sub-tab-badge" id="badge-dailystats"></span></button>
     <button class="sub-tab-btn" onclick="switchSubTab('groups')">🧩 实体编组<span class="sub-tab-badge" id="badge-groups"></span></button>
     <button class="sub-tab-btn" onclick="switchSubTab('footprint')">👣 一生足迹<span class="sub-tab-badge" id="badge-footprint"></span></button>
     <button class="sub-tab-btn" onclick="switchSubTab('backfill')">📇 其他数据回填<span class="sub-tab-badge" id="badge-backfill"></span></button>
+    <button class="sub-tab-btn" onclick="switchSubTab('infocenter')">📨 信息中心<span class="sub-tab-badge" id="badge-infocenter"></span></button>
   </div>
+
+  <!-- 子面板: 个人健康（内容由 /api/ha_data_store/ph/ui.js 动态渲染） -->
+  <div id="sub-health" class="sub-panel"></div>
 
   <!-- 子面板: 设备类 -->
   <div id="sub-device" class="sub-panel active">
@@ -2544,6 +2638,8 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
               <option value="both">通讯 + 账单</option>
               <option value="comm">仅通讯</option>
               <option value="bill">仅账单</option>
+              <option value="health">仅健康</option>
+              <option value="all">通讯 + 账单 + 健康</option>
             </select></label>
           <label class="fp-mfield"><span>模式</span>
             <select id="fpBackfillMode">
@@ -2560,7 +2656,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
         </div>
         <div class="fp-mactions">
           <button class="btn-green" onclick="fpBackfillCoords()">📍 开始回填</button>
-          <span class="hint" id="fpBackfillHint">账单会同时写入省 / 市；00:00:00 这类只有日期的账单取最近点（≤24 小时）</span>
+          <span class="hint" id="fpBackfillHint">账单会同时写入省 / 市；通讯/健康会同时写坐标与省/市/区县（已有坐标但缺省市县的也会补）；00:00:00 这类只有日期的账单取最近点（≤24 小时）</span>
         </div>
       </div>
 
@@ -2634,6 +2730,48 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
     </div>
   </div>
   <!-- /子面板: 一生足迹 -->
+
+  <!-- 子面板: 信息中心（device_history 被动事件流配置） -->
+  <div id="sub-infocenter" class="sub-panel">
+    <div class="section">
+      <h3>📨 信息中心
+        <span class="hint" style="font-weight:400;float:right;font-size:12px">保存后即时生效，无需重启 HA</span>
+      </h3>
+      <div class="hint" style="line-height:1.85">
+        信息中心是通知中心里的<b>被动信息流</b>：设备每次开 / 关，后端延迟 4 秒等来源回填后，
+        通过 HA 事件 <code>ha_data_store_device_event</code> 推送一条<b>全字段</b>记录。
+        <b>不做手机推送、不产生未读数、关闭不标记已读。</b><br>
+        · <b>排除实体</b>是黑名单：留空 = 所有设备都推送；填了实体 ID 后，这些实体不再推送。<br>
+        · <b>最近条数</b>只控制传感器 <code>sensor.ha_data_store_device_events</code> 的
+        <code>latest</code> 属性，不改变事件推送，也不影响历史库。<br>
+        · 历史查询：<code>GET /api/ha_data_store/device_events</code>，支持实体、用户、动作、来源、房间与时间范围。
+      </div>
+      <div class="form-row">
+        <div>
+          <label>事件推送</label>
+          <label style="display:flex;gap:6px;align-items:center;font-size:12px;margin-top:6px">
+            <input type="checkbox" id="icEnabled" checked> 启用设备开关事件
+          </label>
+        </div>
+        <div>
+          <label>最近条数（0~200）</label>
+          <input type="number" id="icAttrLimit" min="0" max="200" step="1" value="10" style="width:120px">
+          <div class="hint" style="margin-top:4px">仅影响传感器 <code>latest</code>，0 = 不保留明细。</div>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="full">
+          <label>排除实体（黑名单，逗号 / 换行分隔；留空 = 全量推送）</label>
+          <textarea id="icExclude" rows="5" placeholder="light.xxx&#10;switch.xxx&#10;sensor.xxx"></textarea>
+        </div>
+      </div>
+      <div class="form-actions">
+        <button class="btn-green" onclick="saveInfoCenterSettings()">💾 保存配置</button>
+        <button class="btn-accent" onclick="loadInfoCenterSettings()">🔄 刷新</button>
+        <span class="hint" id="icStatus">正在读取配置…</span>
+      </div>
+    </div>
+  </div>
 
 </div>
 
@@ -3016,6 +3154,11 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           <option value="notice_mark">✅ 批量标记已读 / 未读（POST）</option>
           <option value="notice_delete">🗑 删除通知（DELETE · 支持批量清理）</option>
           <option value="notice_send">📤 发送通知（POST · 复用后端投递通道）</option>
+        </optgroup>
+        <!-- 信息中心（v4.5.0）：独立路径 /api/ha_data_store/device_events，
+             实时事件与历史查询同源；只读 GET，不走 /query?type=... -->
+        <optgroup label="📨 信息中心">
+          <option value="info_center_events">📨 设备开关事件流（历史查询 · 独立路径）</option>
         </optgroup>
         <!-- 文件接收（v6.4.0）：独立路径 /api/ha_data_store/file/*，受「文件上传接口」开关控制；
              文件落盘到 config/storage/ha_data_store_in_file/，不进数据库 -->
@@ -3820,6 +3963,64 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
       </div>
       <div id="apiNoticeHint" style="font-size:11px;color:var(--text2);margin-top:4px"></div>
     </div>
+    <!-- 信息中心（info_center_events）：独立路径 /api/ha_data_store/device_events -->
+    <div id="apiInfoCenterRow" class="full" style="display:none">
+      <label>信息中心参数</label>
+      <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;width:100%">
+        <div style="flex:0 1 230px">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">实体 entity_id（逗号分隔）</div>
+          <input id="apiInfoCenterEntity" type="text" placeholder="留空=全部；light.a,switch.b" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" oninput="generateApiUrl()">
+        </div>
+        <div style="flex:0 0 130px">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">用户 user_name</div>
+          <input id="apiInfoCenterUser" type="text" placeholder="留空=全部" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" oninput="generateApiUrl()">
+        </div>
+        <div style="flex:0 0 110px">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">动作 action</div>
+          <select id="apiInfoCenterAction" onchange="generateApiUrl()" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px">
+            <option value="">全部</option>
+            <option value="on">on 开启</option>
+            <option value="off">off 关闭</option>
+          </select>
+        </div>
+        <div style="flex:0 0 160px">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">来源 source_type</div>
+          <select id="apiInfoCenterSource" onchange="generateApiUrl()" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px">
+            <option value="">全部</option>
+            <option value="card">card 卡片</option>
+            <option value="hds_automation">hds_automation 内部自动化</option>
+            <option value="ha_automation">ha_automation HA 原生自动化</option>
+            <option value="timer">timer 定时精灵</option>
+            <option value="external">external 外部</option>
+          </select>
+        </div>
+        <div style="flex:0 0 120px">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">房间 room</div>
+          <input id="apiInfoCenterRoom" type="text" placeholder="留空=全部" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" oninput="generateApiUrl()">
+        </div>
+        <div style="flex:0 0 190px">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">开始 start（日期或时刻）</div>
+          <input id="apiInfoCenterStart" type="text" placeholder="2026-12-07 或 2026-12-07 08:00:00" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" oninput="generateApiUrl()">
+        </div>
+        <div style="flex:0 0 190px">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">结束 end（日期或时刻）</div>
+          <input id="apiInfoCenterEnd" type="text" placeholder="2026-12-07 或 2026-12-07 23:59:59" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" oninput="generateApiUrl()">
+        </div>
+        <div style="flex:0 0 90px">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">条数 limit</div>
+          <input id="apiInfoCenterLimit" type="number" min="1" max="1000" value="100" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" oninput="generateApiUrl()">
+        </div>
+        <div style="flex:0 0 90px">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">偏移 offset</div>
+          <input id="apiInfoCenterOffset" type="number" min="0" placeholder="0" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" oninput="generateApiUrl()">
+        </div>
+        <div style="flex:0 0 auto;display:flex;align-items:center;gap:5px;padding-bottom:6px">
+          <input id="apiInfoCenterSplit" type="checkbox" onchange="generateApiUrl()">
+          <span style="font-size:12px;white-space:nowrap">拆分 on/off 事件</span>
+        </div>
+      </div>
+      <div id="apiInfoCenterHint" style="font-size:11px;color:var(--text2);margin-top:4px"></div>
+    </div>
     <div id="apiHealthNameRow" style="display:none">
       <label>姓名</label>
       <select id="apiHealthName" onchange="generateApiUrl()">
@@ -4320,6 +4521,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
       <div style="color:var(--accent);font-weight:600;margin:12px 0 6px">查询类型 (type)</div>
       <table style="font-size:12px;line-height:1.6">
         <tr><td style="color:var(--green);padding-right:16px">device_history</td><td>设备开关记录 · entity_id/date/month/year/room/limit</td></tr>
+        <tr><td style="color:#e67e22;padding-right:16px">📨 信息中心（独立路径）</td><td><code>info_center_events</code> 走 <code>/api/ha_data_store/device_events</code>（不走 /query）· entity_id(逗号多选)/user_name/action(on|off)/source_type/room/start/end/limit/offset · <code>split=1</code> 时按事件拆成 on/off 两条并按事件时间分页，返回 event_time/has_more/next_offset；state_attr / on_snapshot / off_snapshot 已解析为原生 JSON</td></tr>
         <tr><td style="color:var(--green);padding-right:16px">entity_daily_by_year</td><td>实体按日用电（指定年）· entity_id/year · 运行中设备含 running 标记</td></tr>
         <tr><td style="color:var(--green);padding-right:16px">entity_daily_all</td><td>实体按日用电（全部历史）· entity_id · 运行中设备含 running 标记</td></tr>
         <tr><td style="color:var(--green);padding-right:16px">entities_daily_flat</td><td>全部实体按月按日（平铺）· month · 日×设备扁平行 + totals</td></tr>
@@ -4756,8 +4958,9 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
 <div id="tab-user" class="tab-panel">
   <div class="section" style="margin-bottom:10px">
     <h3>🔑 API 密钥管理</h3>
-    <div class="hint">外部调用需携带 Key（<code>?key=xxx</code> 或 <code>Authorization: Bearer xxx</code>）。受「API访问控制」总开关管辖。默认隐藏，点击 <b>显示</b> 查看。</div>
+    <div class="hint">外部调用需携带 Key（<code>?key=xxx</code> 或 <code>Authorization: Bearer xxx</code>）。Key 只存哈希，<b>仅在创建时显示一次</b>；旧 Key 无法再查看。页面自带会话 Key 仅当前页面可用，外部调用请先生成新密钥。受「API访问控制」总开关管辖。</div>
     <div id="apiKeyList"></div>
+    <div id="akCreated" style="margin-top:8px"></div>
     <div class="form-grid" style="margin-top:10px">
       <div>
         <label>名称</label>
@@ -4923,16 +5126,41 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   if (el && v) el.textContent = 'v' + v;
 })();
 
-function getPageKey() { return new URLSearchParams(window.location.search).get('key') || window.__HDS_FIRST_KEY__ || ''; }
-const origFetch = window.fetch;
-window.fetch = function(url, opts) {
-  var k = getPageKey();
-  if (typeof url === 'string' && url.startsWith('/api/') && k) {
-    const sep = url.includes('?') ? '&' : '?';
-    url += sep + 'key=' + encodeURIComponent(k);
-  }
-  return origFetch(url, opts);
-};
+function getPageKey() {
+  return window.__HDS_RUNTIME_KEY__
+    || new URLSearchParams(window.location.search).get('key')
+    || window.__HDS_FIRST_KEY__ || '';
+}
+// 下载链接（<a>/window.open 不能加请求头）用 query 传 key
+function withPageKey(url) {
+  const k = (typeof getPageKey === 'function') ? getPageKey() : '';
+  if (!k || !url) return url;
+  return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'key=' + encodeURIComponent(k);
+}
+// 全局 fetch：所有同源 /api/ha_data_store/ 请求自动带 key（只包一次）。
+// 后端已改成「所有接口必须带 API Key」，管理页自己也不例外；登录会话只用于
+// 密钥管理/改口令这类 bootstrap 接口，不再作为数据接口的通行证。
+(function () {
+  if (window.__HDS_FETCH_WRAP__) return;
+  window.__HDS_FETCH_WRAP__ = true;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    try {
+      if (typeof input === 'string' && input.indexOf('/api/ha_data_store/') >= 0) {
+        const u = new URL(input, window.location.href);
+        // 只处理同源；已经带了 key 的不重复追加（旧包装会叠出第二个 key=）
+        if (u.origin === window.location.origin && !u.searchParams.get('key')) {
+          const k = getPageKey();
+          if (k) {
+            u.searchParams.set('key', k);
+            input = u.pathname + u.search + u.hash;
+          }
+        }
+      }
+    } catch (e) { /* 包装失败就按原样发 */ }
+    return origFetch(input, init);
+  };
+})();
 
 // ==============================
 //  Tab 切换
@@ -4947,9 +5175,109 @@ function switchTab(name) {
   if (name === 'manage' && !manageLoaded) loadEntities();
   // 切到「系统配置」时刷新一生足迹角标（配置数），保证子标签有数字
   if (name === 'manage' && typeof fpLoadConfigs === 'function') fpLoadConfigs();
+  // 切到「系统配置」时刷新个人健康角标（用户数），否则要点进子标签才有数字
+  if (name === 'manage' && typeof loadHealthBadge === 'function') loadHealthBadge();
   if (name === 'backup') bkLoad();
   // 打开 API 工具时刷新「实体→网络」分组（新增/删除目标后无需重载页面）
   if (name === 'api' && typeof pushLoadIntoApi === 'function') pushLoadIntoApi();
+}
+
+// ==============================
+//  管理员密码自定义弹窗（密码显示为星号，不使用系统 prompt）
+// ==============================
+function ensurePwDialogStyle() {
+  if (document.getElementById('hdsPwDialogStyle')) return;
+  const st = document.createElement('style');
+  st.id = 'hdsPwDialogStyle';
+  st.textContent = [
+    '.hds-pw-mask{position:fixed;inset:0;background:rgba(0,0,0,.58);z-index:100000;display:flex;align-items:center;justify-content:center;padding:16px}',
+    '.hds-pw-dialog{width:min(390px,94vw);background:var(--card);border:1px solid var(--border);border-radius:12px;padding:18px 20px;box-shadow:0 18px 60px rgba(0,0,0,.5)}',
+    '.hds-pw-dialog h4{margin:0 0 6px;font-size:15px;color:var(--text)}',
+    '.hds-pw-dialog .hds-pw-msg{font-size:12px;line-height:1.6;color:var(--text2);margin-bottom:12px;white-space:pre-wrap}',
+    '.hds-pw-dialog input{width:100%;box-sizing:border-box;background:var(--input-bg,#0d1117);color:var(--text);border:1px solid var(--border);border-radius:7px;padding:9px 11px;font-size:14px}',
+    '.hds-pw-dialog input:focus{outline:2px solid var(--accent)}',
+    '.hds-pw-dialog .hds-pw-err{min-height:16px;margin-top:6px;font-size:11px;color:#e94560}',
+    '.hds-pw-dialog .hds-pw-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:8px}',
+  ].join('');
+  document.head.appendChild(st);
+}
+
+function askPassword(title, message, okText) {
+  ensurePwDialogStyle();
+  return new Promise((resolve) => {
+    const mask = document.createElement('div');
+    mask.className = 'hds-pw-mask';
+    mask.innerHTML = '<div class="hds-pw-dialog" role="dialog" aria-modal="true">'
+      + '<h4></h4><div class="hds-pw-msg"></div>'
+      + '<input type="password" autocomplete="current-password" placeholder="请输入管理员密码">'
+      + '<div class="hds-pw-err"></div>'
+      + '<div class="hds-pw-actions"><button class="btn-accent" type="button" data-act="cancel">取消</button>'
+      + '<button class="btn-green" type="button" data-act="ok"></button></div></div>';
+    mask.querySelector('h4').textContent = String(title || '管理员密码');
+    mask.querySelector('.hds-pw-msg').textContent = String(message || '');
+    const ok = mask.querySelector('[data-act="ok"]');
+    ok.textContent = String(okText || '确定');
+    const input = mask.querySelector('input');
+    const err = mask.querySelector('.hds-pw-err');
+    const done = (value) => { try { mask.remove(); } catch (e) {} resolve(value); };
+    mask.querySelector('[data-act="cancel"]').addEventListener('click', () => done(null));
+    ok.addEventListener('click', () => {
+      const v = String(input.value || '').trim();
+      if (!v) { err.textContent = '请输入密码'; input.focus(); return; }
+      done(v);
+    });
+    mask.addEventListener('mousedown', (e) => { if (e.target === mask) done(null); });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); ok.click(); }
+      if (e.key === 'Escape') { e.preventDefault(); done(null); }
+    });
+    document.body.appendChild(mask);
+    setTimeout(() => { try { input.focus(); input.select(); } catch (e) {} }, 20);
+  });
+}
+
+async function verifyAdminPassword(pw) {
+  try {
+    const resp = await fetch('/api/ha_data_store/admin/verify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: pw }),
+    });
+    const json = await resp.json();
+    return !!(json && json.success);
+  } catch (e) { return false; }
+}
+
+async function askVerifiedPassword(title, message) {
+  while (true) {
+    const pw = await askPassword(title, message, '验证');
+    if (pw === null) return null;
+    if (await verifyAdminPassword(pw)) return pw;
+    showToast('管理员密码错误', false);
+  }
+}
+
+function closeDangerMenu() {
+  const m = document.getElementById('dangerMenu');
+  const b = document.querySelector('.danger-toggle');
+  if (m) m.classList.remove('open');
+  if (b) b.setAttribute('aria-expanded', 'false');
+}
+
+function toggleDangerMenu(e) {
+  if (e) { e.preventDefault(); e.stopPropagation(); }
+  const m = document.getElementById('dangerMenu');
+  const b = document.querySelector('.danger-toggle');
+  if (!m) return;
+  const open = m.classList.toggle('open');
+  if (b) b.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+if (!window.__hdsDangerOutside) {
+  window.__hdsDangerOutside = true;
+  document.addEventListener('click', function (e) {
+    if (e.target && e.target.closest && e.target.closest('.danger-wrap')) return;
+    closeDangerMenu();
+  });
 }
 
 // ==============================
@@ -4987,7 +5315,7 @@ function isUserTable(name) {
   if (low.endsWith('_configs') || low.endsWith('_type_defs')) return false;
   const internal = {
     'api_keys': 1, 'api_settings': 1, 'custom_routes': 1,
-    'health_records': 0,
+    'health_records': 0, 'attr_poll_state': 0,
   };
   return !internal[name];
 }
@@ -5009,11 +5337,10 @@ function populateTableSelect() {
   }
 }
 
-function toggleTableFilter() {
+async function toggleTableFilter() {
   if (!showAllTables) {
-    var pw = adminPw || prompt('请输入管理员密码：');
-    if (!pw) return;
-    adminPw = pw;
+    const pw = await askVerifiedPassword('显示全部表', '显示内部/配置表需要管理员密码确认。');
+    if (pw === null) return;
   }
   showAllTables = !showAllTables;
   document.getElementById('btnShowAll').textContent = showAllTables ? '仅用户表' : '显示全部表';
@@ -5024,14 +5351,15 @@ function toggleTableFilter() {
 async function deleteSelectedTable() {
   const table = document.getElementById('tableSelect').value;
   if (!table) { showToast('请先选择要删除的表', false); return; }
-  const pw = adminPw || prompt('⚠️ 此操作不可撤销！请输入管理员密码确认删除表 "' + table + '"：');
+  const pw = await askPassword('删除数据表', '此操作不可撤销，请输入管理员密码确认。\n表：' + table, '确认删除');
   if (!pw) return;
-  adminPw = pw;
+  if (!confirm('再次确认：确定删除表「' + table + '」？')) return;
   try {
     const resp = await fetch('/api/ha_data_store/db_maintain?table=' + encodeURIComponent(table) + '&admin_password=' + encodeURIComponent(pw), { method: 'DELETE' });
     const json = await resp.json();
     if (json.success) {
       showToast(json.message, true);
+      closeDangerMenu();
       initDbViewer();
     } else {
       showToast('删除失败: ' + json.error, false);
@@ -5043,9 +5371,8 @@ async function deleteSelectedTable() {
 async function clearSelectedTable() {
   const table = document.getElementById('tableSelect').value;
   if (!table) { showToast('请先选择要清空的表', false); return; }
-  const pw = adminPw || prompt('⚠️ 将删除表「' + table + '」的全部数据，并让自增 ID 从 1 重新开始。\n此操作不可撤销！请输入管理员密码：');
+  const pw = await askPassword('清空数据表', '将删除表「' + table + '」的全部数据，并让自增 ID 从 1 重新开始。\n此操作不可撤销。', '确认清空');
   if (!pw) return;
-  adminPw = pw;
   if (!confirm('再次确认：确定清空表「' + table + '」的全部数据？')) return;
   try {
     const resp = await fetch('/api/ha_data_store/clear_table', {
@@ -5056,6 +5383,7 @@ async function clearSelectedTable() {
     const json = await resp.json();
     if (json.success) {
       showToast(json.message + '（如需回收磁盘空间，可点「🗜 压缩」）', true);
+      closeDangerMenu();
       loadTable(1);
       initDbViewer();
     } else {
@@ -6082,6 +6410,8 @@ document.addEventListener('DOMContentLoaded', () => {
   if (typeof loadMetricsBadge === 'function') loadMetricsBadge();
   // 「📆 日积月累」角标：显示统计配置数
   if (typeof loadDailyStatsBadge === 'function') loadDailyStatsBadge();
+  // 「❤️ 个人健康」角标：显示用户数，无需点开子面板
+  if (typeof loadHealthBadge === 'function') loadHealthBadge();
   // 设备「一生足迹 → 访问」打开的就是本页 + #footprint-map，自动弹出轨迹地图
   // 设备「一生足迹 → 访问」：嵌在 HA 的 iframe 悬浮窗里，带 ?fp_map_only=1
   const fpMapOnly = new URLSearchParams(location.search).has('fp_map_only');
@@ -6115,6 +6445,34 @@ function escHtmlSql(v) {
   return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
 
+// 秒级 epoch → 「字面墙钟」字符串（按 UTC 字段取，不做时区换算）
+function fmtWallClock(ts) {
+  const d = new Date(Number(ts) * 1000);
+  const p = x => String(x).padStart(2, '0');
+  return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate())
+    + ' ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes()) + ':' + p(d.getUTCSeconds());
+}
+
+// 秒级 epoch 列（*_ts）→ 可读时间。
+// 个人健康表（ph_samples / ph_workouts）的 epoch 是「字面墙钟当 UTC」，按 UTC 显示；
+// 其他表（footprint / device_history 等）是真实时刻，按浏览器本地时区；旧库若还有
+// tz_offset 列，则按行内偏移还原（兼容迁移前的数据）。
+function fmtEpochTs(col, v, row) {
+  if (!/(^|_)ts$/.test(String(col))) return null;
+  const n = Number(v);
+  if (!isFinite(n) || n < 946684800 || n > 4102444800) return null;
+  const p = x => String(x).padStart(2, '0');
+  if (row && (row.metric_key !== undefined || row.activity_type !== undefined)) {
+    return fmtWallClock(n);                    // 个人健康：字面墙钟
+  }
+  if (row && Object.prototype.hasOwnProperty.call(row, 'tz_offset')) {
+    return fmtWallClock(n + (Number(row.tz_offset) || 0) * 60);
+  }
+  const d = new Date(n * 1000);
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+    + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
 function sqlRenderTable(result) {
   const cols = result.columns || [];
   const rows = result.rows || [];
@@ -6126,7 +6484,10 @@ function sqlRenderTable(result) {
   } else {
     rows.forEach(r => {
       html += '<tr>';
-      cols.forEach(c => { html += '<td>' + escHtmlSql(r[c]) + '</td>'; });
+      cols.forEach(c => {
+        const t = fmtEpochTs(c, r[c], r);
+        html += '<td>' + escHtmlSql(t === null ? r[c] : t) + '</td>';
+      });
       html += '</tr>';
     });
   }
@@ -6695,14 +7056,14 @@ function impDownloadUrl(url, filename) {
 function impDownloadTemplate() {
   const table = document.getElementById('impTargetTable').value;
   if (!table) { showToast('请先选择目标表', false); return; }
-  impDownloadUrl(IMPORT_TEMPLATE_API + '?table=' + encodeURIComponent(table), 'template_' + table + '.csv');
+  impDownloadUrl(withPageKey(IMPORT_TEMPLATE_API + '?table=' + encodeURIComponent(table)), 'template_' + table + '.csv');
 }
 
 function exportCurrentCsv() {
   const sel = document.getElementById('tableSelect');
   const table = sel ? sel.value : '';
   if (!table) { showToast('请先在数据浏览中选中要导出的表', false); return; }
-  impDownloadUrl(EXPORT_CSV_API + '?table=' + encodeURIComponent(table), table + '.csv');
+  impDownloadUrl(withPageKey(EXPORT_CSV_API + '?table=' + encodeURIComponent(table)), table + '.csv');
 }
 
 async function initDbViewer() {
@@ -6775,7 +7136,7 @@ async function loadTable(page) {
 
     if (!renderDbTable(d)) {
       document.getElementById('pagination').style.display = 'none';
-      document.getElementById('filterBar').style.display = 'none';
+      // 筛选栏必须保持可见：0 行时用户要能清除条件重查
       return;
     }
 
@@ -6789,7 +7150,7 @@ async function loadTable(page) {
   } catch(e) {
     content.innerHTML = '<div class="empty">请求失败: ' + e + '</div>';
     document.getElementById('pagination').style.display = 'none';
-    document.getElementById('filterBar').style.display = 'none';
+    // 同样保留筛选栏，便于改条件重试
   }
 }
 
@@ -6802,8 +7163,15 @@ function renderDbTable(d) {
   const tableName = d.table || '';
 
   if (!d.rows || d.rows.length === 0) {
-    currentAllCols = [];
-    content.innerHTML = '<div class="empty">该表无数据</div>';
+    // 保留列信息：0 行时筛选栏仍要可编辑，否则清不掉条件、表格再也回不来
+    const allCols = (d.columns || []).filter(function (c) { return c !== '_rowid'; });
+    if (allCols.length) currentAllCols = allCols;
+    const emptyMsg = currentFilters.length
+      ? '没有符合条件的数据（可清除筛选条件后重试）'
+      : '该表无数据';
+    content.innerHTML = '<div class="empty">' + escHtml(emptyMsg) + '</div>';
+    showFilterBar();
+    bindDblClickEdit(tableName);   // 同步 currentTableName（dataTable 不存在时绑定会安全跳过）
     updateColVisButton();
     return false;
   }
@@ -6833,7 +7201,10 @@ function renderDbTable(d) {
       let v = row[c];
       let display;
       if (v === null || v === undefined) display = '<span style="color:#666">NULL</span>';
-      else if (typeof v === 'number') display = String(v);
+      else if (typeof v === 'number') {
+        const t = fmtEpochTs(c, v, row);
+        display = t ? escHtml(t) : String(v);
+      }
       else display = escHtml(String(v));
       html += '<td class="editable" data-rowid="' + rid + '" data-col="' + escAttr(c) + '" data-orig="' + escAttr(v === null || v === undefined ? '__NULL__' : String(v)) + '" title="双击编辑 | ' + escAttr(String(row[c]??'')) + '">' + display + '</td>';
     });
@@ -7294,6 +7665,8 @@ function clearFilters() {
 }
 
 function getCurrentColumns() {
+  // 优先用数据快照里的全部列：0 行时 dataTable 不存在，不能只依赖 DOM
+  if (currentAllCols && currentAllCols.length) return currentAllCols.slice();
   const table = document.getElementById('dataTable');
   if (!table) return [];
   const ths = table.querySelectorAll('thead th[data-col]');
@@ -7483,6 +7856,442 @@ function cancelEdit(td) {
   td.classList.remove('editing');
 }
 
+// ==============================================================================
+//  🧮 批量计算（纯前端：只复用 UPDATE_API 逐行写入，不新增后端接口）
+//     表达式用受限解析器求值，绝不使用 new Function / eval：
+//     支持 数字/字符串/{字段}/NULL、+ - * / %、== != > < >= <=、? :、括号、
+//     一元正负、Math.round/floor/ceil/abs/min/max；其余语法一律拒绝。
+//     注意：字段引用用 {列名}；'=' 前缀在「导入数据」里是固定值，含义相反。
+// ==============================================================================
+
+// ---- 词法分析 ----
+function calcTokenize(src) {
+  const out = [];
+  const s = String(src === null || src === undefined ? '' : src);
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (/\s/.test(ch)) { i++; continue; }
+
+    // {字段名}
+    if (ch === '{') {
+      const j = s.indexOf('}', i + 1);
+      if (j < 0) throw new Error('字段引用缺少 }');
+      const name = s.slice(i + 1, j).trim();
+      if (!name) throw new Error('空的字段引用 {}');
+      out.push({ t: 'field', v: name });
+      i = j + 1;
+      continue;
+    }
+
+    // 字符串字面量（支持反斜杠转义）
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      let j = i + 1, buf = '';
+      while (j < s.length) {
+        if (s[j] === '\\' && j + 1 < s.length) { buf += s[j + 1]; j += 2; continue; }
+        if (s[j] === quote) break;
+        buf += s[j]; j++;
+      }
+      if (j >= s.length) throw new Error('字符串缺少结束引号');
+      out.push({ t: 'lit', v: buf });
+      i = j + 1;
+      continue;
+    }
+
+    // 数字
+    if (/[0-9]/.test(ch) || (ch === '.' && /[0-9]/.test(s[i + 1] || ''))) {
+      const m = /^(?:\d+(?:\.\d*)?|\.\d+)/.exec(s.slice(i));
+      out.push({ t: 'lit', v: Number(m[0]) });
+      i += m[0].length;
+      continue;
+    }
+
+    // 标识符 / 裸文本固定值（含中文）；NULL / Math / true / false 由语法层特殊处理
+    if (/[A-Za-z_\u0080-\uFFFF]/.test(ch)) {
+      const m = /^[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF]*/.exec(s.slice(i));
+      out.push({ t: 'word', v: m[0] });
+      i += m[0].length;
+      continue;
+    }
+
+    // 双字符运算符必须先于单字符匹配
+    const two = s.slice(i, i + 2);
+    if (two === '==' || two === '!=' || two === '>=' || two === '<=') {
+      out.push({ t: 'op', v: two });
+      i += 2;
+      continue;
+    }
+    if ('+-*/%><.'.indexOf(ch) >= 0) {
+      out.push({ t: 'op', v: ch });
+      i++;
+      continue;
+    }
+    if ('?:(),'.indexOf(ch) >= 0) {
+      out.push({ t: ch, v: ch });
+      i++;
+      continue;
+    }
+    throw new Error('不支持的字符: ' + ch);
+  }
+  out.push({ t: 'eof', v: '' });
+  return out;
+}
+
+// ---- 语法分析（递归下降，优先级：三元 > 比较 > 加减 > 乘除 > 一元 > 后缀/原子）----
+function calcParse(src) {
+  const toks = calcTokenize(src);
+  let p = 0;
+  const peek = () => toks[p];
+  const next = () => toks[p++];
+  const eat = (t) => {
+    if (toks[p].t !== t) throw new Error('期望 ' + t + '，实际 ' + (toks[p].v || toks[p].t));
+    return toks[p++];
+  };
+
+  function parseExpr() { return parseTernary(); }
+
+  function parseTernary() {
+    const cond = parseCompare();
+    if (peek().t === '?') {
+      next();
+      const yes = parseExpr();
+      eat(':');
+      const no = parseTernary();
+      return { k: 'tern', cond: cond, yes: yes, no: no };
+    }
+    return cond;
+  }
+
+  function parseCompare() {
+    let n = parseAdd();
+    while (peek().t === 'op' && ['==', '!=', '>', '<', '>=', '<='].indexOf(peek().v) >= 0) {
+      const op = next().v;
+      n = { k: 'bin', op: op, l: n, r: parseAdd() };
+    }
+    return n;
+  }
+
+  function parseAdd() {
+    let n = parseMul();
+    while (peek().t === 'op' && (peek().v === '+' || peek().v === '-')) {
+      const op = next().v;
+      n = { k: 'bin', op: op, l: n, r: parseMul() };
+    }
+    return n;
+  }
+
+  function parseMul() {
+    let n = parseUnary();
+    while (peek().t === 'op' && ['*', '/', '%'].indexOf(peek().v) >= 0) {
+      const op = next().v;
+      n = { k: 'bin', op: op, l: n, r: parseUnary() };
+    }
+    return n;
+  }
+
+  function parseUnary() {
+    if (peek().t === 'op' && (peek().v === '-' || peek().v === '+')) {
+      const op = next().v;
+      return { k: 'un', op: op, v: parseUnary() };
+    }
+    return parsePostfix();
+  }
+
+  function parsePostfix() {
+    let n = parseAtom();
+    while (peek().t === 'op' && peek().v === '.') {
+      next();
+      const fn = eat('word').v;
+      if (n.k !== 'word' || n.v !== 'Math') throw new Error('只允许 Math.xxx 形式的函数');
+      if (['round', 'floor', 'ceil', 'abs', 'min', 'max'].indexOf(fn) < 0) {
+        throw new Error('不支持的函数: Math.' + fn);
+      }
+      eat('(');
+      const args = [];
+      if (peek().t !== ')') {
+        args.push(parseExpr());
+        while (peek().t === ',') { next(); args.push(parseExpr()); }
+      }
+      eat(')');
+      n = { k: 'call', fn: fn, args: args };
+    }
+    return n;
+  }
+
+  function parseAtom() {
+    const t = next();
+    if (t.t === 'lit') return { k: 'lit', v: t.v };
+    if (t.t === 'field') return { k: 'field', name: t.v };
+    if (t.t === 'word') {
+      if (t.v === 'NULL' || t.v === 'null') return { k: 'lit', v: null };
+      if (t.v === 'true') return { k: 'lit', v: true };
+      if (t.v === 'false') return { k: 'lit', v: false };
+      if (t.v === 'Math') return { k: 'word', v: 'Math' };
+      return { k: 'lit', v: t.v };   // 其余标识符视为裸文本固定值
+    }
+    if (t.t === '(') {
+      const n = parseExpr();
+      eat(')');
+      return n;
+    }
+    throw new Error('表达式不完整，遇到 ' + (t.v || t.t));
+  }
+
+  const ast = parseExpr();
+  if (peek().t !== 'eof') throw new Error('表达式尾部有多余内容: ' + peek().v);
+  return ast;
+}
+
+// ---- 递归校验字段引用必须存在于当前表 ----
+function calcCheckFields(node, allowed) {
+  if (!node || typeof node !== 'object') return;
+  if (node.k === 'field') {
+    if (allowed.indexOf(node.name) < 0) throw new Error('字段不存在: ' + node.name);
+    return;
+  }
+  ['v', 'l', 'r', 'cond', 'yes', 'no'].forEach(function (k) {
+    calcCheckFields(node[k], allowed);
+  });
+  (node.args || []).forEach(function (a) { calcCheckFields(a, allowed); });
+}
+
+// ---- 求值：NULL 参与任何运算都传播为 NULL ----
+const CALC_MATH_FNS = {
+  round: Math.round, floor: Math.floor, ceil: Math.ceil,
+  abs: Math.abs, min: Math.min, max: Math.max
+};
+
+function calcEval(node, row) {
+  switch (node.k) {
+    case 'lit':
+      return node.v;
+    case 'field': {
+      const v = row[node.name];
+      return (v === undefined || v === null) ? null : v;
+    }
+    case 'un': {
+      const v = calcEval(node.v, row);
+      if (v === null) return null;
+      const n = Number(v);
+      if (!Number.isFinite(n)) throw new Error('不是有效数字');
+      return node.op === '-' ? -n : n;
+    }
+    case 'bin': {
+      const l = calcEval(node.l, row);
+      const r = calcEval(node.r, row);
+      if (l === null || r === null) return null;
+      switch (node.op) {
+        case '+': return Number(l) + Number(r);
+        case '-': return Number(l) - Number(r);
+        case '*': return Number(l) * Number(r);
+        case '/': return Number(l) / Number(r);
+        case '%': return Number(l) % Number(r);
+        case '==': return l == r;
+        case '!=': return l != r;
+        case '>': return l > r;
+        case '<': return l < r;
+        case '>=': return l >= r;
+        case '<=': return l <= r;
+        default: throw new Error('不支持的运算符: ' + node.op);
+      }
+    }
+    case 'tern': {
+      const c = calcEval(node.cond, row);
+      if (c === null) return null;
+      return c ? calcEval(node.yes, row) : calcEval(node.no, row);
+    }
+    case 'call': {
+      const args = node.args.map(function (a) { return calcEval(a, row); });
+      if (args.some(function (a) { return a === null; })) return null;
+      const nums = args.map(Number);
+      if (nums.some(function (n) { return !Number.isFinite(n); })) throw new Error('函数参数不是有效数字');
+      return CALC_MATH_FNS[node.fn].apply(null, nums);
+    }
+    case 'word':
+      throw new Error('仅支持 Math.round/floor/ceil/abs/min/max');
+    default:
+      throw new Error('无法求值的表达式节点');
+  }
+}
+
+// ---- 结果类型归一：写库前最后一道转换 ----
+function calcCoerce(v, type) {
+  if (type === 'null') return null;
+  if (v === null || v === undefined) return null;
+  if (type === 'text') return String(v);
+  if (type === 'number') {
+    const n = Number(v);
+    if (!Number.isFinite(n)) throw new Error('结果不是有限数字');
+    return n;
+  }
+  // auto
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) throw new Error('结果不是有限数字（除零？）');
+    return v;
+  }
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  return v;
+}
+
+// ---- 弹窗与流程 ----
+let calcLastPreview = null;   // {table, col, type, items:[{id, old, val, err}]}
+
+function calcIsProtected(table) {
+  if (!table) return true;
+  const low = String(table).toLowerCase();
+  if (low.indexOf('api_') === 0 || low.indexOf('sqlite_') === 0 || low.indexOf('_sqlite_') === 0) return true;
+  if (low.slice(-8) === '_configs' || low.slice(-10) === '_type_defs') return true;
+  return ['custom_routes', 'push_targets', 'entity_groups', 'entity_group_members'].indexOf(low) >= 0;
+}
+
+function calcSelectedRows() {
+  const ids = getSelectedRowIds();
+  const d = currentTableData;
+  if (!d || !d.rows || !ids.length) return [];
+  const map = new Map();
+  d.rows.forEach(function (r) { map.set(Number(r._rowid), r); });
+  return ids.map(function (id) { return { id: id, row: map.get(id) }; })
+            .filter(function (x) { return !!x.row; });
+}
+
+function calcStatus(msg) {
+  const el = document.getElementById('calcStatus');
+  if (el) el.textContent = msg;
+}
+
+function calcReset(clearExpr) {
+  calcLastPreview = null;
+  const pv = document.getElementById('calcPreview');
+  if (pv) pv.innerHTML = '';
+  calcStatus('');
+  if (clearExpr) {
+    const ex = document.getElementById('calcExpr');
+    if (ex) ex.value = '';
+  }
+}
+
+function openCalcModal() {
+  const table = currentTableName
+    || (document.getElementById('tableSelect') || {}).value || '';
+  if (!table) { showToast('请先选择数据表', false); return; }
+  if (calcIsProtected(table)) { showToast('核心配置表不允许批量计算', false); return; }
+
+  const rows = calcSelectedRows();
+  const nameEl = document.getElementById('calcTableName');
+  const sumEl = document.getElementById('calcSummary');
+  const sel = document.getElementById('calcTargetCol');
+  if (nameEl) nameEl.textContent = table;
+  if (sumEl) sumEl.innerHTML = rows.length
+    ? '当前表 <b>' + escHtml(table) + '</b>，已勾选 <b>' + rows.length + '</b> 行（仅当前页）'
+    : '⚠️ 尚未勾选数据行。可先关闭本窗口勾选行，或在此查看表达式说明。';
+  if (sel) {
+    sel.innerHTML = (currentAllCols || []).map(function (c) {
+      return '<option value="' + escAttr(c) + '">' + escHtml(c) + '</option>';
+    }).join('');
+  }
+  document.getElementById('calcModalOverlay').style.display = 'block';
+  document.getElementById('calcModal').style.display = 'block';
+  calcReset(false);
+}
+
+function closeCalcModal() {
+  document.getElementById('calcModal').style.display = 'none';
+  document.getElementById('calcModalOverlay').style.display = 'none';
+}
+
+function calcPreview() {
+  const table = currentTableName;
+  const col = document.getElementById('calcTargetCol').value;
+  const exprText = document.getElementById('calcExpr').value.trim();
+  const type = document.getElementById('calcValueType').value;
+  const rows = calcSelectedRows();
+
+  calcLastPreview = null;
+  if (!rows.length) { calcStatus('请先勾选要修改的数据行'); return; }
+  if (!col) { calcStatus('请选择目标字段'); return; }
+  if (!exprText && type !== 'null') { calcStatus('请填写值表达式'); return; }
+
+  let ast = null;
+  if (type !== 'null') {
+    try {
+      ast = calcParse(exprText);
+      calcCheckFields(ast, currentAllCols || []);
+    } catch (e) {
+      calcStatus('❌ 表达式错误: ' + e.message);
+      document.getElementById('calcPreview').innerHTML = '';
+      return;
+    }
+  }
+
+  const items = [];
+  let errCount = 0;
+  rows.forEach(function (x) {
+    let val = null, err = '';
+    try {
+      val = type === 'null' ? null : calcCoerce(calcEval(ast, x.row), type);
+    } catch (e) { err = e.message; errCount++; }
+    items.push({ id: x.id, old: x.row[col], val: val, err: err });
+  });
+  calcLastPreview = { table: table, col: col, type: type, items: items };
+
+  let html = '<div class="table-wrap"><table style="width:100%;font-size:12px;border-collapse:collapse">'
+    + '<thead><tr><th style="padding:4px 8px;text-align:left">行ID</th><th style="padding:4px 8px;text-align:left">原值</th>'
+    + '<th style="padding:4px 8px"></th><th style="padding:4px 8px;text-align:left">新值</th>'
+    + '<th style="padding:4px 8px;text-align:left">状态</th></tr></thead><tbody>';
+  items.forEach(function (it) {
+    const bad = !!it.err;
+    const oldS = escHtml(it.old === null || it.old === undefined ? 'NULL' : String(it.old));
+    const newS = bad ? '-' : escHtml(it.val === null ? 'NULL' : String(it.val));
+    html += '<tr' + (bad ? ' style="color:#e74c3c"' : '') + '>'
+      + '<td style="padding:3px 8px;font-family:monospace">' + it.id + '</td>'
+      + '<td style="padding:3px 8px">' + oldS + '</td>'
+      + '<td style="padding:3px 8px">→</td>'
+      + '<td style="padding:3px 8px">' + newS + '</td>'
+      + '<td style="padding:3px 8px">' + (bad ? escHtml(it.err) : '待写入') + '</td></tr>';
+  });
+  html += '</tbody></table></div>';
+  document.getElementById('calcPreview').innerHTML = html;
+  calcStatus(errCount
+    ? '⚠️ ' + errCount + ' 行表达式异常（已标红，将跳过）'
+    : '✅ 预览完成，共 ' + items.length + ' 行可写入');
+}
+
+async function calcExecute() {
+  const p = calcLastPreview;
+  if (!p) { calcStatus('请先点「预览」，确认后再执行'); return; }
+  const okItems = p.items.filter(function (it) { return !it.err; });
+  if (!okItems.length) { calcStatus('没有可写入的行'); return; }
+  if (!confirm('确认将 ' + okItems.length + ' 行的 ' + p.col
+      + ' 字段写入新值？\n\n逐条写入、不保证整体回滚；每条都会在日志留下 [db_edit] 记录。')) return;
+
+  let ok = 0;
+  const fails = [];
+  for (let i = 0; i < okItems.length; i++) {
+    const it = okItems[i];
+    calcStatus('写入中… ' + (i + 1) + ' / ' + okItems.length);
+    try {
+      const resp = await fetch(UPDATE_API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ table: p.table, row_id: it.id, column: p.col, value: it.val })
+      });
+      const json = await resp.json();
+      if (json.success) ok++;
+      else fails.push(it.id + ':' + (json.error || '失败'));
+    } catch (e) {
+      fails.push(it.id + ':' + e);
+    }
+  }
+  const tail = fails.length
+    ? '，❌ 失败 ' + fails.length + ' 行（' + fails.slice(0, 5).join('; ')
+      + (fails.length > 5 ? ' …' : '') + '）'
+    : '';
+  calcStatus('✅ 成功 ' + ok + ' 行' + tail);
+  calcLastPreview = null;
+  if (ok) loadTable(currentPage);
+}
+
 // ==============================
 //  日志查看
 // ==============================
@@ -7663,6 +8472,15 @@ function setSubTabBadge(id, count) {
   }
 }
 
+// 「❤️ 个人健康」角标：显示用户数，无需点开子面板
+async function loadHealthBadge() {
+  try {
+    const resp = await fetch('/api/ha_data_store/ph/users');
+    const json = await resp.json();
+    if (json.success) setSubTabBadge('health', (json.users || []).length);
+  } catch (e) { /* 健康模块未启用时忽略 */ }
+}
+
 async function fetchBatchStates(entityIds) {
   const unique = [...new Set(entityIds.filter(Boolean))];
   if (!unique.length) return {};
@@ -7687,6 +8505,7 @@ const MONITOR_SEC_LABELS = {
   timer: '⏱ 定时精灵',
   groups: '🧩 实体编组',
   dailystats: '📆 日积月累',
+  health: '❤️ 个人健康',
 };
 
 // 给区块标题标注 data-sec（按标题文字匹配，忽略图标/角标/统计数字的差异）
@@ -7877,6 +8696,7 @@ async function loadMonitor() {
       '<div class="summary-card c-online" id="groupCard" data-target="groups" title="点击展开下方对应内容" onclick="expandMonitorSection(\'groups\')"><div class="num">--</div><div class="lbl">🧩 实体编组</div><div class="card-sub"></div></div>' +
       '<div class="summary-card c-online" id="dailyStatsCard" data-target="dailystats" title="点击展开下方对应内容" onclick="expandMonitorSection(\'dailystats\')"><div class="num">--</div><div class="lbl">📆 日积月累</div><div class="card-sub"></div></div>' +
       '<div class="summary-card c-online" id="footprintCard" data-target="footprint" title="点击展开下方对应内容" onclick="expandMonitorSection(\'footprint\')"><div class="num">--</div><div class="lbl">👣 一生足迹</div><div class="card-sub"></div></div>' +
+      '<div class="summary-card c-online" id="healthCard" data-target="health" title="点击展开下方对应内容" onclick="expandMonitorSection(\'health\')"><div class="num">--</div><div class="lbl">❤️ 个人健康</div><div class="card-sub"></div></div>' +
       makeCard('xiaoai','💬 小爱对话','xiaoaiCard') +
       makeCard('printer','🖨️ 打印机','printerCard') +
       makeCard('recent','🕘 最近使用设备','recentCard') +
@@ -8190,6 +9010,10 @@ async function loadMonitor() {
     html += '<h4 class="section-head title-good" data-sec="footprint">👣 一生足迹 <span style="font-weight:400;font-size:11px;color:var(--text2)" id="fpMonitorStat">加载中...</span></h4>';
     html += '<div class="section-content collapsed"><div id="fpMonitorBody" style="padding:8px;color:var(--text2)">加载中...</div></div>';
 
+    // -- 个人健康（数据取自 /api/ha_data_store/ph/users + ph?type=ph_meta/ph_status）--
+    html += '<h4 class="section-head title-good" data-sec="health">❤️ 个人健康 <span style="font-weight:400;font-size:11px;color:var(--text2)" id="phMonitorStat">加载中...</span></h4>';
+    html += '<div class="section-content collapsed"><div id="phMonitorBody" style="padding:8px;color:var(--text2)">加载中...</div></div>';
+
     content.innerHTML = html;
 
     // 绑定 section-head 点击展开/折叠（同时标注 data-sec，供 summary 卡片定位）
@@ -8217,6 +9041,7 @@ async function loadMonitor() {
     loadMonitorGroups();
     loadMonitorDailyStats();
     loadMonitorFootprint();
+    loadMonitorHealth();
   } catch(e) {
     content.innerHTML = '<div class="empty">请求失败: ' + e + '</div>';
     document.getElementById('pagination').style.display = 'none';
@@ -8286,6 +9111,96 @@ async function loadMonitorFootprint() {
     body.innerHTML = html;
   } catch (e) {
     body.innerHTML = '<span style="color:var(--text2)">加载失败：' + escHtml(String(e)) + '</span>';
+  }
+}
+
+// 系统监控 · 个人健康：用户 + 样本/锻炼/坐标覆盖（数据取自 /ph/users + /ph?type=ph_meta/ph_status）
+async function loadMonitorHealth() {
+  const body = document.getElementById('phMonitorBody');
+  const stat = document.getElementById('phMonitorStat');
+  if (!body) return;
+  const PH = '/api/ha_data_store/ph';
+  try {
+    const results = await Promise.all([
+      fetch(PH + '/users').then(function (r) { return r.json(); }).catch(function () { return {}; }),
+      fetch(PH + '?type=ph_meta').then(function (r) { return r.json(); }).catch(function () { return {}; }),
+    ]);
+    const usersResp = results[0] || {};
+    const metaResp = results[1] || {};
+    const users = usersResp.users || [];
+    const meta = metaResp.data || {};
+
+    const statuses = await Promise.all(users.map(function (u) {
+      return fetch(PH + '?type=ph_status&person=' + encodeURIComponent(u.person_key))
+        .then(function (r) { return r.json(); })
+        .catch(function () { return {}; })
+        .then(function (j) { return { user: u, s: (j && j.data) || {} }; });
+    }));
+
+    let geoOk = 0, geoTotal = 0, lastTs = 0;
+    statuses.forEach(function (x) {
+      const s = x.s || {};
+      geoOk += (s.geo && s.geo.ok) || 0;
+      geoTotal += (s.geo && s.geo.total) || 0;
+      if (s.last_sample_ts && s.last_sample_ts > lastTs) lastTs = s.last_sample_ts;
+    });
+    const lastPost = users.map(function (u) { return u.last_post_at || ''; })
+      .filter(Boolean).sort().pop() || '-';
+    const lastSample = lastTs ? new Date(lastTs * 1000).toLocaleString() : '-';
+
+    if (stat) {
+      stat.textContent = users.length + ' 人 · '
+        + Number(meta.samples || 0).toLocaleString() + ' 样本 · '
+        + (meta.workouts || 0) + ' 锻炼';
+      const head = stat.closest('.section-head');
+      if (head) syncSummarySub('health', head);
+    }
+    const numEl = document.querySelector('#healthCard .num');
+    if (numEl) numEl.textContent = users.length || 0;
+
+    let html = '<div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px;font-size:12px">'
+      + '<span>样本 <b>' + Number(meta.samples || 0).toLocaleString() + '</b></span>'
+      + '<span>锻炼 <b>' + (meta.workouts || 0) + '</b></span>'
+      + '<span>指标 <b>' + (meta.metrics || 0) + '</b></span>'
+      + '<span>范围 <b>' + escHtml(meta.from || '-') + ' ~ ' + escHtml(meta.to || '-') + '</b></span>'
+      + '<span>最后上报 <b>' + escHtml(lastPost) + '</b></span>'
+      + '<span>最后样本 <b>' + escHtml(lastSample) + '</b></span>'
+      + '<span>坐标 <b>' + geoOk + '/' + geoTotal + '</b></span>'
+      + '</div>';
+
+    if (!users.length) {
+      html += '<div class="empty" style="padding:8px">尚未创建个人健康用户。'
+        + '<button class="btn-accent" style="margin-left:8px" onclick="switchTab(\'manage\');switchSubTab(\'health\')">前往创建</button></div>';
+    } else {
+      html += '<div class="table-wrap"><table><thead><tr>'
+        + '<th style="width:14%">姓名</th><th style="width:14%">标识</th><th style="width:8%">启用</th>'
+        + '<th style="width:10%">样本</th><th style="width:18%">最后上报</th>'
+        + '<th style="width:18%">最后样本</th><th style="width:10%">坐标覆盖</th>'
+        + '</tr></thead><tbody>';
+      statuses.forEach(function (x) {
+        const u = x.user || {};
+        const s = x.s || {};
+        const g = s.geo || {};
+        const sampleAt = s.last_sample_ts ? fmtWallClock(s.last_sample_ts) : '-';
+        html += '<tr>'
+          + '<td><b>' + escHtml(u.name || u.person_key || '-') + '</b></td>'
+          + '<td><code>' + escHtml(u.person_key || '-') + '</code></td>'
+          + '<td>' + (u.enabled ? '<span class="badge badge-online">启用</span>' : '<span class="badge badge-offline">停用</span>') + '</td>'
+          + '<td>' + Number(s.samples || 0).toLocaleString() + '</td>'
+          + '<td style="font-size:12px">' + escHtml(u.last_post_at || '-') + '</td>'
+          + '<td style="font-size:12px">' + escHtml(sampleAt) + '</td>'
+          + '<td>' + ((g.total || 0) ? ((g.ok || 0) + '/' + g.total) : '-') + '</td>'
+          + '</tr>';
+      });
+      html += '</tbody></table></div>';
+      if (!Number(meta.samples || 0)) {
+        html += '<div class="hint" style="margin-top:6px">样本为 0：可以运行导入脚本，或用 iOS 快捷指令 POST 到该用户地址。</div>';
+      }
+    }
+    body.innerHTML = html;
+  } catch (e) {
+    body.innerHTML = '<span style="color:var(--text2)">加载失败：' + escHtml(String(e)) + '</span>';
+    if (stat) stat.textContent = '加载失败';
   }
 }
 
@@ -9970,6 +10885,65 @@ function renderOtdEntityPicker() {
   }).join('');
 }
 
+// ==============================
+//  信息中心（device_history 被动事件流配置）
+// ==============================
+const INFO_CENTER_SETTINGS_API = '/api/ha_data_store/info_center_settings';
+
+async function loadInfoCenterSettings() {
+  const status = document.getElementById('icStatus');
+  if (status) status.textContent = '正在读取配置…';
+  try {
+    const resp = await fetch(INFO_CENTER_SETTINGS_API, { credentials: 'same-origin' });
+    const json = await resp.json();
+    if (!json.success) throw new Error(json.error || '读取失败');
+    const enabledEl = document.getElementById('icEnabled');
+    const limitEl = document.getElementById('icAttrLimit');
+    const excludeEl = document.getElementById('icExclude');
+    if (enabledEl) enabledEl.checked = !!json.enabled;
+    if (limitEl) limitEl.value = Number(json.attr_limit ?? 10);
+    if (excludeEl) excludeEl.value = (json.exclude || []).join('\n');
+    if (status) status.textContent = '已读取：' + ((json.exclude || []).length) + ' 个排除实体';
+  } catch (e) {
+    if (status) status.textContent = '读取失败：' + (e && e.message ? e.message : e);
+  }
+}
+
+async function saveInfoCenterSettings() {
+  const status = document.getElementById('icStatus');
+  const enabledEl = document.getElementById('icEnabled');
+  const limitEl = document.getElementById('icAttrLimit');
+  const excludeEl = document.getElementById('icExclude');
+  if (!enabledEl || !limitEl || !excludeEl) return;
+  const exclude = (excludeEl.value || '')
+    .replace(/，/g, ',')
+    .split(/[\n,]/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  const attrLimit = parseInt(limitEl.value, 10);
+  if (status) status.textContent = '正在保存…';
+  try {
+    const resp = await fetch(INFO_CENTER_SETTINGS_API, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        enabled: !!enabledEl.checked,
+        exclude: exclude,
+        attr_limit: Number.isFinite(attrLimit) ? attrLimit : 10,
+      }),
+    });
+    const json = await resp.json();
+    if (!json.success) throw new Error(json.error || '保存失败');
+    if (status) status.textContent = '已保存：' + ((json.exclude || []).length) + ' 个排除实体，配置立即生效';
+    showToast('信息中心配置已保存', true);
+  } catch (e) {
+    const msg = e && e.message ? e.message : e;
+    if (status) status.textContent = '保存失败：' + msg;
+    showToast('保存失败: ' + msg, false);
+  }
+}
+
 function switchSubTab(name) {
   document.querySelectorAll('.sub-tab-btn').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.sub-panel').forEach(p => p.classList.remove('active'));
@@ -9992,6 +10966,8 @@ function switchSubTab(name) {
   if (name === 'groups') { loadEntityGroups(); }
   if (name === 'backfill') { loadBackfillTypes(); loadCommBackfillStatus(); }
   if (name === 'footprint') { fpLoadConfigs(); }
+  if (name === 'infocenter') { loadInfoCenterSettings(); }
+  if (name === 'health') { if (window.HealthUI) window.HealthUI.mount(); }
 }
 
 // ==============================
@@ -10478,6 +11454,8 @@ async function loadAttrTypes() {
     }
 
     let html = '<div class="section"><h3>已有属性类型 ' +
+      '<button id="attrEnableBtn" onclick="toggleAttrEnabled()" title="停用后不再定时/事件自动采集；手动「⚡ 触发」仍可用" style="margin-left:12px;font-size:12px;padding:4px 10px;border:none;border-radius:4px;cursor:pointer;background:var(--green);color:#fff">⏸ 停用自动采集</button>' +
+      '<span class="info" id="attrEnableInfo" style="margin-left:8px"></span>' +
       '<button class="btn-accent" onclick="manualTriggerAttrAll()" style="margin-left:12px;font-size:12px;padding:4px 10px;background:var(--orange);border-color:var(--orange)">⚡ 触发全部</button>' +
       '<span class="info" id="attrTriggerInfo" style="margin-left:8px"></span></h3>';
     html += '<div class="table-wrap"><table><thead><tr>';
@@ -10519,7 +11497,7 @@ async function loadAttrTypes() {
       html += '<td>' + (t.entity_count || 0) + '</td>';
       html += '<td>' + statusHtml + '</td>';
       html += '<td style="color:var(--green);font-weight:500">' + (t.last_trigger_count > 0 ? '+' + t.last_trigger_count + ' 条' : '<span style="color:var(--text2)">-</span>') + '</td>';
-      html += '<td style="font-size:12px;color:var(--text2)">' + fmtTime(t.last_trigger_time || t.updated_at) + '</td>';
+      html += '<td style="font-size:12px;color:var(--text2)" title="配置更新于 ' + escAttr(t.updated_at || '-') + '">' + fmtTime(t.last_trigger_time || t.last_data_time) + '</td>';
       html += '<td><button onclick="manualTriggerAttrById(\'' + escAttr(t.type_name) + '\', this)" style="background:var(--green);color:#fff;border:none;padding:3px 10px;border-radius:4px;cursor:pointer;font-size:11px">⚡ 触发</button>' +
           ' <button onclick="openAttrEditModal(\'' + escAttr(t.type_name) + '\')" style="background:#2980b9;color:#fff;border:none;padding:3px 10px;border-radius:4px;cursor:pointer;font-size:11px">✏️ 修改</button>' +
           ' <button class="btn-del" onclick="deleteAttrType(\'' + escAttr(t.type_name) + '\')">删除</button></td>';
@@ -10528,7 +11506,69 @@ async function loadAttrTypes() {
 
     html += '</tbody></table></div></div>';
     listDiv.innerHTML = html;
+    loadAttrSwitchState();
   } catch(e) { listDiv.innerHTML = '<div class="empty">请求失败: ' + e + '</div>'; }
+}
+
+// 属性提取总开关：停用只跳过自动采集（定时/事件），手动触发仍可用
+let attrEnabledCache = null;
+
+async function loadAttrSwitchState() {
+  const btn = document.getElementById('attrEnableBtn');
+  if (!btn) return;
+  try {
+    const resp = await fetch('/api/ha_data_store/attr_switch');
+    const json = await resp.json();
+    attrEnabledCache = json.success ? !!json.enabled : null;
+  } catch (e) {
+    attrEnabledCache = null;
+  }
+  renderAttrSwitchState();
+}
+
+function renderAttrSwitchState() {
+  const btn = document.getElementById('attrEnableBtn');
+  const info = document.getElementById('attrEnableInfo');
+  if (!btn) return;
+  if (attrEnabledCache === null) {
+    btn.textContent = '⚙ 状态未知';
+    btn.style.background = 'var(--text2)';
+    if (info) info.textContent = '';
+    return;
+  }
+  if (attrEnabledCache) {
+    btn.textContent = '⏸ 停用自动采集';
+    btn.style.background = 'var(--green)';
+    if (info) info.textContent = '自动采集运行中';
+  } else {
+    btn.textContent = '▶️ 启用自动采集';
+    btn.style.background = 'var(--orange)';
+    if (info) info.textContent = '已停用：不再定时/事件采集';
+  }
+}
+
+async function toggleAttrEnabled() {
+  const btn = document.getElementById('attrEnableBtn');
+  const target = !(attrEnabledCache === true);
+  if (btn) { btn.disabled = true; btn.textContent = '...'; }
+  try {
+    const resp = await fetch('/api/ha_data_store/attr_switch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: target }),
+    });
+    const json = await resp.json();
+    if (json.success) {
+      attrEnabledCache = !!json.enabled;
+      showToast(attrEnabledCache ? '属性提取已启用' : '属性提取已停用（手动触发仍可用）', true);
+    } else {
+      showToast('设置失败: ' + (json.error || '未知错误'), false);
+    }
+  } catch (e) {
+    showToast('请求失败: ' + e, false);
+  }
+  if (btn) btn.disabled = false;
+  renderAttrSwitchState();
 }
 
 async function deleteAttrType(typeName) {
@@ -13493,7 +14533,7 @@ async function bkPrune() {
 }
 
 function bkDownload(name) {
-  window.open(BACKUP_DL_API + '?name=' + encodeURIComponent(name), '_blank');
+  window.open(withPageKey(BACKUP_DL_API + '?name=' + encodeURIComponent(name)), '_blank');
 }
 
 async function bkDelete(name) {
@@ -16255,7 +17295,7 @@ function _hideAllApiFormRows() {
     'apiHealthNameRow','apiHealthTypeRow','apiMediaUserRow','apiMediaIdRow','apiMediaNameRow',
     'apiDeviceUserNameRow','apiDeviceUserDirRow',
     'apiAutoIdRow','apiAutoKeywordRow','apiAutoFuzzyRow','apiAutoStatusRow','apiAutoForceRow',
-    'apiBillRow','apiPowerRow','apiFileRow'];
+    'apiBillRow','apiPowerRow','apiInfoCenterRow','apiFileRow','apiPhRow'];
   ids.forEach(function(id) {
     var el = document.getElementById(id);
     if (el) el.style.display = 'none';
@@ -16540,7 +17580,7 @@ function apiHideAllParamRows() {
     ['apiHealthNameRow', 0], ['apiHealthTypeRow', 0], ['apiMediaUserRow', 0],
     ['apiMediaIdRow', 0], ['apiMediaNameRow', 0], ['apiDeviceUserNameRow', 0],
     ['apiDeviceUserDirRow', 0], ['apiCommRow', 0], ['apiOtdRow', 0], ['apiNoticeRow', 0],
-    ['apiBillRow', 0], ['apiEgRow', 0], ['apiDsRow', 0], ['apiFileRow', 0], ['apiFpRow', 0],
+    ['apiBillRow', 0], ['apiEgRow', 0], ['apiDsRow', 0], ['apiInfoCenterRow', 0], ['apiFileRow', 0], ['apiFpRow', 0], ['apiPhRow', 0],
   ];
   rows.forEach(function (item) {
     const el = document.getElementById(item[0]);
@@ -16551,6 +17591,11 @@ function apiHideAllParamRows() {
 
 function onApiTypeChange() {
   const qt = document.getElementById('apiQueryType').value;
+  // 个人健康：参数与 URL 全部交给外部 health.js，主文件只留一行钩子
+  if (qt.startsWith('ph_')) {
+    if (window.HealthUI) window.HealthUI.onTypeChange(qt);
+    return;
+  }
   // ---- 文件接收（file_*）：独立参数块，命中即提前返回 ----
   const _elFileRow = document.getElementById('apiFileRow');
   if (_elFileRow) _elFileRow.style.display = 'none';
@@ -16640,6 +17685,17 @@ function onApiTypeChange() {
       // 城市到访明细：下拉选项从 /footprint/cities 拉（避免手填）
       if (qt === 'fp_city_stats') fpLoadCityOptions();
     }
+    generateApiUrl();
+    return;
+  }
+  // ---- 信息中心（info_center_events）：独立路径 /api/ha_data_store/device_events ----
+  const _elInfoCenterRow = document.getElementById('apiInfoCenterRow');
+  if (_elInfoCenterRow) _elInfoCenterRow.style.display = 'none';
+  if (qt === 'info_center_events') {
+    apiHideAllParamRows();
+    if (_elInfoCenterRow) _elInfoCenterRow.style.display = 'block';
+    const hint = document.getElementById('apiInfoCenterHint');
+    if (hint) hint.textContent = '只读 GET；返回 device_history 全字段。勾选「拆分 on/off 事件」后按事件返回 side/event_time，并按事件时间分页；state_attr / on_snapshot / off_snapshot 自动解析为原生 JSON。start/end 支持 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS。';
     generateApiUrl();
     return;
   }
@@ -18208,6 +19264,11 @@ function renderFileApiHint(qt, url) {
 
 function generateApiUrl() {
   const qt = document.getElementById('apiQueryType').value;
+  // 个人健康：URL 由外部 health.js 生成
+  if (qt.startsWith('ph_')) {
+    if (window.HealthUI) window.HealthUI.generateUrl(qt);
+    return;
+  }
   // ---- 文件接收（file_*）：/api/ha_data_store/file/{upload|list|download|delete} ----
   if (qt.startsWith('file_')) {
     const fEl = (id) => document.getElementById(id);
@@ -18480,6 +19541,32 @@ function generateApiUrl() {
     const outFp = document.getElementById('apiUrlOutput');
     if (outFp) outFp.value = fullFpUrl;
     renderFpApiHint(qt, fullFpUrl);
+    return;
+  }
+  // ---- 信息中心（info_center_events）：独立路径 /api/ha_data_store/device_events ----
+  if (qt === 'info_center_events') {
+    const el = (id) => document.getElementById(id);
+    const val = (id) => (el(id) ? String(el(id).value || '').trim() : '');
+    const qp = [];
+    if (selectedApiKey) qp.push('key=' + encodeURIComponent(selectedApiKey));
+    const push = (k, v) => {
+      if (v !== '' && v !== null && v !== undefined) {
+        qp.push(encodeURIComponent(k) + '=' + encodeURIComponent(v));
+      }
+    };
+    const timeVal = (id) => val(id).replace('T', ' ');
+    push('entity_id', val('apiInfoCenterEntity'));
+    push('user_name', val('apiInfoCenterUser'));
+    push('action', val('apiInfoCenterAction'));
+    push('source_type', val('apiInfoCenterSource'));
+    push('room', val('apiInfoCenterRoom'));
+    push('start', timeVal('apiInfoCenterStart'));
+    push('end', timeVal('apiInfoCenterEnd'));
+    push('limit', val('apiInfoCenterLimit'));
+    push('offset', val('apiInfoCenterOffset'));
+    if (el('apiInfoCenterSplit') && el('apiInfoCenterSplit').checked) qp.push('split=1');
+    document.getElementById('apiUrlOutput').value = BASE_PATH + '/api/ha_data_store/device_events'
+      + (qp.length ? '?' + qp.join('&') : '');
     return;
   }
   // ---- 通知中心（notice_*）：独立路径 /api/ha_data_store/notifications ----
@@ -19799,10 +20886,9 @@ function openApiUrl() {
 
 // load on first visit
 let apiTabVisited = false;
-let adminPw = '';
-let selectedApiKey = '';
+// 默认就用页面注入的 Key：所有接口都要求 key，生成器也不能给出无 key 地址
+let selectedApiKey = (typeof getPageKey === 'function') ? getPageKey() : '';
 
-let shownKeys = {};
 
 async function loadApiKeys() {
   const div = document.getElementById('apiKeyList');
@@ -19811,16 +20897,11 @@ async function loadApiKeys() {
     const json = await resp.json();
     if (!json.success) { div.innerHTML = '<div class="empty">加载失败</div>'; return; }
     const keys = json.data || [];
-    let h = '<div class="table-wrap" style="max-height:200px"><table><thead><tr><th style="width:18%">名称</th><th style="width:42%">Key</th><th style="width:10%">选中</th><th style="width:30%">操作</th></tr></thead><tbody>';
-    keys.forEach((k,i) => {
-      if (i === 0 && !selectedApiKey) selectedApiKey = k.key;
-      const sel = selectedApiKey === k.key;
-      const shown = shownKeys[k.id];
-      const displayKey = shown ? '<code style="font-size:11px;color:var(--green);word-break:break-all">' + escHtml(k.key) + '</code>' : '<code style="font-size:11px;color:var(--text2)">' + k.key.substring(0,8) + 'xxxxxxxxxxxxxxxxxxxxxxxx</code>';
-      h += '<tr><td>' + escHtml(k.name) + '</td><td>' + displayKey + '</td>';
-      h += '<td><input type="radio" name="apiKeySel" ' + (sel?'checked':'') + ' onchange="selectApiKey(\'' + escAttr(k.key) + '\')"></td>';
-      h += '<td><button class="btn-del" onclick="toggleKeyShow(' + k.id + ')">' + (shown ? '隐藏' : '显示') + '</button> ';
-      h += '<button class="btn-del" onclick="delApiKey(' + k.id + ')">删除</button></td></tr>';
+    let h = '<div class="table-wrap" style="max-height:200px"><table><thead><tr><th style="width:22%">名称</th><th style="width:48%">Key 前缀</th><th style="width:30%">操作</th></tr></thead><tbody>';
+    keys.forEach((k) => {
+      const prefix = k.key_prefix ? '<code style="font-size:11px;color:var(--text2)">' + escHtml(k.key_prefix) + '…（已哈希）</code>' : '<code style="font-size:11px;color:var(--text2)">已哈希</code>';
+      h += '<tr><td>' + escHtml(k.name) + '</td><td>' + prefix + '</td>';
+      h += '<td><button class="btn-del" onclick="delApiKey(' + k.id + ')">删除</button></td></tr>';
     });
     h += '</tbody></table></div>';
     div.innerHTML = h;
@@ -19828,29 +20909,38 @@ async function loadApiKeys() {
   } catch(e) {}
 }
 
-function toggleKeyShow(id) { shownKeys[id] = !shownKeys[id]; loadApiKeys(); }
-
-function selectApiKey(key) { selectedApiKey = key; generateApiUrl(); }
+function selectApiKey(key) {
+  selectedApiKey = key;
+  window.__HDS_RUNTIME_KEY__ = key;
+  generateApiUrl();
+}
 
 async function createApiKey() {
   const name = document.getElementById('akName').value.trim();
-  const pw = adminPw || prompt('请输入管理员密码：');
+  const pw = await askPassword('生成新密钥', '请输入管理员密码确认创建 API Key。', '生成');
   if (!pw) return;
   try {
     const resp = await fetch('/api/ha_data_store/apikey', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name, admin_password:pw})});
     const json = await resp.json();
-    if (json.success) { selectedApiKey = json.key; document.getElementById('akName').value = ''; adminPw = pw; loadApiKeys(); }
+    if (json.success) {
+      selectedApiKey = json.key;
+      window.__HDS_RUNTIME_KEY__ = json.key;
+      document.getElementById('akName').value = '';
+      const box = document.getElementById('akCreated');
+      if (box) box.innerHTML = '<div class="hint" style="color:var(--green)">新 Key（只显示一次，请立即复制）：</div><input readonly value="' + escAttr(json.key) + '" style="width:100%;font-family:monospace" onclick="this.select()">';
+      loadApiKeys();
+    }
     else showToast('失败: '+json.error, false);
   } catch(e) { showToast('请求失败', false); }
 }
 
 async function delApiKey(id) {
   if (!confirm('确定删除此密钥？')) return;
-  const pw = adminPw || prompt('请输入管理员密码：');
+  const pw = await askPassword('删除密钥', '请输入管理员密码确认删除该 API Key。', '删除');
   if (!pw) return;
   const resp = await fetch('/api/ha_data_store/apikey?id='+id+'&admin_password='+encodeURIComponent(pw), {method:'DELETE'});
   const json = await resp.json();
-  if (json.success) { adminPw = pw; loadApiKeys(); }
+  if (json.success) { loadApiKeys(); }
   else showToast('失败: '+json.error, false);
 }
 
@@ -22472,57 +23562,8 @@ function _commBackfillType() {
 // ==============================
 const FP_API = '/api/ha_data_store/footprint';
 
-// ------------------------------------------------------------------ //
-//  维护区按钮自动带 API Key                                           //
-//  db_viewer 内部的 fetch 不会带 key，而足迹接口走 _check_manage_or_api，
-//  部分浏览器/代理下 Referer 不可靠；这里统一从 /apikey 取一个可用 key，
-//  自动拼到「足迹 / 热力图 / 联合查询」等请求上。                        //
-// ------------------------------------------------------------------ //
-let _hdsApiKey = '';
-let _hdsKeyReady = null;
-
-async function _ensureHdsKey() {
-  if (_hdsApiKey) return _hdsApiKey;
-  try {
-    const cached = localStorage.getItem('hds_api_key') || '';
-    if (cached) { _hdsApiKey = cached; return _hdsApiKey; }
-  } catch (e) { /* 隐私模式忽略 */ }
-  try {
-    const resp = await fetch('/api/ha_data_store/apikey');
-    const json = await resp.json();
-    const list = (json && (json.data || json.keys || json.items)) || [];
-    const hit = list.find(function (x) { return x && x.key && x.enabled !== 0; });
-    if (hit) {
-      _hdsApiKey = hit.key;
-      try { localStorage.setItem('hds_api_key', _hdsApiKey); } catch (e) { /* ignore */ }
-    }
-  } catch (e) { /* 取不到就退回 Referer 校验 */ }
-  return _hdsApiKey;
-}
-
-function _needKey(url) {
-  if (typeof url !== 'string') return false;
-  return url.indexOf('/api/ha_data_store/footprint/') >= 0
-    || url.indexOf('/api/ha_data_store/heatmap') >= 0
-    || url.indexOf('/api/ha_data_store/unified/') >= 0;
-}
-
-function _appendKey(url) {
-  if (!_hdsApiKey || url.indexOf('key=') >= 0) return url;
-  return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'key=' + encodeURIComponent(_hdsApiKey);
-}
-
-// 包装 fetch：需要的请求先等 key 就绪，再拼 key
-(function () {
-  const _origFetch = window.fetch ? window.fetch.bind(window) : null;
-  if (!_origFetch) return;
-  _hdsKeyReady = _ensureHdsKey();
-  window.fetch = function (url, opts) {
-    if (!_needKey(url)) return _origFetch(url, opts);
-    if (_hdsApiKey) return _origFetch(_appendKey(url), opts);
-    return _hdsKeyReady.then(function () { return _origFetch(_appendKey(url), opts); });
-  };
-})();
+// 足迹 / 热力图 / 联合查询等请求的 key 由页面顶部的全局 fetch 包装统一附加，
+// 这里不再单独取 key（旧实现会把 localStorage 里的旧 key 拼上去，Key 轮换后必 403）。
 let fpConfigs = [];
 let fpUserStats = [];
 
@@ -22993,11 +24034,18 @@ async function fpBackfillCoords() {
     if (c && c.scanned !== undefined) {
       parts.push('通讯 ' + c.matched + '/' + c.scanned + ' 命中（' + c.days + ' 天）');
     }
+    if (c && c.admin && c.admin.filled) {
+      parts.push('通讯省市县 +' + c.admin.filled);
+    }
     if (b && b.scanned !== undefined) {
       parts.push('账单 ' + b.matched + '/' + b.scanned + ' 命中（' + b.days + ' 天）');
     }
     if (b && b.admin && b.admin.filled) {
       parts.push('账单省市 +' + b.admin.filled);
+    }
+    const h = json.health ? json.health : null;
+    if (h && h.scanned !== undefined) {
+      parts.push('健康 ' + h.matched + '/' + h.scanned + ' 命中');
     }
     if (hint) hint.textContent = '✅ ' + parts.join(' · ');
   } catch (e) {
@@ -25508,5 +26556,6 @@ async function fpMapRender() {
   };
 })();
 </script>
+<script src="/api/ha_data_store/ph/ui.js"></script>
 </body>
 </html>
