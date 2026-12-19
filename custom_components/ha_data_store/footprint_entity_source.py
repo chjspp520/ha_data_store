@@ -90,6 +90,11 @@ class EntitySourceWatcher:
     async def async_reload(self) -> None:
         """重新读取配置（配置增删改后调用）。"""
         self._configs = await self._hass.async_add_executor_job(self._load_configs)
+        # 已删除 / 已改掉数据源的实体不再有配置，清掉它们的节流状态：
+        # 一是避免残留内存，二是若日后重新启用同一实体，首个点不会被旧坐标吞掉。
+        active = {str(c.get("entity_id") or "") for c in self._configs}
+        for eid in [k for k in self._last if k not in active]:
+            self._last.pop(eid, None)
         if self._unsub is None and self._configs:
             self._unsub = self._hass.bus.async_listen(EVENT_STATE_CHANGED, self._handle)
         _LOGGER.info("[footprint] 实体数据源：%d 个配置", len(self._configs))

@@ -63,6 +63,7 @@
 from __future__ import annotations
 
 import bisect
+import json
 import logging
 import math
 import sqlite3
@@ -153,62 +154,25 @@ def ensure_bill_columns(conn: sqlite3.Connection) -> None:
     _ensure_columns(conn, TABLE_BILLS, {
         "lon": "REAL", "lat": "REAL", "location": "TEXT",
         "province": "TEXT", "city": "TEXT", "coord_source": "TEXT",
+        "person_key": "TEXT",
     })
 
 
 def ensure_comm_columns(conn: sqlite3.Connection, table: str) -> None:
     _ensure_columns(conn, table, {
         "province": "TEXT", "city": "TEXT", "district": "TEXT",
-        "coord_source": "TEXT",
+        "coord_source": "TEXT", "person_key": "TEXT",
     })
 
 
-def _load_index(
-    conn: sqlite3.Connection, min_day: str, max_day: str, only_days: set | None = None
-) -> tuple[dict, dict, dict]:
-    """建索引：``index``（按天）、``times``（二分）、``prev_last``（跨天阶梯）。
-
-    ``only_days`` 不为空时（自动触发只算当天），额外把「最早那天的前一天」
-    也加载进来，保证 ⑤ 跨天情况有前一天最后点可用。
-    """
-    load_min = min_day
-    if only_days:
-        first = min(only_days)
-        prev_day = (
-            datetime.strptime(first, "%Y-%m-%d") - timedelta(days=1)
-        ).strftime("%Y-%m-%d")
-        load_min = min(load_min, prev_day)
-
-    raw: dict[str, list] = defaultdict(list)
-    sql = (
-        f"SELECT date, datetime, lon, lat, province, city, district "
-        f"FROM {TABLE_FOOTPRINT_POINTS} WHERE date >= ? AND date <= ?"
-    )
-    for row in conn.execute(sql, (load_min, max_day)):
-        day = row[0]
-        if only_days is not None and day not in only_days:
-            # 前一天的点只用来做 prev_last，不进 index
-            prev_day = (
-                datetime.strptime(min(only_days), "%Y-%m-%d") - timedelta(days=1)
-            ).strftime("%Y-%m-%d")
-            if day != prev_day:
-                continue
-        dt = _parse_dt(row[1])
-        if dt is None:
-            continue
-        raw[day].append((dt, float(row[2]), float(row[3]),
-                         row[4] or "", row[5] or "", row[6] or ""))
-
+def _build_index(raw: dict[str, list]) -> tuple[dict, dict, dict]:
+    """把 ``{day: [points]}`` 转成索引 + 二分时间 + 跨天阶梯。"""
     index: dict[str, list] = {}
     times: dict[str, list] = {}
     for day, pts in raw.items():
         pts.sort(key=lambda x: x[0])
         index[day] = pts
         times[day] = [p[0] for p in pts]
-
-    # 跨天阶梯：**按日历天连续**遍历，无数据的天也继承「之前最近的点」。
-    # 足迹中间可能整段缺天（设备没电/没带/在家没记录），只给「有点的天」
-    # 建 key 会让这些天的通讯/账单全部 skip（实测 736 条就是这么丢的）。
     days = sorted(index)
     prev_last: dict[str, tuple] = {}
     if days:
@@ -219,12 +183,101 @@ def _load_index(
             key = cur.strftime("%Y-%m-%d")
             pts = index.get(key)
             if pts:
-                prev_last[key] = last          # 当天用「之前最近的点」
+                prev_last[key] = last
                 last = pts[-1]
             else:
-                prev_last[key] = last          # 缺天也用之前最近的点
+                prev_last[key] = last
             cur += timedelta(days=1)
     return index, times, prev_last
+
+
+def _point_person_col(conn: sqlite3.Connection) -> str:
+    """足迹点的人列：新库用 person_key，老库回退 user。"""
+    try:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({TABLE_FOOTPRINT_POINTS})")}
+    except sqlite3.Error:
+        cols = set()
+    return "person_key" if "person_key" in cols else "user"
+
+
+def _load_indexes(
+    conn: sqlite3.Connection,
+    min_day: str,
+    max_day: str,
+    only_days: set | None = None,
+    persons: list[str] | None = None,
+) -> dict:
+    """按人 + 合并池两套索引。
+
+    返回 ``{"by_person": {person: (index,times,prev_last)}, "pooled": (index,times,prev_last),
+    "persons": set}``。``persons`` 空 = 全部人。
+    """
+    load_min = min_day
+    if only_days:
+        first = min(only_days)
+        prev_day = (
+            datetime.strptime(first, "%Y-%m-%d") - timedelta(days=1)
+        ).strftime("%Y-%m-%d")
+        load_min = min(load_min, prev_day)
+
+    pcol = _point_person_col(conn)
+    where = ["date >= ?", "date <= ?"]
+    params: list = [load_min, max_day]
+    wanted = [str(p).strip() for p in (persons or []) if str(p).strip()]
+    if wanted:
+        where.append(f"COALESCE({pcol}, '') IN (" + ",".join("?" for _ in wanted) + ")")
+        params.extend(wanted)
+    sql = (
+        f"SELECT COALESCE({pcol}, '') AS person, date, datetime, lon, lat, "
+        f"province, city, district FROM {TABLE_FOOTPRINT_POINTS} "
+        f"WHERE {' AND '.join(where)}"
+    )
+    raw_by_person: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
+    for row in conn.execute(sql, tuple(params)):
+        day = str(row[1] or "")
+        if not day:
+            continue
+        if only_days is not None and day not in only_days:
+            prev_day = (
+                datetime.strptime(min(only_days), "%Y-%m-%d") - timedelta(days=1)
+            ).strftime("%Y-%m-%d")
+            if day != prev_day:
+                continue
+        dt = _parse_dt(row[2])
+        if dt is None:
+            continue
+        person = str(row[0] or "")
+        raw_by_person[person][day].append(
+            (dt, float(row[3]), float(row[4]), row[5] or "", row[6] or "", row[7] or "")
+        )
+
+    by_person: dict[str, tuple] = {}
+    pooled_raw: dict[str, list] = defaultdict(list)
+    for person, days in raw_by_person.items():
+        if not days:
+            continue
+        by_person[person] = _build_index(days)
+        for day, pts in days.items():
+            pooled_raw[day].extend(pts)
+    pooled = _build_index(pooled_raw) if pooled_raw else ({}, {}, {})
+    flat_by_person = {p: _flatten(v[0]) for p, v in by_person.items()}
+    flat_pooled = _flatten(pooled[0])
+    return {
+        "by_person": by_person,
+        "pooled": pooled,
+        "flat_by_person": flat_by_person,
+        "flat_pooled": flat_pooled,
+        "persons": set(by_person),
+    }
+
+
+def _load_index(
+    conn: sqlite3.Connection, min_day: str, max_day: str, only_days: set | None = None
+) -> tuple[dict, dict, dict]:
+    """兼容旧调用：返回合并池索引（不区分人）。"""
+    data = _load_indexes(conn, min_day, max_day, only_days)
+    pooled = data.get("pooled") or ({}, {}, {})
+    return pooled
 
 
 def _locate(day: str, t: datetime, index: dict, times: dict, prev_last: dict):
@@ -295,6 +348,79 @@ def _nearest(pts: list, times: list, t: datetime):
     return best[1], best[2], best[3], best[4], best[5], "nearest"
 
 
+def _match_hit(
+    person: str,
+    day: str,
+    dt: datetime,
+    indexes: dict,
+    match_mode: str,
+    *,
+    midnight_nearest: bool = False,
+):
+    """按模式取一个定位结果：返回 ``(hit, kind, source_person)``。"""
+    mode = match_mode if match_mode in ("same_only", "same_first", "any") else "same_first"
+    person = str(person or "").strip()
+    by_person = indexes.get("by_person") or {}
+    pooled = indexes.get("pooled") or ({}, {}, {})
+
+    if mode in ("same_only", "same_first"):
+        if not person:
+            return None, "unassigned", ""
+        same = by_person.get(person)
+        if same:
+            if midnight_nearest:
+                pts, times = indexes["flat_by_person"].get(person, ([], []))
+                hit = _nearest(pts, times, dt)
+            else:
+                hit = _locate(day, dt, *same)
+            if hit:
+                return hit, "same", person
+        if mode == "same_only":
+            return None, "no_same_person", ""
+
+    if midnight_nearest:
+        pts, times = indexes.get("flat_pooled", ([], []))
+        hit = _nearest(pts, times, dt)
+    else:
+        hit = _locate(day, dt, *pooled)
+    if not hit:
+        return None, "no_point", ""
+    return hit, ("fallback" if mode == "same_first" else "any"), ""
+
+
+def _selected_persons(values) -> list[str]:
+    if values is None:
+        return []
+    if isinstance(values, str):
+        values = [values]
+    out: list[str] = []
+    for value in values:
+        name = str(value or "").strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def _person_where(
+    column: str,
+    target_persons: list[str],
+    include_unassigned: bool,
+    match_mode: str,
+) -> tuple[list[str], list]:
+    """目标表的人过滤条件。"""
+    where: list[str] = []
+    params: list = []
+    if target_persons:
+        where.append(f"COALESCE({column}, '') IN (" + ",".join("?" for _ in target_persons) + ")")
+        params.extend(target_persons)
+    if match_mode in ("same_only", "same_first"):
+        if not target_persons:
+            where.append(f"COALESCE({column}, '') <> ''")
+    elif not include_unassigned and not target_persons:
+        where.append(f"COALESCE({column}, '') <> ''")
+    return where, params
+
+
 def _debounce(key: str, seconds: float = 30.0) -> bool:
     """30 秒内同一类回填只跑一次（批量导入防抖）。"""
     now = time.time()
@@ -315,9 +441,18 @@ def _fill_common(
     days: list | None,
     start: str | None,
     end: str | None,
+    *,
+    source_persons: list[str] | None = None,
+    target_persons: list[str] | None = None,
+    match_mode: str = "same_first",
+    include_unassigned: bool = False,
+    job_id: int = 0,
+    preview: bool = False,
 ) -> dict:
     t0 = time.time()
-    base = {"kind": kind, "mode": mode}
+    base = {"kind": kind, "mode": mode, "match_mode": match_mode}
+    source_persons = _selected_persons(source_persons)
+    target_persons = _selected_persons(target_persons)
 
     ok, why = has_footprint_data(db_path)
     if not ok:
@@ -326,11 +461,19 @@ def _fill_common(
         return {**base, "success": False, "error": f"非法表名: {table}"}
 
     conn = sqlite3.connect(db_path, timeout=30)
+    conn.row_factory = sqlite3.Row
     try:
         if kind == "bill":
             ensure_bill_columns(conn)
         else:
             ensure_comm_columns(conn, table)
+        person_col = "person_key"
+        try:
+            tcols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if person_col not in tcols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN person_key TEXT NOT NULL DEFAULT ''")
+        except sqlite3.Error:
+            pass
 
         only_days: set | None = None
         if days:
@@ -350,19 +493,24 @@ def _fill_common(
         if max_day < min_day:
             return {**base, "success": False, "error": "结束日期早于开始日期"}
 
-        index, times, prev_last = _load_index(conn, min_day, max_day, only_days)
-        if not index:
+        indexes = _load_indexes(
+            conn, min_day, max_day, only_days, source_persons or None
+        )
+        if not indexes.get("pooled", ({}, {}, {}))[0] and not indexes.get("by_person"):
             return {**base, "success": True, "days": 0, "scanned": 0, "matched": 0}
 
         tcol = "bill_time" if kind == "bill" else "time"
-        # 账单：未指定 start/end 时**不按足迹日期裁剪** —— 无坐标账单可能早于足迹
-        # 起点（实测 2 万条全部早于足迹首日），能不能定位交给「最近点 ≤ 24 小时」判断。
         if kind == "bill" and not (start or end):
             where: list = []
             params: list = []
         else:
             where = [f"{tcol} >= ?", f"{tcol} <= ?"]
             params = [min_day + " 00:00:00", max_day + " 23:59:59"]
+        person_where, person_args = _person_where(
+            person_col, target_persons, include_unassigned, match_mode
+        )
+        where.extend(person_where)
+        params.extend(person_args)
         if mode == "missing":
             if kind == "bill":
                 where.append("(lon IS NULL OR lat IS NULL)")
@@ -370,68 +518,143 @@ def _fill_common(
                 where.append(
                     "(location_coordinate IS NULL OR location_coordinate = '')"
                 )
+
+        old_cols = (
+            "id, person_key, " + tcol + ", lon, lat, location, province, city, coord_source"
+            if kind == "bill"
+            else "id, person_key, " + tcol + ", location_coordinate, location, province, city, district, coord_source"
+        )
         rows = conn.execute(
-            f"SELECT id, {tcol} FROM {table}"
+            f"SELECT {old_cols} FROM {table}"
             + ((" WHERE " + " AND ".join(where)) if where else ""),
             params,
         ).fetchall()
 
-        # 账单的「最近点」用跨天摊平的点表（只摊一次，20 万级点毫秒~秒级）
-        flat_pts, flat_times = _flatten(index) if kind == "bill" else ([], [])
-
         scanned = matched = 0
         kinds: dict[str, int] = defaultdict(int)
         updates: list = []
-        for rid, ttext in rows:
+        changes: list = []
+        for r in rows:
             scanned += 1
+            ttext = r[tcol]
             dt = _parse_dt(ttext)
             if dt is None:
                 kinds["bad_time"] += 1
                 continue
-            if kind == "bill" and (dt.hour, dt.minute, dt.second) == (0, 0, 0):
-                # 00:00:00 / 只有日期：直接取时间上最近的点（可跨天，≤24h）
-                hit = _nearest(flat_pts, flat_times, dt)
-            else:
-                hit = _locate(dt.strftime("%Y-%m-%d"), dt, index, times, prev_last)
-                if hit is None and kind == "bill":
-                    # 当天无点、也无前一天可继承时，退回「最近点 ≤ 24h」
-                    hit = _nearest(flat_pts, flat_times, dt)
+            target_person = str(r["person_key"] or "")
+            midnight = kind == "bill" and (dt.hour, dt.minute, dt.second) == (0, 0, 0)
+            hit, hit_kind, source_person = _match_hit(
+                target_person, dt.strftime("%Y-%m-%d"), dt, indexes, match_mode,
+                midnight_nearest=midnight,
+            )
+            if hit is None and kind == "bill":
+                # 账单原逻辑：当天无点/无前一天时，退回「最近点 ≤ 24h」
+                if match_mode in ("same_only", "same_first") and target_person:
+                    pts, times = indexes.get("flat_by_person", {}).get(target_person, ([], []))
+                    hit = _nearest(pts, times, dt)
+                    if hit:
+                        hit_kind, source_person = "same", target_person
+                if hit is None and match_mode in ("same_first", "any"):
+                    pts, times = indexes.get("flat_pooled", ([], []))
+                    hit = _nearest(pts, times, dt)
+                    if hit:
+                        hit_kind = "fallback" if match_mode == "same_first" else "any"
             if hit is None:
-                kinds["skip"] += 1
+                kinds["skip_" + hit_kind] += 1
                 continue
             lon, lat, province, city, district, use = hit
             kinds[use] += 1
-            if kind == "bill":
-                updates.append(
-                    (lon, lat, province, city, district, COORD_SOURCE, rid)
-                )
+            kinds["hit_" + hit_kind] += 1
+            if hit_kind == "same":
+                coord_source = "一生足迹:" + (source_person or target_person)
+            elif hit_kind == "fallback":
+                coord_source = "一生足迹:兜底"
             else:
-                updates.append(
-                    (_COORD_FMT.format(lon, lat), city, province, city, district,
-                     COORD_SOURCE, rid)
+                coord_source = "一生足迹:全部"
+            if kind == "bill":
+                new_vals = (lon, lat, province or "", city or "", district or "", coord_source)
+                if not preview:
+                    updates.append((*new_vals, r["id"]))
+                    changes.append((
+                        job_id, table, int(r["id"]), target_person, source_person or "",
+                        use, json.dumps({
+                            "lon": r["lon"], "lat": r["lat"], "location": r["location"],
+                            "province": r["province"], "city": r["city"],
+                            "coord_source": r["coord_source"],
+                        }, ensure_ascii=False),
+                        json.dumps({
+                            "lon": lon, "lat": lat, "location": district or "",
+                            "province": province or "", "city": city or "",
+                            "coord_source": coord_source,
+                        }, ensure_ascii=False),
+                    ))
+            else:
+                # 通讯 SQL 用 COALESCE(NULLIF(新值,''), 旧值)：空值不会覆盖旧省市，
+                # 变更记录必须写“实际生效值”，否则撤销比对会误判冲突。
+                eff_prov = province or r["province"] or ""
+                eff_city = city or r["city"] or ""
+                eff_district = district or r["district"] or ""
+                new_vals = (
+                    _COORD_FMT.format(lon, lat), eff_city, eff_prov,
+                    eff_city, eff_district, coord_source,
                 )
+                if not preview:
+                    updates.append((*new_vals, r["id"]))
+                    changes.append((
+                        job_id, table, int(r["id"]), target_person, source_person or "",
+                        use, json.dumps({
+                            "location_coordinate": r["location_coordinate"],
+                            "location": r["location"], "province": r["province"],
+                            "city": r["city"], "district": r["district"],
+                            "coord_source": r["coord_source"],
+                        }, ensure_ascii=False),
+                        json.dumps({
+                            "location_coordinate": _COORD_FMT.format(lon, lat),
+                            "location": eff_city, "province": eff_prov,
+                            "city": eff_city, "district": eff_district,
+                            "coord_source": coord_source,
+                        }, ensure_ascii=False),
+                    ))
             matched += 1
-            if len(updates) >= _BATCH:
+            if len(updates) >= _BATCH and not preview:
                 _flush(conn, table, kind, updates)
                 updates = []
-        if updates:
+                if job_id:
+                    _flush_changes(conn, changes)
+                changes = []
+        if updates and not preview:
             _flush(conn, table, kind, updates)
-        conn.commit()
+        if changes and not preview and job_id:
+            _flush_changes(conn, changes)
+        if not preview:
+            conn.commit()
 
         return {
             **base,
             "success": True,
-            "days": len(index),
+            "days": len(indexes.get("pooled", ({},))[0]),
             "scanned": scanned,
             "matched": matched,
             "skipped": scanned - matched,
             "kinds": dict(kinds),
+            "preview": bool(preview),
             "elapsed_ms": int((time.time() - t0) * 1000),
         }
     except sqlite3.Error as exc:
         return {**base, "success": False, "error": str(exc)}
     finally:
         conn.close()
+
+
+def _flush_changes(conn: sqlite3.Connection, changes: list) -> None:
+    if not changes:
+        return
+    conn.executemany(
+        "INSERT INTO footprint_backfill_changes "
+        "(job_id, table_name, row_id, target_person, source_person, hit_kind, "
+        "old_json, new_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        changes,
+    )
 
 
 def _flush(conn: sqlite3.Connection, table: str, kind: str, updates: list) -> None:
@@ -462,11 +685,23 @@ def fill_comm_coords(
     end: str | None = None,
     window: float | None = None,   # 保留参数兼容前端，定位算法已不需要时间窗口
     debounce: bool = False,
+    *,
+    source_persons: list[str] | None = None,
+    target_persons: list[str] | None = None,
+    match_mode: str = "same_first",
+    include_unassigned: bool = False,
+    job_id: int = 0,
+    preview: bool = False,
 ) -> dict:
     """回填通讯表坐标。"""
     if debounce and not _debounce("comm"):
         return {"success": True, "skipped": True, "reason": "30 秒内已跑过", "kind": "comm"}
-    return _fill_common(db_path, comm_table, "comm", mode, days, start, end)
+    return _fill_common(
+        db_path, comm_table, "comm", mode, days, start, end,
+        source_persons=source_persons, target_persons=target_persons,
+        match_mode=match_mode, include_unassigned=include_unassigned,
+        job_id=job_id, preview=preview,
+    )
 
 
 def fill_bill_admin(
@@ -474,6 +709,7 @@ def fill_bill_admin(
     days: list | None = None,
     start: str | None = None,
     end: str | None = None,
+    target_persons: list[str] | None = None,
 ) -> dict:
     """把账单的 ``province`` / ``city`` 补齐。
 
@@ -490,6 +726,10 @@ def fill_bill_admin(
         ensure_bill_columns(conn)
         where = ["(COALESCE(province, '') = '' OR COALESCE(city, '') = '')"]
         params: list = []
+        wanted = _selected_persons(target_persons)
+        if wanted:
+            where.append("COALESCE(person_key, '') IN (" + ",".join("?" for _ in wanted) + ")")
+            params.extend(wanted)
         if days:
             day_list = sorted({str(d).strip() for d in days if str(d).strip()})
             if not day_list:
@@ -568,13 +808,27 @@ def fill_bill_coords(
     end: str | None = None,
     window: float | None = None,
     debounce: bool = False,
+    *,
+    source_persons: list[str] | None = None,
+    target_persons: list[str] | None = None,
+    match_mode: str = "same_first",
+    include_unassigned: bool = False,
+    job_id: int = 0,
+    preview: bool = False,
 ) -> dict:
     """回填账单表坐标 + 省 / 市。"""
     if debounce and not _debounce("bill"):
         return {"success": True, "skipped": True, "reason": "30 秒内已跑过", "kind": "bill"}
-    out = _fill_common(db_path, TABLE_BILLS, "bill", mode, days, start, end)
+    out = _fill_common(
+        db_path, TABLE_BILLS, "bill", mode, days, start, end,
+        source_persons=source_persons, target_persons=target_persons,
+        match_mode=match_mode, include_unassigned=include_unassigned,
+        job_id=job_id, preview=preview,
+    )
     if out.get("success"):
-        out["admin"] = fill_bill_admin(db_path, days=days, start=start, end=end)
+        out["admin"] = fill_bill_admin(
+            db_path, days=days, start=start, end=end, target_persons=target_persons,
+        )
     return out
 
 
@@ -586,6 +840,7 @@ def fill_comm_admin(
     start: str | None = None,
     end: str | None = None,
     debounce: bool = False,
+    target_persons: list[str] | None = None,
 ) -> dict:
     """只补通讯表的 province / city / district，不动坐标与 location。
 
@@ -625,6 +880,10 @@ def fill_comm_admin(
             "OR COALESCE(district, '') = '')"
         ]
         args: list = []
+        wanted = _selected_persons(target_persons)
+        if wanted:
+            where.append("COALESCE(person_key, '') IN (" + ",".join("?" for _ in wanted) + ")")
+            args.extend(wanted)
         if day_list:
             where.append("time >= ? AND time <= ?")
             args.extend([min_day + " 00:00:00", max_day + " 23:59:59"])
@@ -703,6 +962,15 @@ def backfill(
     start: str | None = None,
     end: str | None = None,
     window: float | None = None,
+    *,
+    comm_tables: list[str] | None = None,
+    source_persons: list[str] | None = None,
+    target_persons: list[str] | None = None,
+    match_mode: str = "same_first",
+    include_unassigned: bool = False,
+    job_id: int = 0,
+    preview: bool = False,
+    target_types: list[str] | None = None,
 ) -> dict:
     """手动回填入口（target=comm / bill / both / health / all）。"""
     ok, why = has_footprint_data(db_path)
@@ -711,28 +979,65 @@ def backfill(
     target = (target or "both").lower()
     if target not in ("comm", "bill", "both", "health", "all"):
         target = "both"
-    out: dict = {"success": True, "target": target, "mode": mode}
-    if target in ("comm", "both", "all"):
-        out["comm"] = fill_comm_coords(
-            db_path, comm_table=comm_table, mode=mode, start=start, end=end,
+    match_mode = match_mode if match_mode in ("same_only", "same_first", "any") else "same_first"
+    source_persons = _selected_persons(source_persons)
+    target_persons = _selected_persons(target_persons)
+    types = [str(t).strip().lower() for t in (target_types or []) if str(t).strip()]
+    types = [t for t in types if t in ("comm", "bill", "health")]
+    if not types:
+        types = (
+            ["comm", "bill", "health"] if target == "all"
+            else (["comm", "bill"] if target == "both" else [target])
         )
-        try:
-            out["comm"]["admin"] = fill_comm_admin(
-                db_path, comm_table=comm_table, mode="missing",
-                start=start, end=end,
+    out: dict = {
+        "success": True, "target": target, "target_types": types,
+        "mode": mode, "match_mode": match_mode, "preview": bool(preview),
+    }
+    if "comm" in types:
+        tables = [str(t).strip() for t in (comm_tables or [comm_table]) if str(t).strip()]
+        entries: list[dict] = []
+        for tbl in tables:
+            if not table_ok(tbl):
+                entries.append({"table": tbl, "success": False, "error": "非法表名"})
+                continue
+            res = fill_comm_coords(
+                db_path, comm_table=tbl, mode=mode, start=start, end=end,
+                source_persons=source_persons, target_persons=target_persons,
+                match_mode=match_mode, include_unassigned=include_unassigned,
+                job_id=job_id, preview=preview,
             )
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.debug("[footprint] 通讯省市县补齐失败: %s", exc)
-            out["comm"]["admin"] = {"success": False, "error": str(exc)}
-    if target in ("bill", "both", "all"):
+            try:
+                res["admin"] = fill_comm_admin(
+                    db_path, comm_table=tbl, mode="missing",
+                    start=start, end=end, target_persons=target_persons,
+                )
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("[footprint] 通讯省市县补齐失败 %s: %s", tbl, exc)
+                res["admin"] = {"success": False, "error": str(exc)}
+            res["table"] = tbl
+            entries.append(res)
+        out["comm"] = {
+            "success": all(e.get("success", True) for e in entries),
+            "tables": entries,
+            "matched": sum(int(e.get("matched") or 0) for e in entries),
+            "scanned": sum(int(e.get("scanned") or 0) for e in entries),
+            "admin": {"filled": sum(int((e.get("admin") or {}).get("filled") or 0) for e in entries)},
+        }
+    if "bill" in types:
         out["bill"] = fill_bill_coords(
             db_path, mode=mode, start=start, end=end,
+            source_persons=source_persons, target_persons=target_persons,
+            match_mode=match_mode, include_unassigned=include_unassigned,
+            job_id=job_id, preview=preview,
         )
-    if target in ("health", "all"):
+    if "health" in types:
         try:
             from .health import geo as _health_geo
             out["health"] = _health_geo.fill_health_coords(
                 db_path, mode=mode, start=start, end=end,
+                source_persons=source_persons, target_persons=target_persons,
+                match_mode=match_mode, include_unassigned=include_unassigned,
+                job_id=job_id, preview=preview,
             )
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("[footprint] 健康坐标回填失败")

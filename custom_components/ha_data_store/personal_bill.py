@@ -42,6 +42,7 @@ TABLE_PERSONAL_BILLS = "personal_bills"
 # 字段定义：(列名, 列类型, 中文标签)
 BILL_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("source",               "TEXT", "数据来源"),
+    ("person_key",           "TEXT", "归属人"),
     ("bill_time",            "TEXT", "交易时间"),
     ("bill_no",              "TEXT", "交易单号"),
     ("category",             "TEXT", "交易类型"),
@@ -91,6 +92,7 @@ BILL_DIMENSIONS: tuple[str, ...] = (
 # 账单表索引：(索引后缀, 列元组)
 BILL_INDEX_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("time",         ("bill_time",)),
+    ("person_time",  ("person_key", "bill_time")),
     ("source",       ("source", "bill_time")),
     ("category",     ("category", "bill_time")),
     ("direction",    ("direction", "bill_time")),
@@ -136,16 +138,19 @@ _BILL_TIME_BUCKETS: dict[str, str] = {
 
 # 提交写入的列（顺序固定；id 自增，year/day/month_day 由 bill_time 派生不入库）
 _BILL_WRITE_COLS: tuple[str, ...] = (
-    "source", "bill_time", "bill_no", "category", "direction", "pay_method", "amount",
+    "source", "person_key", "bill_time", "bill_no", "category", "direction", "pay_method", "amount",
     "counterparty", "counterparty_bill_no", "counterparty_account",
     "status", "product", "remark", "note", "created_at",
 )
 
 _BILL_STR_FIELDS: tuple[str, ...] = (
-    "source", "bill_time", "bill_no", "category", "direction", "pay_method",
+    "source", "person_key", "bill_time", "bill_no", "category", "direction", "pay_method",
     "counterparty", "counterparty_bill_no", "counterparty_account",
     "status", "product", "remark", "note",
 )
+
+# 现有账单/新导入账单的默认归属人；多用户导入时由调用方显式传 person_key
+DEFAULT_BILL_PERSON_KEY = "pobaby"
 
 # 可通过 POST /bill/update 修改的字段（id / created_at 不允许改）
 _BILL_EDITABLE: tuple[str, ...] = tuple(c for c in BILL_COLUMNS if c != "created_at")
@@ -163,6 +168,7 @@ def ensure_tables(db_path: str) -> None:
             CREATE TABLE IF NOT EXISTS {TABLE_PERSONAL_BILLS} (
                 id                     INTEGER PRIMARY KEY AUTOINCREMENT,
                 source                 TEXT NOT NULL DEFAULT '',
+                person_key             TEXT NOT NULL DEFAULT '',
                 bill_time              TEXT NOT NULL DEFAULT '',
                 bill_no                TEXT NOT NULL DEFAULT '',
                 category               TEXT NOT NULL DEFAULT '',
@@ -188,6 +194,7 @@ def ensure_tables(db_path: str) -> None:
         )
         # 迁移：为早于本版本创建的表补齐缺失列
         existing = {row[1] for row in conn.execute(f"PRAGMA table_info({TABLE_PERSONAL_BILLS})")}
+        had_person_key = "person_key" in existing
         for col, ctype, _label in BILL_FIELDS:
             if col not in existing:
                 # 与建表保持一致：TEXT 列带 NOT NULL DEFAULT ''（避免旧库补列后为 NULL）
@@ -198,6 +205,16 @@ def ensure_tables(db_path: str) -> None:
                     conn.execute(f"ALTER TABLE {TABLE_PERSONAL_BILLS} ADD COLUMN {col_def}")
                 except Exception as e:  # noqa: BLE001
                     _LOGGER.warning("[bill] personal_bills 补充列 %s 失败（可忽略）: %s", col, e)
+        # 首次加 person_key：存量账单统一归到 pobaby（用户确认过）
+        if not had_person_key:
+            try:
+                conn.execute(
+                    f"UPDATE {TABLE_PERSONAL_BILLS} SET person_key = ? "
+                    "WHERE COALESCE(person_key, '') = ''",
+                    (DEFAULT_BILL_PERSON_KEY,),
+                )
+            except sqlite3.Error as exc:
+                _LOGGER.warning("[bill] 存量账单归属人回填失败: %s", exc)
         for suffix, cols in BILL_INDEX_DEFS:
             conn.execute(
                 f"CREATE INDEX IF NOT EXISTS idx_bill_{suffix} "
@@ -1716,6 +1733,8 @@ def _clean_record(item: dict[str, Any]) -> dict[str, Any]:
         if f == "bill_time" and val and "." in val:
             val = val.split(".")[0]
         rec[f] = val
+    if not rec.get("person_key"):
+        rec["person_key"] = DEFAULT_BILL_PERSON_KEY
     rec["amount"] = _to_float_or_none(item.get("amount"))
     if not rec["bill_time"] and rec["amount"] is None:
         return {}

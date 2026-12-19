@@ -470,6 +470,7 @@ _INTERNAL_TABLES = frozenset({
     "entity_configs", "custom_routes", "attr_type_defs",
     "export_configs", "file_source_configs", "api_source_configs",
     "api_keys", "api_settings",
+    "comm_tokens",
     "vacuum_type_defs", "vacuum_configs", "power_meter_configs",
 })
 

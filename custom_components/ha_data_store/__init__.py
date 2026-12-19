@@ -87,6 +87,7 @@ from .const import (
     EXTRA_JSON_COLUMN,
     COMM_FIELDS,
     COMM_INDEX_DEFS,
+    DEFAULT_PERSON_KEY,
     VALID_METRICS,
     METRIC_SENSOR,
     get_env_table_name,
@@ -3028,6 +3029,14 @@ def _ensure_comm_indexes(conn: sqlite3.Connection, tbl: str) -> None:
         conn.execute(
             f"CREATE INDEX IF NOT EXISTS idx_{tbl}_{suffix} ON {tbl} ({col_sql});"
         )
+    # POST 幂等键：entity_id + external_id（空 external_id 不参与，兼容老数据）
+    try:
+        conn.execute(
+            f'CREATE UNIQUE INDEX IF NOT EXISTS ux_{tbl}_external '
+            f'ON {tbl} (entity_id, external_id) WHERE external_id <> \'\''
+        )
+    except sqlite3.Error:
+        pass
     # datetime（采集写入时间）另建 NOCASE 独立索引：按日期前缀整表过滤时用
     ensure_time_index(conn, tbl, "datetime")
 
@@ -3082,6 +3091,14 @@ def _ensure_all_comm_tables(conn: sqlite3.Connection) -> list[str]:
         if not cols:
             continue
         added = _ensure_comm_columns(conn, tbl, cols)
+        if "person_key" in added:
+            try:
+                conn.execute(
+                    f'UPDATE "{tbl}" SET person_key = ? WHERE COALESCE(person_key, \'\') = \'\'',
+                    (DEFAULT_PERSON_KEY,),
+                )
+            except sqlite3.Error as exc:
+                _LOGGER.warning("[db] %s 存量归属人回填失败: %s", tbl, exc)
         _ensure_comm_indexes(conn, tbl)
         if added:
             touched.append(f"{tbl} += {','.join(sorted(added))}")
@@ -3843,6 +3860,10 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
                     row_data[target_col] = _resolve_field_value(element, src_field)
                 if mode == ATTR_MODE_COMM:
                     _normalize_comm_row(row_data)
+                    # 归属人：类型/实体 field_mapping 可以显式给（含固定值 =pobaby），
+                    # 没给时沿用存量默认，避免新通讯数据变成“未归属”。
+                    if not str(row_data.get("person_key") or "").strip():
+                        row_data["person_key"] = DEFAULT_PERSON_KEY
                     # 本地自动回填：只填空值，不动源数据已经给出的内容。
                     # 与「📇 自动填写」按钮走的是同一份判定逻辑（comm_backfill.CommFiller），
                     # 区别只是时机——这里在**写入前**，所以新数据一进来就是全的。
@@ -5815,6 +5836,8 @@ def _register_api_views(hass: HomeAssistant, db_path: str) -> None:
     # 个人健康 API（独立子包：上报 / 查询 / 用户 / 指标 / 重建 / UI）
     from .health import register_views as _health_register_views
     _health_register_views(hass, db_path)
+    from .comm_post import register_views as _comm_post_register_views
+    _comm_post_register_views(hass, db_path)
 
 
 # =========================================================================== #

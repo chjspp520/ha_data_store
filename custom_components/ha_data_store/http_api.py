@@ -121,6 +121,7 @@ from .const import (
     COMM_REQUIRED_COLUMNS,
     COMM_INDEX_DEFS,
     COMM_DEFAULT_TYPE_NAME,
+    DEFAULT_PERSON_KEY,
     get_attr_table_name,
     VALID_METRICS,
     get_env_table_name,
@@ -7624,6 +7625,31 @@ class AttrTypesView(_BaseDBView):
 
     async def get(self, request: web.Request) -> web.Response:
         db_path = self._db_path
+        detail = str(request.query.get("detail") or "").strip().lower() in ("1", "true", "yes")
+        type_name = str(request.query.get("type") or "").strip()
+        if detail and type_name:
+            def _detail() -> dict:
+                conn = sqlite3.connect(db_path, timeout=30)
+                try:
+                    conn.row_factory = sqlite3.Row
+                    row = conn.execute(
+                        f"SELECT * FROM {TABLE_ATTR_TYPE_DEFS} WHERE type_name = ?",
+                        (type_name,),
+                    ).fetchone()
+                    if not row:
+                        return {"success": False, "error": f"未找到类型定义「{type_name}」"}
+                    entities = [
+                        dict(x) for x in conn.execute(
+                            f"SELECT * FROM {TABLE_ENTITY_CONFIGS} "
+                            "WHERE category = ? AND attr_type = ? AND enabled = 1",
+                            (CATEGORY_ATTRIBUTE, type_name),
+                        ).fetchall()
+                    ]
+                    return {"success": True, "def": dict(row), "entities": entities}
+                finally:
+                    conn.close()
+
+            return self.json(await self._exec_in_executor(request.app["hass"], _detail))
 
         def _query() -> list[dict]:
             conn = sqlite3.connect(db_path, timeout=30)
@@ -7746,6 +7772,14 @@ def _ensure_comm_indexes_api(conn: sqlite3.Connection, tbl: str) -> None:
         conn.execute(
             f"CREATE INDEX IF NOT EXISTS idx_{tbl}_{suffix} ON {tbl} ({col_sql});"
         )
+    # POST 幂等键：entity_id + external_id（空 external_id 不参与，兼容老数据）
+    try:
+        conn.execute(
+            f'CREATE UNIQUE INDEX IF NOT EXISTS ux_{tbl}_external '
+            f'ON {tbl} (entity_id, external_id) WHERE external_id <> \'\''
+        )
+    except sqlite3.Error:
+        pass
     # datetime（采集写入时间）另建 NOCASE 独立索引：按日期前缀整表过滤时用
     ensure_time_index(conn, tbl, "datetime")
 
@@ -7983,6 +8017,7 @@ class AttrConfigView(_BaseDBView):
                     existing_cols = {row[1] for row in conn.execute(f"PRAGMA table_info({tbl})")}
                     if mode == ATTR_MODE_COMM:
                         # 补齐通讯固定字段列（幂等）
+                        added_person = False
                         for _col, _col_type, _label, _required in COMM_FIELDS:
                             if _col in existing_cols:
                                 continue
@@ -7991,6 +8026,16 @@ class AttrConfigView(_BaseDBView):
                                 f'ALTER TABLE {tbl} ADD COLUMN "{_col}" {_col_type} NOT NULL DEFAULT {_default}'
                             )
                             existing_cols.add(_col)
+                            if _col == "person_key":
+                                added_person = True
+                        if added_person:
+                            try:
+                                conn.execute(
+                                    f'UPDATE {tbl} SET person_key = ? WHERE COALESCE(person_key, \'\') = \'\'',
+                                    (DEFAULT_PERSON_KEY,),
+                                )
+                            except Exception as _exc:  # noqa: BLE001
+                                _LOGGER.warning("通讯表 %s 存量归属人回填失败: %s", tbl, _exc)
                     if normalized_extra:
                         for src_path, info in normalized_extra.items():
                             safe_name = info["target_col"].replace(".", "_")

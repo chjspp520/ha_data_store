@@ -26,6 +26,7 @@ import re
 import sqlite3
 import time
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any
 
 from aiohttp import web
@@ -61,6 +62,9 @@ from .const import (
     TABLE_FOOTPRINT_DAILY,
     TABLE_FOOTPRINT_FILES,
     TABLE_FOOTPRINT_POINTS,
+    TABLE_ATTR_TYPE_DEFS,
+    ATTR_MODE_COMM,
+    get_attr_table_name,
 )
 from .footprint_regions import get_resolver, release_all, resolver_stats
 from .http_api import _BaseDBView
@@ -80,6 +84,8 @@ _PTS = TABLE_FOOTPRINT_POINTS
 _DAY = TABLE_FOOTPRINT_DAILY
 _CDAY = "footprint_city_daily"   # 日 × 城（点 / 距离），见 footprint_cities.py
 _FILES = TABLE_FOOTPRINT_FILES
+TABLE_FOOTPRINT_BACKFILL_JOBS = "footprint_backfill_jobs"
+TABLE_FOOTPRINT_BACKFILL_CHANGES = "footprint_backfill_changes"
 
 _ID_RE = re.compile(r"^[a-z0-9_]{1,32}$")
 _EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
@@ -92,8 +98,8 @@ FOOTPRINT_FILE_STABLE_SECONDS = 5
 
 _INSERT_POINT_SQL = (
     f"INSERT OR IGNORE INTO {_PTS} "
-    "(user, config_id, ts, datetime, date, lon, lat, alt, acc, source, created_at) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "(user, person_key, config_id, ts, datetime, date, lon, lat, alt, acc, source, created_at) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 _POINT_COLS = "ts, lon, lat, alt, acc"
 
@@ -182,6 +188,35 @@ def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str
 # 避免每 10~60 秒的巡检都去扫一遍 footprint_points 并抢写锁。
 _BIKE_MIGRATION = {"done": False, "next_try": 0.0}
 
+# 回填任务 + 逐行快照（撤销用的 old_json / new_json）只保留最近 N 次；
+# 更早的快照就是用户说的"回填前的数据"，不再需要，自动删除。
+FOOTPRINT_BACKFILL_KEEP = 3
+_BACKFILL_PRUNED = {"done": False}
+
+
+def _prune_backfill_jobs(conn: sqlite3.Connection,
+                         keep: int = FOOTPRINT_BACKFILL_KEEP) -> int:
+    """只保留最近 keep 次回填任务及其快照，删除更早的任务与 old_json 备份。
+
+    只删「撤销依据」，不动目标业务表（通讯/账单/健康）里已回填进去的值。
+    返回被删掉的任务数。
+    """
+    rows = conn.execute(
+        f"SELECT id FROM {TABLE_FOOTPRINT_BACKFILL_JOBS} "
+        "ORDER BY id DESC LIMIT -1 OFFSET ?",
+        (max(1, int(keep)),),
+    ).fetchall()
+    ids = [int(r[0]) for r in rows]
+    if not ids:
+        return 0
+    ph = ",".join("?" for _ in ids)
+    conn.execute(
+        f"DELETE FROM {TABLE_FOOTPRINT_BACKFILL_CHANGES} WHERE job_id IN ({ph})", ids
+    )
+    conn.execute(f"DELETE FROM {TABLE_FOOTPRINT_BACKFILL_JOBS} WHERE id IN ({ph})", ids)
+    conn.commit()
+    return len(ids)
+
 
 def ensure_footprint_tables(conn: sqlite3.Connection) -> None:
     """4 张表 + 索引（幂等，由 __init__ 建表流程调用）。"""
@@ -197,6 +232,7 @@ def ensure_footprint_tables(conn: sqlite3.Connection) -> None:
             id           TEXT PRIMARY KEY,
             name         TEXT NOT NULL DEFAULT '',
             user         TEXT NOT NULL DEFAULT '',
+            person_key   TEXT NOT NULL DEFAULT '',
             enabled      INTEGER NOT NULL DEFAULT 1,
             watch_dir    TEXT NOT NULL DEFAULT '',
             watch_exts   TEXT NOT NULL DEFAULT '{FOOTPRINT_DEFAULT_EXTS}',
@@ -217,7 +253,11 @@ def ensure_footprint_tables(conn: sqlite3.Connection) -> None:
     # v6.7.7：地铁补全数据文件（空 = 用内置 data/西安地铁.geojson）
     # v6.9.1：交通工具判定方式 point（点速度）/ segment（线速度，默认）
     # v6.11.0：数据来源 file / post / entity + 实体监听节流参数
+    _had_cfg_person = "person_key" in {
+        row[1] for row in conn.execute(f"PRAGMA table_info({_CFG})").fetchall()
+    }
     _ensure_columns(conn, _CFG, {
+        "person_key": "TEXT NOT NULL DEFAULT ''",
         "subway_file": "TEXT NOT NULL DEFAULT ''",
         "transport_mode": "TEXT NOT NULL DEFAULT 'segment'",
         "source_type": "TEXT NOT NULL DEFAULT 'file'",
@@ -228,11 +268,17 @@ def ensure_footprint_tables(conn: sqlite3.Connection) -> None:
         # v6.5.1：导入模式 append（只导最新时间之后的）/ all（全部）
         "import_mode": "TEXT NOT NULL DEFAULT 'append'",
     })
+    if not _had_cfg_person:
+        try:
+            conn.execute(f"UPDATE {_CFG} SET person_key = user WHERE COALESCE(person_key, '') = ''")
+        except sqlite3.Error as exc:
+            _log("warning", "[footprint] 配置 person_key 回填失败: %s", exc)
     conn.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {_PTS} (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
             user       TEXT    NOT NULL,
+            person_key TEXT    NOT NULL DEFAULT '',
             config_id  TEXT    NOT NULL DEFAULT '',
             ts         INTEGER NOT NULL,
             datetime   TEXT    NOT NULL,
@@ -264,7 +310,11 @@ def ensure_footprint_tables(conn: sqlite3.Connection) -> None:
         f"CREATE INDEX IF NOT EXISTS ix_fp_points_user_ts ON {_PTS} (user, ts DESC)"
     )
     # v6.5.1：点级速度 / 交通工具；v6.5.2：省市区（老库补列；只回填空值）
+    _had_person_key = "person_key" in {
+        row[1] for row in conn.execute(f"PRAGMA table_info({_PTS})").fetchall()
+    }
     _ensure_columns(conn, _PTS, {
+        "person_key": "TEXT NOT NULL DEFAULT ''",
         "speed": "REAL",
         "transport": "TEXT NOT NULL DEFAULT ''",
         "transport_src": "TEXT NOT NULL DEFAULT ''",
@@ -273,6 +323,16 @@ def ensure_footprint_tables(conn: sqlite3.Connection) -> None:
         "district": "TEXT NOT NULL DEFAULT ''",
         "region_checked": "INTEGER NOT NULL DEFAULT 0",
     })
+    # 首次加 person_key：存量点沿用 user（现有 = pobaby）；之后由配置/导入决定
+    if not _had_person_key:
+        try:
+            conn.execute(f"UPDATE {_PTS} SET person_key = user WHERE COALESCE(person_key, '') = ''")
+            _log("info", "[footprint] 存量点人已按 user 回填 person_key")
+        except sqlite3.Error as exc:
+            _log("warning", "[footprint] 存量点 person_key 回填失败: %s", exc)
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS ix_fp_points_person_date ON {_PTS} (person_key, date, ts)"
+    )
     # v6.7.0：去掉「骑行」档（步行上限 6 → 10，10~160 归开车）；历史 bike 一并迁移
     # 只改自动分类的，手工标注（transport_src='manual'）保持不动。
     # 一次性执行：成功后不再重复；失败（database is locked）退避 10 分钟再试，
@@ -362,6 +422,56 @@ def ensure_footprint_tables(conn: sqlite3.Connection) -> None:
         "min_ts": "INTEGER NOT NULL DEFAULT 0",
         "max_ts": "INTEGER NOT NULL DEFAULT 0",
     })
+    # 回填任务日志 / 逐行变更（撤销用）
+    conn.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {TABLE_FOOTPRINT_BACKFILL_JOBS} (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at        TEXT NOT NULL DEFAULT '',
+            finished_at       TEXT NOT NULL DEFAULT '',
+            status            TEXT NOT NULL DEFAULT '',
+            source_persons    TEXT NOT NULL DEFAULT '[]',
+            target_types      TEXT NOT NULL DEFAULT '[]',
+            target_persons    TEXT NOT NULL DEFAULT '[]',
+            match_mode        TEXT NOT NULL DEFAULT 'same_first',
+            include_unassigned INTEGER NOT NULL DEFAULT 0,
+            mode              TEXT NOT NULL DEFAULT 'missing',
+            start_date        TEXT NOT NULL DEFAULT '',
+            end_date          TEXT NOT NULL DEFAULT '',
+            counts_json       TEXT NOT NULL DEFAULT '{{}}',
+            error             TEXT NOT NULL DEFAULT '',
+            note              TEXT NOT NULL DEFAULT '',
+            undone            INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {TABLE_FOOTPRINT_BACKFILL_CHANGES} (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id        INTEGER NOT NULL DEFAULT 0,
+            table_name    TEXT NOT NULL DEFAULT '',
+            row_id        INTEGER NOT NULL DEFAULT 0,
+            target_person TEXT NOT NULL DEFAULT '',
+            source_person TEXT NOT NULL DEFAULT '',
+            hit_kind      TEXT NOT NULL DEFAULT '',
+            old_json      TEXT NOT NULL DEFAULT '{{}}',
+            new_json      TEXT NOT NULL DEFAULT '{{}}',
+            created_at    TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS ix_fp_bf_changes_job "
+        f"ON {TABLE_FOOTPRINT_BACKFILL_CHANGES} (job_id, id)"
+    )
+    # 升级后首次建表检查时清一次历史快照；之后由 _create_backfill_job 每次裁剪
+    if not _BACKFILL_PRUNED["done"]:
+        try:
+            _prune_backfill_jobs(conn)
+            _BACKFILL_PRUNED["done"] = True
+        except sqlite3.Error as exc:
+            _log("warning", "[footprint] 回填历史清理失败: %s", exc)
 
 
 def _ensure_db(db_path: str) -> None:
@@ -462,11 +572,14 @@ def _validate_config(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
     import_mode = str(payload.get("import_mode") or "append").strip().lower()
     if import_mode not in ("append", "all"):
         import_mode = "append"
+    # 归属人：空 = 沿用 user；决定点表 person_key，回填按此匹配
+    person_key = str(payload.get("person_key") or user).strip()[:32] or user
 
     return {
         "id": cfg_id,
         "name": str(payload.get("name") or cfg_id).strip()[:60],
         "user": user,
+        "person_key": person_key,
         "enabled": 1 if payload.get("enabled", True) else 0,
         "watch_dir": watch_dir,
         "watch_exts": ",".join(_normalize_exts(payload.get("watch_exts") or "")),
@@ -591,13 +704,15 @@ def _file_fingerprint(path: str, st=None) -> str:
 
 def _insert_lines(
     conn: sqlite3.Connection, user: str, config_id: str, source: str, lines, tz: int,
-    batch: int = 500, min_ts: int = 0,
+    batch: int = 500, min_ts: int = 0, person_key: str = "",
 ) -> dict[str, Any]:
     """流式解析并写入点表；返回统计与受影响日期。
 
     ``min_ts > 0`` 时只导入 ``ts > min_ts`` 的点（append 模式：老数据已处理过，
     不再重复导入），被跳过的记在 ``skipped_old``。
+    ``person_key`` 为空时沿用 user（兼容老配置）。
     """
+    person_key = str(person_key or user or "").strip() or user
     imported = duplicates = skipped = skipped_old = 0
     affected: set[str] = set()
     created = _now_str(tz)
@@ -641,7 +756,7 @@ def _insert_lines(
             continue
         day = _local_date(ts, tz)
         affected.add(day)
-        buf.append((user, config_id, ts, _local_str(ts, tz), day, lon, lat, alt, acc,
+        buf.append((user, person_key, config_id, ts, _local_str(ts, tz), day, lon, lat, alt, acc,
                     source, created))
         if len(buf) >= batch:
             _flush()
@@ -1372,6 +1487,7 @@ def _import_file(
         result = _insert_lines(
             conn, cfg["user"], cfg["id"], f"file:{os.path.basename(path)}",
             _iter_file_lines(path), tz, min_ts=min_ts,
+            person_key=str(cfg.get("person_key") or cfg["user"]),
         )
     except Exception as exc:  # noqa: BLE001
         return {"error": str(exc), "imported": 0, "duplicates": 0, "skipped": 0, "dates": []}
@@ -1681,11 +1797,12 @@ def _save_config(db_path: str, cfg: dict, tz: int) -> None:
         now = _now_str(tz)
         exists = conn.execute(f"SELECT id FROM {_CFG} WHERE id = ?", (cfg["id"],)).fetchone()
         conn.execute(
-            f"INSERT INTO {_CFG} (id, name, user, enabled, watch_dir, watch_exts, file_mode, "
+            f"INSERT INTO {_CFG} (id, name, user, person_key, enabled, watch_dir, watch_exts, file_mode, "
             "done_subdir, allow_post, subway_file, transport_mode, source_type, entity_id, "
             "min_interval_sec, min_distance_m, filter_mode, import_mode, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET name = excluded.name, user = excluded.user, "
+            "person_key = excluded.person_key, "
             "enabled = excluded.enabled, watch_dir = excluded.watch_dir, "
             "watch_exts = excluded.watch_exts, file_mode = excluded.file_mode, "
             "done_subdir = excluded.done_subdir, allow_post = excluded.allow_post, "
@@ -1697,7 +1814,9 @@ def _save_config(db_path: str, cfg: dict, tz: int) -> None:
             "filter_mode = excluded.filter_mode, "
             "import_mode = excluded.import_mode, "
             "updated_at = excluded.updated_at",
-            (cfg["id"], cfg["name"], cfg["user"], cfg["enabled"], cfg["watch_dir"],
+            (cfg["id"], cfg["name"], cfg["user"],
+             str(cfg.get("person_key") or cfg["user"]),
+             cfg["enabled"], cfg["watch_dir"],
              cfg["watch_exts"], cfg["file_mode"], cfg["done_subdir"],
              int(cfg.get("allow_post", 0)), cfg.get("subway_file", "") or "",
              cfg.get("transport_mode", "segment") or "segment",
@@ -2414,8 +2533,8 @@ def _user_stats(db_path: str, tz: int) -> list[dict]:
 
 _INSERT_POINT_API_SQL = (
     f"INSERT OR IGNORE INTO {_PTS} "
-    "(user, config_id, ts, datetime, date, lon, lat, alt, acc, source, created_at, "
-    "speed, transport, transport_src) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "(user, person_key, config_id, ts, datetime, date, lon, lat, alt, acc, source, created_at, "
+    "speed, transport, transport_src) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
 
@@ -2452,7 +2571,8 @@ def _insert_api_points(db_path: str, prepared: list[dict], tz: int) -> dict:
             transport = item.get("transport") or ""
             cur = conn.execute(
                 _INSERT_POINT_API_SQL,
-                (item["user"], "", ts, _local_str(ts, tz), day, item["lon"], item["lat"],
+                (item["user"], item.get("person_key") or item["user"], "", ts,
+                 _local_str(ts, tz), day, item["lon"], item["lat"],
                  item["alt"], item["acc"], item.get("source") or "post", created,
                  item.get("speed"), transport, "manual" if transport else ""),
             )
@@ -3320,8 +3440,192 @@ class FootprintHeatmapView(_BaseDBView):
         return self.json(result)
 
 
+def _comm_backfill_tables(db_path: str) -> list[str]:
+    """所有通讯表：attr_type_defs mode=comm + 结构符合通讯特征的表。"""
+    conn = _db(db_path)
+    try:
+        ensure_footprint_tables(conn)
+        names: list[str] = []
+        try:
+            for row in conn.execute(
+                f"SELECT type_name FROM {TABLE_ATTR_TYPE_DEFS} "
+                "WHERE LOWER(IFNULL(mode, '')) = ?", (ATTR_MODE_COMM,)
+            ).fetchall():
+                name = str(row[0] or "").strip()
+                if name:
+                    names.append(get_attr_table_name(name))
+        except sqlite3.Error:
+            pass
+        try:
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'attr_%'"
+            ).fetchall():
+                tbl = str(row[0] or "")
+                if not tbl or tbl == TABLE_ATTR_TYPE_DEFS:
+                    continue
+                try:
+                    cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{tbl}")')}
+                except sqlite3.Error:
+                    continue
+                if {"my_number", "party_number", "time"} <= cols:
+                    names.append(tbl)
+        except sqlite3.Error:
+            pass
+        out: list[str] = []
+        for tbl in names:
+            if tbl and tbl not in out:
+                out.append(tbl)
+        return out
+    finally:
+        conn.close()
+
+
+def _create_backfill_job(db_path: str, params: dict) -> int:
+    conn = _db(db_path)
+    try:
+        ensure_footprint_tables(conn)
+        cur = conn.execute(
+            f"INSERT INTO {TABLE_FOOTPRINT_BACKFILL_JOBS} "
+            "(created_at, status, source_persons, target_types, target_persons, "
+            "match_mode, include_unassigned, mode, start_date, end_date, counts_json, note) "
+            "VALUES (?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, '{{}}', ?)",
+            (
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                json.dumps(params.get("source_persons") or [], ensure_ascii=False),
+                json.dumps(params.get("target_types") or [], ensure_ascii=False),
+                json.dumps(params.get("target_persons") or [], ensure_ascii=False),
+                str(params.get("match_mode") or "same_first"),
+                1 if params.get("include_unassigned") else 0,
+                str(params.get("mode") or "missing"),
+                str(params.get("start") or ""),
+                str(params.get("end") or ""),
+                str(params.get("note") or ""),
+            ),
+        )
+        # 新任务落库后裁剪：只保留最近 3 次任务及其撤销快照
+        try:
+            _prune_backfill_jobs(conn)
+        except sqlite3.Error as exc:
+            _log("warning", "[footprint] 回填历史清理失败: %s", exc)
+        conn.commit()
+        return int(cur.lastrowid or 0)
+    finally:
+        conn.close()
+
+
+def _finish_backfill_job(db_path: str, job_id: int, result: dict, error: str = "") -> None:
+    if not job_id:
+        return
+    conn = _db(db_path)
+    try:
+        ensure_footprint_tables(conn)
+        counts = {k: v for k, v in (result or {}).items() if k not in ("success",)}
+        conn.execute(
+            f"UPDATE {TABLE_FOOTPRINT_BACKFILL_JOBS} SET finished_at = ?, "
+            "status = ?, counts_json = ?, error = ? WHERE id = ?",
+            (
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "failed" if error or not (result or {}).get("success", True) else "done",
+                json.dumps(counts, ensure_ascii=False),
+                str(error or ""),
+                int(job_id),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _undo_backfill_job(db_path: str, job_id: int) -> dict:
+    conn = _db(db_path)
+    try:
+        ensure_footprint_tables(conn)
+        job = conn.execute(
+            f"SELECT * FROM {TABLE_FOOTPRINT_BACKFILL_JOBS} WHERE id = ?", (int(job_id),)
+        ).fetchone()
+        if not job:
+            return {"success": False, "error": "任务不存在"}
+        if int(job["undone"] or 0):
+            return {"success": False, "error": "该任务已撤销"}
+        changes = conn.execute(
+            f"SELECT * FROM {TABLE_FOOTPRINT_BACKFILL_CHANGES} "
+            "WHERE job_id = ? ORDER BY id DESC", (int(job_id),)
+        ).fetchall()
+        restored = conflicts = 0
+        for ch in changes:
+            tbl = str(ch["table_name"] or "")
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tbl):
+                conflicts += 1
+                continue
+            try:
+                old = json.loads(str(ch["old_json"] or "{}"))
+                new = json.loads(str(ch["new_json"] or "{}"))
+            except Exception:  # noqa: BLE001
+                conflicts += 1
+                continue
+            if not isinstance(old, dict) or not isinstance(new, dict):
+                conflicts += 1
+                continue
+            cols = [c for c in new.keys() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", c)]
+            if not cols:
+                conflicts += 1
+                continue
+            try:
+                row = conn.execute(
+                    f'SELECT {", ".join(chr(34)+c+chr(34) for c in cols)} '
+                    f'FROM "{tbl}" WHERE id = ?', (int(ch["row_id"]),)
+                ).fetchone()
+            except sqlite3.Error:
+                conflicts += 1
+                continue
+            if not row:
+                conflicts += 1
+                continue
+            same = True
+            for c in cols:
+                if str(row[c] if row[c] is not None else "") != str(new.get(c) if new.get(c) is not None else ""):
+                    same = False
+                    break
+            if not same:
+                conflicts += 1
+                continue
+            sets = ", ".join(f'"{c}" = ?' for c in cols)
+            try:
+                conn.execute(
+                    f'UPDATE "{tbl}" SET {sets} WHERE id = ?',
+                    tuple(old.get(c) for c in cols) + (int(ch["row_id"]),),
+                )
+                restored += 1
+            except sqlite3.Error:
+                conflicts += 1
+        conn.execute(
+            f"UPDATE {TABLE_FOOTPRINT_BACKFILL_JOBS} SET undone = 1, status = 'undone', "
+            "finished_at = ? WHERE id = ?",
+            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), int(job_id)),
+        )
+        conn.commit()
+        return {"success": True, "job_id": int(job_id),
+                "restored": restored, "conflicts": conflicts,
+                "total": len(changes)}
+    finally:
+        conn.close()
+
+
+def _backfill_jobs(db_path: str, limit: int = 30) -> list[dict]:
+    conn = _db(db_path)
+    try:
+        ensure_footprint_tables(conn)
+        rows = conn.execute(
+            f"SELECT * FROM {TABLE_FOOTPRINT_BACKFILL_JOBS} ORDER BY id DESC LIMIT ?",
+            (max(1, min(200, int(limit))),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
 class FootprintBackfillCoordsView(_BaseDBView):
-    """用一生足迹的点回填通讯 / 账单坐标。"""
+    """用一生足迹的点回填通讯 / 账单 / 健康坐标（支持按人/跨人/全部）。"""
 
     url = "/api/ha_data_store/footprint/backfill_coords"
     name = "api:ha_data_store:footprint_backfill_coords"
@@ -3346,29 +3650,145 @@ class FootprintBackfillCoordsView(_BaseDBView):
             window = float(body.get("window") or 300)
         except (TypeError, ValueError):
             window = 300.0
+        source_persons = _gf_list(body.get("source_persons"))
+        target_persons = _gf_list(body.get("target_persons"))
+        match_mode = str(body.get("match_mode") or "same_first").strip().lower()
+        if match_mode not in ("same_only", "same_first", "any"):
+            match_mode = "same_first"
+        include_unassigned = bool(body.get("include_unassigned"))
+        preview = bool(body.get("preview"))
+        target_types = (
+            _gf_list(body.get("target_types"))
+            or (["comm", "bill"] if target == "both" else [target])
+        )
+        if target == "all":
+            target_types = ["comm", "bill", "health"]
+        if target == "comm":
+            target_types = ["comm"]
+        elif target == "bill":
+            target_types = ["bill"]
+        elif target == "health":
+            target_types = ["health"]
+        target_types = [t for t in target_types if t in ("comm", "bill", "health")]
 
         from . import footprint_geo_fill as _gf
-        from .comm import resolve_comm_type_name
 
-        try:
-            type_name = await self._exec_in_executor(
-                hass, resolve_comm_type_name, self._db_path, ""
+        comm_tables = await self._exec_in_executor(
+            hass, _comm_backfill_tables, self._db_path
+        ) or [_gf.DEFAULT_COMM_TABLE]
+        params = {
+            "source_persons": source_persons,
+            "target_persons": target_persons,
+            "target_types": target_types,
+            "match_mode": match_mode,
+            "include_unassigned": include_unassigned,
+            "mode": mode,
+            "start": start or "",
+            "end": end or "",
+        }
+        job_id = 0
+        if not preview:
+            job_id = await self._exec_in_executor(
+                hass, _create_backfill_job, self._db_path, params
             )
-        except Exception:  # noqa: BLE001
-            type_name = ""
-        comm_table = f"attr_{type_name}" if type_name else _gf.DEFAULT_COMM_TABLE
 
         result = await self._exec_in_executor(
-            hass, _gf.backfill, self._db_path, comm_table, target, mode,
-            start, end, window,
+            hass,
+            partial(
+                _gf.backfill, self._db_path, _gf.DEFAULT_COMM_TABLE,
+                target, mode, start, end, window,
+                comm_tables=comm_tables,
+                source_persons=source_persons,
+                target_persons=target_persons,
+                match_mode=match_mode,
+                include_unassigned=include_unassigned,
+                job_id=job_id,
+                preview=preview,
+                target_types=target_types,
+            ),
         )
+        if job_id:
+            await self._exec_in_executor(
+                hass, _finish_backfill_job, self._db_path, job_id, result,
+                "" if result.get("success") else str(result.get("error") or ""),
+            )
+        result["job_id"] = job_id
+        result["preview"] = preview
         if not result.get("success"):
             return _err(result.get("error") or "回填失败", 400)
-        _log("info", "[footprint] 坐标回填 %s/%s：通讯命中 %s，账单命中 %s，账单省市 %s",
-             target, mode,
+        _log("info", "[footprint] 坐标回填 %s/%s/%s：通讯命中 %s，账单命中 %s",
+             target, mode, match_mode,
              (result.get("comm") or {}).get("matched", 0),
-             (result.get("bill") or {}).get("matched", 0),
-             ((result.get("bill") or {}).get("admin") or {}).get("filled", 0))
+             (result.get("bill") or {}).get("matched", 0))
+        return self.json(result)
+
+
+def _gf_list(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    out: list[str] = []
+    for item in value:
+        text = str(item or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+class FootprintBackfillJobsView(_BaseDBView):
+    """回填任务列表。"""
+
+    url = "/api/ha_data_store/footprint/backfill/jobs"
+    name = "api:ha_data_store:footprint_backfill_jobs"
+
+    async def get(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_manage_or_api(request)):
+            return resp
+        try:
+            limit = int(request.query.get("limit") or 30)
+        except (TypeError, ValueError):
+            limit = 30
+        jobs = await self._exec_in_executor(
+            hass, _backfill_jobs, self._db_path, limit
+        )
+        for job in jobs:
+            for key in ("source_persons", "target_types", "target_persons", "counts_json"):
+                try:
+                    job[key] = json.loads(str(job.get(key) or "{}"))
+                except Exception:  # noqa: BLE001
+                    pass
+        return self.json({"success": True, "jobs": jobs})
+
+
+class FootprintBackfillUndoView(_BaseDBView):
+    """撤销一次回填任务。"""
+
+    url = "/api/ha_data_store/footprint/backfill/undo"
+    name = "api:ha_data_store:footprint_backfill_undo"
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_manage_or_api(request)):
+            return resp
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        try:
+            job_id = int((body or {}).get("job_id") or 0)
+        except (TypeError, ValueError):
+            job_id = 0
+        if not job_id:
+            return _err("缺少 job_id", 400)
+        result = await self._exec_in_executor(
+            hass, _undo_backfill_job, self._db_path, job_id
+        )
+        if not result.get("success"):
+            return _err(result.get("error") or "撤销失败", 400)
         return self.json(result)
 
 
@@ -4314,6 +4734,15 @@ async def _remove_config_entity(hass: HomeAssistant, cfg_id: str) -> None:
         await async_remove_tracker(hass, cfg_id)
     except Exception as exc:  # noqa: BLE001
         _log("warning", "[footprint] 移除定位实体失败 id=%s: %s", cfg_id, exc)
+    # 关键：删除配置必须立刻重载实体数据源。
+    # watcher 的 _configs 是进程内缓存，只在启动与「保存配置」时重载；若不在这里
+    # 同步，源实体状态继续变化时会用已删的 user/config_id 继续写 footprint_points。
+    try:
+        watcher = hass.data.get(DOMAIN, {}).get("footprint_entity_watcher")
+        if watcher is not None:
+            await watcher.async_reload()
+    except Exception as exc:  # noqa: BLE001
+        _log("warning", "[footprint] 实体数据源重载失败(删除) id=%s: %s", cfg_id, exc)
 
 
 # =========================================================================== #
@@ -4351,6 +4780,8 @@ def register_api_views(hass: HomeAssistant, db_path: str) -> None:
         FootprintPlacesRenameView,
         FootprintEntitiesView,
         FootprintBackfillCoordsView,
+        FootprintBackfillJobsView,
+        FootprintBackfillUndoView,
         FootprintUnifiedDayView,
         FootprintHeatmapView,
         FootprintSubwayFilledView,

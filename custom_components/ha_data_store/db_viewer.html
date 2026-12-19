@@ -101,6 +101,61 @@
   th.sortable.sorted-asc .sort-arrow { opacity: 1; color: var(--accent); }
   /* .table-wrap 内的通用数据表：列宽按内容自适应（#dataTable 仍由 JS 计算 + 可拖拽） */
   table.auto-fit { table-layout: auto; }
+  /* 操作列按钮较多：允许换行，避免被 td 的 nowrap + overflow:hidden 裁掉 */
+  td.td-ops { width: 230px; max-width: 230px; white-space: normal; overflow: visible; }
+  td.td-ops > .ops-flex { display: flex; flex-wrap: wrap; gap: 4px; max-width: 100%; }
+  /* 通讯数据：不要让表格撑满整页；展开的数据源用缩进卡片 */
+  table.comm-table { width: 100%; min-width: 780px; }
+  table.comm-table th:nth-child(1) { width: 220px; }
+  table.comm-table th:nth-child(2) { width: 170px; }
+    td.comm-detail-cell {
+    background: var(--bg2); padding: 10px 14px 12px 28px;
+    white-space: normal; overflow: visible; max-width: none;
+  }
+  .comm-src-stack { display: flex; flex-direction: column; gap: 10px; max-width: none; width: 100%; }
+  .comm-src-card { border: 1px solid var(--border); border-radius: 6px; background: var(--bg); padding: 8px 10px; }
+  .comm-src-title { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 6px; }
+  .comm-token-row { display: flex; flex-direction: column; gap: 6px; padding: 6px 0 0; border-top: 1px dashed var(--border); }
+  .comm-token-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding-left: 8px; }
+  .comm-token-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
+  .comm-detail-hint { font-size: 11px; color: var(--text2); }
+  .comm-token-form {
+    margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border);
+    border-radius: 8px; background: var(--card);
+  }
+  .comm-token-form-head {
+    display: flex; justify-content: space-between; align-items: center;
+    gap: 10px; margin-bottom: 8px; font-weight: 600;
+  }
+  .comm-token-form-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px 12px;
+  }
+  .comm-token-form-grid label {
+    display: flex; flex-direction: column; gap: 3px;
+    font-size: 11px; color: var(--text2);
+  }
+  .comm-token-form-grid input {
+    width: 100%; padding: 5px 7px; box-sizing: border-box;
+    border: 1px solid var(--border); border-radius: 4px;
+    background: var(--input-bg); color: var(--text1); font-size: 12px;
+  }
+  .comm-token-form-target { margin-top: 8px; font-size: 12px; color: var(--text2); }
+  .comm-token-form-actions {
+    display: flex; justify-content: flex-end; gap: 8px;
+    margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border);
+  }
+  table.comm-table th.comm-ops-head, table.comm-table td.comm-ops-cell { width: 240px; max-width: 240px; }
+  td.comm-ops-cell { white-space: nowrap; overflow: visible; }
+  .comm-ops { display: flex; flex-wrap: nowrap; gap: 6px; align-items: center; }
+  .comm-op {
+    border: 1px solid transparent; border-radius: 4px; padding: 5px 11px;
+    font-size: 12px; line-height: 1; cursor: pointer; white-space: nowrap;
+  }
+  .comm-op-trigger { background: var(--green); border-color: var(--green); color: #fff; }
+  .comm-op-edit { background: #2980b9; border-color: #2980b9; color: #fff; }
+  .comm-op-del { background: transparent; border-color: #e74c3c; color: #e74c3c; }
+  .comm-op-del:hover { background: rgba(231, 76, 60, .12); }
   /* 列宽拖拽（保持 sticky，否则会覆盖上面的表头固定；sticky 同样是定位元素，绝对定位手柄仍以本 th 为参照） */
   th.resizable { position: sticky; top: 0; }
   th .resize-handle { position: absolute; top: 0; right: -4px; width: 8px; height: 100%;
@@ -230,6 +285,75 @@
   .fp-mcard { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; background: rgba(255,255,255,0.02); }
   .fp-mcard-title { font-size: 13px; font-weight: 600; color: var(--accent); margin-bottom: 10px; }
   .fp-mgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 14px; align-items: end; }
+  .fp-backfill-form { width: 100%; max-width: none; }
+  .fp-backfill-rows { display: flex; flex-direction: column; gap: 10px; }
+  .fp-backfill-rows .fp-mfield {
+    display: grid; grid-template-columns: 160px minmax(0, 1fr);
+    align-items: center; gap: 8px 14px;
+  }
+  .fp-backfill-rows .fp-mfield > span:first-child {
+    font-size: 12px; color: var(--text2);
+    white-space: normal; overflow: visible; text-overflow: clip;
+  }
+  .fp-backfill-rows .fp-person-picker { min-height: 38px; width: 100%; max-width: none; }
+  .fp-backfill-rows select { width: 100%; max-width: none; }
+  .fp-date-control { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; max-width: none; }
+  .fp-backfill-rows .fp-check-group { width: 100%; }
+  .fp-date-control .fp-date-range { flex: 1 1 360px; }
+  .fp-date-control .fp-date-range-actions { margin-left: auto; }
+  span.fp-date-range {
+    display: flex; align-items: center; gap: 8px;
+    white-space: normal; overflow: visible; text-overflow: clip;
+  }
+  .fp-date-range input[type="date"] { flex: 1 1 0; width: auto; min-width: 0; }
+  .fp-date-range .hint { margin: 0; white-space: nowrap; }
+  span.fp-date-head {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    white-space: normal; overflow: visible; text-overflow: clip;
+  }
+  .fp-date-range-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-left: auto; }
+  .fp-date-quick {
+    background: transparent; border: 1px solid var(--border); color: var(--text2);
+    padding: 2px 8px; font-size: 11px; line-height: 1.5; border-radius: 4px; cursor: pointer;
+  }
+  .fp-date-quick:hover { border-color: var(--accent); color: var(--accent); }
+  .fp-person-picker {
+    display: flex; flex-wrap: wrap; gap: 6px; min-height: 42px; padding: 6px 8px;
+    border: 1px solid var(--border); border-radius: 6px; background: var(--input-bg);
+    align-items: flex-start;
+  }
+  .fp-person-chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px;
+    border: 1px solid var(--border); border-radius: 999px; background: var(--card);
+    font-size: 12px; line-height: 1.5; cursor: pointer; user-select: none;
+  }
+  .fp-person-chip.on { border-color: var(--accent); color: var(--accent); background: rgba(88,166,255,.12); }
+  .fp-person-chip input { width: auto; margin: 0; accent-color: var(--accent); }
+  .fp-person-empty { font-size: 11px; color: var(--text2); padding: 2px 0; }
+  .fp-person-all {
+    margin-left: auto; align-self: center; background: transparent;
+    border: 1px dashed var(--border); color: var(--text2); font-size: 11px;
+    padding: 2px 8px; border-radius: 999px; cursor: pointer;
+  }
+  .fp-person-all:hover { border-color: var(--accent); color: var(--accent); }
+  .fp-backfill-standalone { margin-top: 6px; }
+
+  span.fp-check-group {
+    display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; line-height: 1.8;
+    white-space: normal; overflow: visible; text-overflow: clip;
+  }
+  .fp-check-group label { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .fp-check-group label.fp-check-include { white-space: nowrap; flex-shrink: 0; }
+  span.fp-inline-check {
+    display: flex; align-items: center; gap: 5px; margin-top: 3px;
+    font-size: 11px; color: var(--text2);
+    white-space: normal; overflow: visible; text-overflow: clip;
+  }
+  .fp-check-group input, .fp-inline-check input { width: auto; }
+  @media (max-width: 760px) {
+    .fp-backfill-rows .fp-mfield { grid-template-columns: 1fr; gap: 4px; }
+    .fp-backfill-rows select { width: 100%; }
+  }
   .fp-mfield { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   .fp-mfield > span { font-size: 11px; color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .fp-mfield input, .fp-mfield select { width: 100%; box-sizing: border-box; padding: 5px 6px; font-size: 12px; background: var(--input-bg); color: var(--text1); border: 1px solid var(--border); border-radius: 6px; }
@@ -698,6 +822,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
     <button class="sub-tab-btn active" onclick="switchSubTab('device')">📡 设备类<span class="sub-tab-badge" id="badge-device"></span></button>
     <button class="sub-tab-btn" onclick="switchSubTab('env')">🌡️ 传感器类<span class="sub-tab-badge" id="badge-env"></span></button>
     <button class="sub-tab-btn" onclick="switchSubTab('attr')">📊 属性提取<span class="sub-tab-badge" id="badge-attr"></span></button>
+    <button class="sub-tab-btn" onclick="switchSubTab('comm')">📞 通讯数据<span class="sub-tab-badge" id="badge-comm"></span></button>
     <button class="sub-tab-btn" onclick="switchSubTab('export')">📁 实体→json文件<span class="sub-tab-badge" id="badge-export"></span></button>
     <button class="sub-tab-btn" onclick="switchSubTab('filesrc')">📄 json文件→实体<span class="sub-tab-badge" id="badge-filesrc"></span></button>
     <button class="sub-tab-btn" onclick="switchSubTab('apisrc')">🌐 网络API→实体<span class="sub-tab-badge" id="badge-apisrc"></span></button>
@@ -763,8 +888,8 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <div id="sub-attr" class="sub-panel">
     <div id="attrTypesList"></div>
 
-    <div class="attr-config">
-      <h3 style="color: var(--accent); margin-bottom: 12px;">添加属性提取配置</h3>
+    <div class="attr-config" id="attrCreateForm">
+      <h3 id="attrCreateTitle" style="color: var(--accent); margin-bottom: 12px;">添加属性提取配置</h3>
 
       <!-- Step 1: 加载实体 -->
       <div class="step">
@@ -796,7 +921,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           <label><input type="radio" name="attrMode" value="comm" onchange="onAttrModeChange()"> 通讯数据采集（通话/短信/聊天记录，字段固定）</label>
         </div>
         <div class="hint">混合模式：展开数组的同时，额外采集标量字段（如计费标准、同步日期等），每个数组元素行都会包含这些附加字段的值。</div>
-        <div class="hint">通讯数据采集：按数组展开写入固定的 18 个通讯字段（我方号码/对方号码/归属地/姓名/时间/地点/消息类型/来源/呼叫类型/时长/金额/流量/流量类型/内容/图片路径/我的坐标/对方运营商/对方坐标），列名与类型由系统固定，只需把源字段对应到目标列，也可以直接填固定值。流量支持带单位写法（如 <code>1.5GB</code> / <code>512MB</code>），会自动换算为 MB。</div>
+        <div class="hint" id="attrCommModeHint">通讯数据采集：按数组展开写入固定的通讯字段（我方号码/对方号码/归属地/姓名/时间/地点/消息类型/来源/呼叫类型/时长/金额/流量/流量类型/内容/图片路径/我的坐标/对方运营商/对方坐标/归属人），列名与类型由系统固定，只需把源字段对应到目标列，也可以直接填固定值。流量支持带单位写法（如 <code>1.5GB</code> / <code>512MB</code>），会自动换算为 MB。</div>
       </div>
 
       <!-- Step 4a: 列表展开配置（通讯模式复用本区块的数组路径 / 唯一键字段） -->
@@ -847,6 +972,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           </div>
           <div class="hint" style="margin-bottom:6px">每个字段可以<b>选择数组里的字段名</b>，也可以<b>直接填写固定值</b>（如 my_number 填自己的号码、channel 填 wechat）。不在字段列表里的内容会自动按固定值写入；也可加 <b>=</b> 前缀强制指定固定值。输入框边框：<span style="color:var(--green)">绿色=源字段</span>、<span style="color:var(--orange)">橙色=固定值</span>。</div>
           <div class="hint" style="margin-bottom:6px">「通讯时间」为必填项；留空的列将保持为空。</div>
+          <div class="hint" style="margin-bottom:6px">「归属人」行可填 <code>=pobaby</code> 这类固定值，也可填数据里的字段名；留空则由后端默认。</div>
           <div class="hint" style="margin-bottom:6px">「时长(秒)」支持 <b>3分53秒</b>、<b>27秒</b>、<b>1小时2分3秒</b>、<b>3:53</b>（分:秒）、<b>233</b>（秒）等写法，采集时自动换算为秒；「金额(元)」自动转为数值。</div>
           <datalist id="attrCommSrcList"></datalist>
           <div class="table-wrap">
@@ -928,6 +1054,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
         </div>
         <div class="row" style="margin-top:12px">
           <button class="btn-green" onclick="saveAttrConfig()">保存配置</button>
+          <button class="btn-accent" onclick="cancelAttrConfig()" title="放弃本次填写，回到步骤 1">取消</button>
         </div>
       </div>
     </div>
@@ -956,6 +1083,35 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
         <button class="btn-accent" onclick="closeAttrEditModal()" style="background:transparent;color:var(--text2)">取消</button>
       </div>
     </div>
+  </div>
+
+  <!-- 子面板: 通讯数据 -->
+  <div id="sub-comm" class="sub-panel">
+    <div class="section">
+      <h3>📞 通讯数据
+        <button class="btn-green" onclick="commOpenCreateForm()" style="margin-left:12px;font-size:12px;padding:4px 10px">＋ 新增采集</button>
+        <button class="btn-accent" onclick="loadCommData()" style="margin-left:8px;font-size:12px;padding:4px 10px">🔄 刷新</button>
+      </h3>
+      <div class="hint" style="line-height:1.8">
+        每一行是一个通讯采集类型；<b>数据源 = 实体采集 + POST 上报</b>。<br>
+        POST token 会绑定到所选类型对应的数据表，不会写错表。
+      </div>
+      <div id="commTypesList"></div>
+    </div>
+
+    <div id="commCreateHost" style="display:none"></div>
+
+    <details style="margin-top:12px">
+      <summary style="cursor:pointer;color:var(--accent)">POST 示例</summary>
+      <div class="hint" style="margin-top:8px;line-height:1.9;word-break:break-all">
+        <code>curl -X POST "http://HA:8123/api/ha_data_store/comm/ingest/&lt;token&gt;?key=&lt;API_KEY&gt;" \</code><br>
+        <code>&nbsp;&nbsp;-H "Content-Type: application/json" \</code><br>
+        <code>&nbsp;&nbsp;-d '{"records":[{"time":"2026-12-13 18:20:00","party_number":"138...","msg_type":"接听","channel":"语音","duration":54}]}'</code><br>
+        也支持直接提交单条对象；批量最多 1000 条。重复提交按 <code>external_id</code> 幂等更新；
+        不传 <code>external_id</code> 时按 <code>time+号码+类型+渠道+内容</code> 生成。
+        <code>time</code> 用 <code>YYYY-MM-DD HH:MM:SS</code> 字符串。
+      </div>
+    </details>
   </div>
 
   <!-- 子面板: 实体→json文件 -->
@@ -2414,6 +2570,10 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           <input type="text" id="fpUser" placeholder="爸爸">
         </div>
         <div>
+          <label>person_key（归属到哪个人；留空=user）</label>
+          <input type="text" id="fpPersonKey" placeholder="留空 = user">
+        </div>
+        <div>
           <label>数据来源</label>
           <select id="fpSourceType" onchange="fpToggleSourceFields()">
             <option value="file">文件扫描</option>
@@ -2631,32 +2791,61 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
 
       <!-- ② 回填坐标 -->
       <div class="fp-mcard">
-        <div class="fp-mcard-title">📍 回填坐标 / 省市（用一生足迹给通讯 / 账单补真实位置）</div>
-        <div class="fp-mgrid">
-          <label class="fp-mfield"><span>目标</span>
-            <select id="fpBackfillTarget">
-              <option value="both">通讯 + 账单</option>
-              <option value="comm">仅通讯</option>
-              <option value="bill">仅账单</option>
-              <option value="health">仅健康</option>
-              <option value="all">通讯 + 账单 + 健康</option>
-            </select></label>
-          <label class="fp-mfield"><span>模式</span>
+        <div class="fp-mcard-title">📍 回填坐标 / 省市（用一生足迹给通讯 / 账单 / 健康补真实位置）</div>
+        <div class="fp-backfill-form">
+        <div class="fp-backfill-rows">
+          <div class="fp-mfield"><span>来源足迹人（不选=全部）</span>
+            <div class="fp-person-picker" id="fpBackfillSourcePicker"></div>
+            <select id="fpBackfillSource" multiple style="display:none"></select></div>
+          <div class="fp-mfield"><span>目标人（不选=全部）</span>
+            <div class="fp-person-picker" id="fpBackfillTargetPersonPicker"></div>
+            <select id="fpBackfillTargetPerson" multiple style="display:none"></select></div>
+          <div class="fp-mfield"><span>目标类型</span>
+            <span class="fp-check-group">
+              <label><input type="checkbox" id="fpBackfillTypeComm" checked> 通讯</label>
+              <label><input type="checkbox" id="fpBackfillTypeBill" checked> 账单</label>
+              <label><input type="checkbox" id="fpBackfillTypeHealth"> 健康</label>
+              <label class="fp-check-include"><input type="checkbox" id="fpBackfillIncludeUnassigned" disabled> 包含未归属（仅“不看人”）</label>
+            </span></div>
+          <div class="fp-mfield"><span>匹配模式</span>
+            <select id="fpBackfillMatchMode" onchange="fpBackfillModeChanged()">
+              <option value="same_first">同人优先（默认）</option>
+              <option value="same_only">严格同人</option>
+              <option value="any">不看人（全部池化）</option>
+            </select></div>
+          <div class="fp-mfield"><span>模式</span>
             <select id="fpBackfillMode">
               <option value="missing">只补空缺</option>
               <option value="all">全部覆盖</option>
-            </select></label>
-          <label class="fp-mfield"><span>开始日期（留空=自动）</span>
-            <input type="date" id="fpBackfillStart"></label>
-          <label class="fp-mfield"><span>结束日期</span>
-            <input type="date" id="fpBackfillEnd"></label>
-          <label class="fp-mfield" title="已废弃：现在按「阶梯 + 插值」匹配，不再用时间窗口">
-            <span>窗口（秒，已废弃）</span>
-            <input type="number" id="fpBackfillWindow" value="300" min="30"></label>
+            </select></div>
+          <div class="fp-mfield"><span>日期范围（留空=自动）</span>
+            <div class="fp-date-control">
+              <span class="fp-date-range">
+                <input type="date" id="fpBackfillStart">
+                <span class="hint">至</span>
+                <input type="date" id="fpBackfillEnd">
+              </span>
+              <span class="fp-date-range-actions">
+                <button type="button" class="fp-date-quick" onclick="fpBackfillQuickRange('today')">今日</button>
+                <button type="button" class="fp-date-quick" onclick="fpBackfillQuickRange('2d')">近2日</button>
+                <button type="button" class="fp-date-quick" onclick="fpBackfillQuickRange('7d')">近7天</button>
+                <button type="button" class="fp-date-quick" onclick="fpBackfillQuickRange('1m')">近一个月</button>
+                <button type="button" class="fp-date-quick" onclick="fpBackfillQuickRange('month')">本月</button>
+                <button type="button" class="fp-date-quick" onclick="fpBackfillQuickRange('year')">今年</button>
+                <button type="button" class="fp-date-quick" onclick="fpBackfillQuickRange('clear')">清空</button>
+              </span>
+            </div></div>
         </div>
         <div class="fp-mactions">
-          <button class="btn-green" onclick="fpBackfillCoords()">📍 开始回填</button>
-          <span class="hint" id="fpBackfillHint">账单会同时写入省 / 市；通讯/健康会同时写坐标与省/市/区县（已有坐标但缺省市县的也会补）；00:00:00 这类只有日期的账单取最近点（≤24 小时）</span>
+          <button class="btn-accent" onclick="fpBackfillCoords(true)">🔍 预览</button>
+          <button class="btn-green" onclick="fpBackfillCoords(false)">📍 开始回填</button>
+        </div>
+        <div class="hint" id="fpBackfillHint" style="margin-top:6px">先预览再执行；同人优先模式下，目标人没有可用点才用来源池兜底。账单会同时写入省 / 市；通讯/健康会写坐标与省/市/区县。</div>
+        </div>
+        <div style="margin-top:14px">
+          <button id="fpBackfillJobsToggle" class="btn-accent" onclick="fpToggleBackfillJobs()"
+                  style="font-size:12px;padding:4px 10px">📋 回填次数 <span id="fpBackfillJobsCount">0</span> <span id="fpBackfillJobsArrow">▼</span></button>
+          <div id="fpBackfillJobs" style="display:none;margin-top:8px"></div>
         </div>
       </div>
 
@@ -6406,6 +6595,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // 「🕘 近期使用设备」角标：显示排除项数量（负值），无需点开子面板
   if (typeof loadRecentBadge === 'function') loadRecentBadge();
   if (typeof loadOtdBadge === 'function') loadOtdBadge();
+  if (typeof loadAttrBadges === 'function') loadAttrBadges();
   // 「📊 指标管理」角标：显示指标总数，无需点开子面板
   if (typeof loadMetricsBadge === 'function') loadMetricsBadge();
   // 「📆 日积月累」角标：显示统计配置数
@@ -6417,6 +6607,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const fpMapOnly = new URLSearchParams(location.search).has('fp_map_only');
   if (fpMapOnly) document.body.classList.add('fp-map-only');
   if ((location.hash === '#footprint-map' || fpMapOnly) && typeof fpMapOpen === 'function') fpMapOpen();
+  // 初始上下文：属性提取表单里不显示“通讯数据采集”模式
+  if (typeof _moveAttrCreateForm === 'function') _moveAttrCreateForm('attr');
 });
 
 // ==============================
@@ -8472,6 +8664,19 @@ function setSubTabBadge(id, count) {
   }
 }
 
+// 页面加载即算出「属性提取 / 通讯数据」两个角标，不必先点一次通讯 tab
+async function loadAttrBadges() {
+  try {
+    const resp = await fetch('/api/ha_data_store/attr_types');
+    const json = await resp.json();
+    if (!json.success) return;
+    const all = json.data || [];
+    const comm = all.filter(t => String(t.mode || '') === 'comm').length;
+    setSubTabBadge('comm', comm);
+    setSubTabBadge('attr', Math.max(0, all.length - comm));
+  } catch (e) { /* 角标不阻断页面 */ }
+}
+
 // 「❤️ 个人健康」角标：显示用户数，无需点开子面板
 async function loadHealthBadge() {
   try {
@@ -8497,6 +8702,7 @@ async function fetchBatchStates(entityIds) {
 // summary 卡片 key → 监控区块标题（点击卡片定位下方对应区块用）
 const MONITOR_SEC_LABELS = {
   device: '📡 设备类', environment: '🌡️ 传感器类', attribute: '📊 属性提取',
+  comm: '📞 通讯数据',
   export: '📁 实体→json', file_source: '📄 json→实体', api_source: '🌐 API→实体',
   push_target: '🌐 实体→网络', xiaoai: '💬 小爱对话', bridge: '🌉 桥接设备',
   virtual: '🔮 虚拟设备', helper: '🧩 辅助元素',   power: '⚡ 用电计量', printer: '🖨️ 打印机',
@@ -8655,11 +8861,49 @@ async function loadMonitor() {
     const apiSrc = d.api_sources || [];
     const types = d.types || {};
 
+    // 通讯数据从属性提取里拆出来：按 attr_type_defs.mode=comm 识别
+    let allAttrTypes = [];
+    try {
+      const tr = await fetch('/api/ha_data_store/attr_types');
+      const tj = await tr.json();
+      if (tj && tj.success) allAttrTypes = tj.data || [];
+    } catch (e) { allAttrTypes = []; }
+    const commTypeNames = new Set(
+      allAttrTypes.filter(t => String(t.mode || '') === 'comm')
+        .map(t => String(t.type_name || ''))
+        .filter(Boolean)
+    );
+    let commTokens = [];
+    try {
+      const kr = await fetch('/api/ha_data_store/comm/tokens');
+      const kj = await kr.json();
+      if (kj && kj.success) {
+        commTokens = (kj.tokens || []).filter(x => commTypeNames.has(String(x.type_name || '')));
+      }
+    } catch (e) { commTokens = []; }
+    const commTypeCount = commTypeNames.size;
+    const attrTypeCount = allAttrTypes.length
+      ? Math.max(0, allAttrTypes.length - commTypeCount)
+      : ((types.attribute || {}).count || 0);
+    const cEnts = ents.filter(e => e.category === 'attribute'
+      && commTypeNames.has(String(e.attr_type || '')));
+    const aEnts = ents.filter(e => e.category === 'attribute'
+      && !commTypeNames.has(String(e.attr_type || '')));
+    const commUnavailable = cEnts.filter(e => e.status === 'unavailable').length;
+    const commOnline = cEnts.filter(e => e.status === 'online').length;
+    const attrUnavailable = aEnts.filter(e => e.status === 'unavailable').length;
+    const attrOnline = aEnts.filter(e => e.status === 'online').length;
+
+    // 卡片计数：属性提取 = 非通讯类型；通讯数据 = 通讯类型
+    types.attribute = Object.assign({}, types.attribute || {}, { count: attrTypeCount });
+    types.comm = { count: commTypeCount, online: commOnline, unavailable: commUnavailable };
+
     // 各分类的问题数（与后端 health 判定口径一致）
     const issues = [
       ['📡 设备类', (types.device||{}).unavailable||0],
       ['🌡️ 传感器类', (types.environment||{}).unavailable||0],
-      ['📊 属性提取', (types.attribute||{}).unavailable||0],
+      ['📊 属性提取', attrUnavailable],
+      ['📞 通讯数据', commUnavailable],
       ['📁 实体→json', (types.export||{}).bad||0],
       ['📄 json→实体', (types.file_source||{}).bad||0],
       ['🌐 API→实体', (types.api_source||{}).bad||0],
@@ -8671,7 +8915,7 @@ async function loadMonitor() {
     issues.forEach(x => { issueMap[x[0]] = x[1]; });
 
     // 异常明细（点击角标气泡展示）
-    window._issueDetails = buildIssueDetails(d);
+    window._issueDetails = buildIssueDetails(d, commTypeNames);
 
     // summary cards：有问题的分类在卡片右上角显示问题数徽标，无问题不显示
     // 卡片整体点击 → 直接展开下方 monitorContent 中对应的区块并滚动定位（右上角角标仍为异常明细气泡）
@@ -8686,7 +8930,7 @@ async function loadMonitor() {
     }
     document.getElementById('monitorSummary').innerHTML =
       makeCard('device','📡 设备类') + makeCard('environment','🌡️ 传感器类') +
-      makeCard('attribute','📊 属性提取') + makeCard('export','📁 实体→json') +
+      makeCard('attribute','📊 属性提取') + makeCard('comm','📞 通讯数据') + makeCard('export','📁 实体→json') +
       makeCard('file_source','📄 json→实体') + makeCard('api_source','🌐 API→实体') +
       makeCard('push_target','🌐 实体→网络') +
       '<div class="summary-card c-online" id="bridgeCard" data-target="bridge" title="点击展开下方对应内容" onclick="expandMonitorSection(\'bridge\')"><div class="num">--</div><div class="lbl">🌉 桥接设备</div><div class="card-sub"></div></div>' +
@@ -8709,6 +8953,7 @@ async function loadMonitor() {
     setSubTabBadge('device', (types.device||{}).count||0);
     setSubTabBadge('env', (types.environment||{}).count||0);
     setSubTabBadge('attr', (types.attribute||{}).count||0);
+    setSubTabBadge('comm', (types.comm||{}).count||0);
     setSubTabBadge('export', exports.length);
     setSubTabBadge('filesrc', (types.file_source||{}).count||0);
     setSubTabBadge('apisrc', (types.api_source||{}).count||0);
@@ -8748,11 +8993,41 @@ async function loadMonitor() {
     let eEnts = ents.filter(e => e.category === 'environment');
     html += sectionContent(eEnts.length === 0 ? '<div class="empty" style="padding:8px">暂无</div>' : buildEntityTable(eEnts));
 
-    // -- 属性提取 --
-    let ah = (types.attribute||{}).health||'good';
-    html += '<h4 class="section-head ' + (tc[ah]||'title-good') + '">📊 属性提取 ' + healthBadge(ah) + '<span style="font-weight:400;font-size:11px;color:var(--text2)"><span class="stat-dot green"></span>'+(types.attribute?types.attribute.online:0)+' <span class="stat-dot red"></span>'+(types.attribute?types.attribute.unavailable:0)+'</span></h4>';
-    let aEnts = ents.filter(e => e.category === 'attribute');
+    // -- 属性提取（不含通讯） --
+    let ah = attrUnavailable > 0 ? 'bad' : 'good';
+    html += '<h4 class="section-head ' + (tc[ah]||'title-good') + '">📊 属性提取 ' + healthBadge(ah) + '<span style="font-weight:400;font-size:11px;color:var(--text2)"><span class="stat-dot green"></span>' + attrOnline + ' <span class="stat-dot red"></span>' + attrUnavailable + '</span></h4>';
     html += sectionContent(aEnts.length === 0 ? '<div class="empty" style="padding:8px">暂无</div>' : buildAttrEntityTable(aEnts));
+
+    // -- 通讯数据（mode=comm） --
+    let ch = commUnavailable > 0 ? 'bad' : 'good';
+    html += '<h4 class="section-head ' + (tc[ch]||'title-good') + '">📞 通讯数据 ' + healthBadge(ch) + '<span style="font-weight:400;font-size:11px;color:var(--text2)"><span class="stat-dot green"></span>' + commOnline + ' <span class="stat-dot red"></span>' + commUnavailable + '</span>'
+      + '<span style="font-weight:400;font-size:11px;color:var(--text2);margin-left:8px">POST ' + commTokens.length + '</span></h4>';
+    let commHtml = cEnts.length === 0
+      ? '<div class="empty" style="padding:8px">暂无通讯实体采集</div>'
+      : buildAttrEntityTable(cEnts);
+    commHtml += '<div style="margin-top:12px;font-weight:600;font-size:12px">POST 数据源 <span class="hint" style="font-weight:400">（token 绑定通讯类型/表）</span></div>';
+    if (commTokens.length === 0) {
+      commHtml += '<div class="empty" style="padding:8px">暂无 POST 数据源</div>';
+    } else {
+      commHtml += '<div class="table-wrap"><table><thead><tr>'
+        + '<th style="width:14%">归属人</th><th style="width:16%">类型</th><th style="width:12%">号码</th>'
+        + '<th style="width:20%">Token</th><th style="width:16%">最近上报</th><th style="width:12%">IP</th><th style="width:10%">状态</th>'
+        + '</tr></thead><tbody>';
+      commTokens.forEach(x => {
+        const token = String(x.token || '');
+        commHtml += '<tr>'
+          + '<td>' + escHtml(x.person_key || '-') + '</td>'
+          + '<td><code style="font-size:11px">attr_' + escHtml(x.type_name || '') + '</code></td>'
+          + '<td style="font-size:12px">' + escHtml(x.my_number || '-') + '</td>'
+          + '<td><code style="font-size:11px" title="' + escAttr(token) + '">' + escHtml(token.substring(0, 12)) + '…</code></td>'
+          + '<td style="font-size:12px;color:var(--text2)">' + escHtml(x.last_post_at || '未上报') + '</td>'
+          + '<td style="font-size:12px;color:var(--text2)">' + escHtml(x.last_post_ip || '-') + '</td>'
+          + '<td><span class="badge ' + (x.enabled ? 'badge-online' : 'badge-offline') + '">' + (x.enabled ? '启用' : '停用') + '</span></td>'
+          + '</tr>';
+      });
+      commHtml += '</tbody></table></div>';
+    }
+    html += sectionContent(commHtml);
 
     // -- 实体导出 --
     let xh = (types.export||{}).health||'good';
@@ -9205,15 +9480,17 @@ async function loadMonitorHealth() {
 }
 
 // 汇总各分类的异常明细（口径与后端 health 判定一致），供点击角标气泡展示
-function buildIssueDetails(d) {
+function buildIssueDetails(d, commTypeNames) {
   const out = {};
   function add(key, item) { (out[key] = out[key] || []).push(item); }
   const types = d.types || {};
   const CAT_KEY = { device: 'device', environment: 'environment', attribute: 'attribute' };
+  const commSet = commTypeNames || new Set();
 
   // 设备类 / 传感器类 / 属性提取：仅 status = unavailable 计入异常
   (d.entities || []).forEach(e => {
-    const key = CAT_KEY[e.category];
+    let key = CAT_KEY[e.category];
+    if (e.category === 'attribute' && commSet.has(String(e.attr_type || ''))) key = 'comm';
     if (!key || e.status !== 'unavailable') return;
     add(key, {
       title: e.entity_id,
@@ -10636,6 +10913,7 @@ const ATTR_CONFIG_API = '/api/ha_data_store/attr_config';
 const ATTR_ENTITY_CONFIG_API = '/api/ha_data_store/config';
 let attrEntityState = null;
 let attrCurrentMode = '';
+let attrFormContext = 'attr';   // attr / comm：同一个新建表单在两个 tab 间搬动
 
 // ==============================
 //  近期使用设备：窗口天数 / 排除项
@@ -10944,6 +11222,38 @@ async function saveInfoCenterSettings() {
   }
 }
 
+function _moveAttrCreateForm(context) {
+  const form = document.getElementById('attrCreateForm');
+  if (!form) return;
+  const host = context === 'comm'
+    ? document.getElementById('commCreateHost')
+    : document.getElementById('sub-attr');
+  if (host && form.parentNode !== host) host.appendChild(form);
+  attrFormContext = context === 'comm' ? 'comm' : 'attr';
+  const title = document.getElementById('attrCreateTitle');
+  if (title) {
+    title.textContent = attrFormContext === 'comm' ? '添加通讯数据采集' : '添加属性提取配置';
+  }
+  document.querySelectorAll('input[name="attrMode"]').forEach(el => {
+    const label = el.closest ? el.closest('label') : null;
+    const isComm = el.value === 'comm';
+    if (label) {
+      if (attrFormContext === 'comm') label.style.display = isComm ? '' : 'none';
+      else label.style.display = isComm ? 'none' : '';
+    }
+  });
+  const commHint = document.getElementById('attrCommModeHint');
+  if (commHint) commHint.style.display = attrFormContext === 'comm' ? '' : 'none';
+  if (attrEntityState) {
+    const want = attrFormContext === 'comm' ? 'comm' : 'list';
+    const radio = document.querySelector('input[name="attrMode"][value="' + want + '"]');
+    if (radio && !radio.checked) {
+      radio.checked = true;
+      try { onAttrModeChange(); } catch (e) { /* ignore */ }
+    }
+  }
+}
+
 function switchSubTab(name) {
   document.querySelectorAll('.sub-tab-btn').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.sub-panel').forEach(p => p.classList.remove('active'));
@@ -10955,6 +11265,8 @@ function switchSubTab(name) {
   if (name === 'device' && !manageLoaded) { loadEntities(); }
   if (name === 'env' && !manageLoaded) { loadEntities(); }
   if (name === 'attr') { loadAttrTypes(); }
+  if (name === 'comm') { loadCommData(); }
+  _moveAttrCreateForm(name === 'comm' ? 'comm' : 'attr');
   if (name === 'xiaoai') { loadXiaoaiConfigs(); }
   if (name === 'media') { loadMediaPlaylists(); }
   if (name === 'printer') { loadPrinterConfigs(); }
@@ -11447,9 +11759,12 @@ async function loadAttrTypes() {
     const resp = await fetch(ATTR_TYPES_API);
     const json = await resp.json();
     if (!json.success) { listDiv.innerHTML = '<div class="empty">加载失败: ' + escHtml(json.error) + '</div>'; return; }
-    const types = json.data || [];
+    const allTypes = json.data || [];
+    const types = allTypes.filter(t => String(t.mode || '') !== 'comm');
+    setSubTabBadge('attr', types.length);
+    setSubTabBadge('comm', allTypes.length - types.length);
     if (types.length === 0) {
-      listDiv.innerHTML = '<div class="empty">暂无属性提取配置，请使用下方表单添加</div>';
+      listDiv.innerHTML = '<div class="empty">暂无属性提取配置（通讯类型已移到「📞 通讯数据」）</div>';
       return;
     }
 
@@ -11508,6 +11823,267 @@ async function loadAttrTypes() {
     listDiv.innerHTML = html;
     loadAttrSwitchState();
   } catch(e) { listDiv.innerHTML = '<div class="empty">请求失败: ' + e + '</div>'; }
+}
+
+// ==============================
+//  通讯数据（按类型展示实体 + POST 数据源）
+// ==============================
+let commTypesCache = [];
+let commTokensCache = [];
+
+let commExpandedType = '';
+let commTokenFormOpenType = '';
+
+async function loadCommData() {
+  const box = document.getElementById('commTypesList');
+  if (!box) return;
+  box.innerHTML = '<div class="loading">加载中...</div>';
+  let types = [];
+  let tokens = [];
+  try {
+    const [tr, kr] = await Promise.all([
+      fetch(ATTR_TYPES_API),
+      fetch('/api/ha_data_store/comm/tokens'),
+    ]);
+    const tj = await tr.json();
+    const kj = await kr.json();
+    types = (tj && tj.success ? (tj.data || []) : [])
+      .filter(t => String(t.mode || '') === 'comm');
+    tokens = (kj && kj.success ? (kj.tokens || []) : []);
+  } catch (e) {
+    box.innerHTML = '<div class="empty">加载失败: ' + escHtml(String(e)) + '</div>';
+    return;
+  }
+  commTypesCache = types;
+  commTokensCache = tokens;
+  setSubTabBadge('comm', commTypesCache.length);
+  renderCommTypes();
+}
+
+function loadCommTypes() { return loadCommData(); }
+function loadCommTokens() { return loadCommData(); }
+
+function commToggleSources(typeName) {
+  commExpandedType = (commExpandedType === typeName) ? '' : typeName;
+  renderCommTypes();
+}
+
+function commRowClick(ev, typeName) {
+  const t = ev && ev.target;
+  // 行内按钮/链接/输入控件不触发展开，交给它们自己的 onclick
+  if (t && t.closest && t.closest('button, a, input, select, textarea, label')) return;
+  commToggleSources(typeName);
+}
+
+function renderCommTypes() {
+  const box = document.getElementById('commTypesList');
+  if (!box) return;
+  if (!commTypesCache.length) {
+    box.innerHTML = '<div class="empty">暂无通讯采集；点「＋ 新增采集」创建实体采集类型。</div>';
+    return;
+  }
+  let h = '<div class="table-wrap"><table class="auto-fit comm-table"><thead><tr>'
+    + '<th>类型</th><th>最后更新</th><th>数据源</th>'
+    + '<th class="comm-ops-head">操作</th>'
+    + '</tr></thead><tbody>';
+  commTypesCache.forEach(t => {
+    const name = String(t.type_name || '');
+    const eids = t.entity_ids || [];
+    const tokens = commTokensCache.filter(x => String(x.type_name || '') === name);
+    const expanded = commExpandedType === name;
+    h += '<tr data-comm-type="' + escAttr(name) + '" style="cursor:pointer" '
+      + 'onclick="commRowClick(event, \'' + escAttr(name) + '\')">'
+      + '<td><strong>' + escHtml(name) + '</strong></td>'
+      + '<td style="font-size:12px;color:var(--text2)">' + escHtml(fmtTime(t.last_trigger_time || t.last_data_time) || '-') + '</td>'
+      + '<td><button class="btn-accent" style="font-size:11px;padding:2px 8px" '
+      + 'title="展开后显示：实体采集 + POST 上报" '
+      + 'onclick="commToggleSources(\'' + escAttr(name) + '\')">'
+      + '实体 ' + eids.length + ' · POST ' + tokens.length + (expanded ? ' ▲' : ' ▼')
+      + '</button>'
+      + '<div class="comm-detail-hint" style="margin-top:3px;white-space:normal">'
+      + (expanded ? '点击收起数据源' : '点击展开查看多个数据源')
+      + '</div></td>'
+      + '<td class="comm-ops-cell"><div class="comm-ops">'
+      + '<button class="comm-op comm-op-trigger" onclick="manualTriggerAttrById(\'' + escAttr(name) + '\', this)">⚡ 触发</button>'
+      + '<button class="comm-op comm-op-edit" onclick="openAttrEditModal(\'' + escAttr(name) + '\')">✏️ 修改</button>'
+      + '<button class="comm-op comm-op-del" onclick="deleteAttrType(\'' + escAttr(name) + '\')">删除</button>'
+      + '</div></td></tr>';
+    if (expanded) {
+      h += '<tr class="comm-detail-row"><td colspan="4" class="comm-detail-cell">'
+        + '<div class="comm-src-stack">'
+        + '<div class="comm-src-card">'
+        + '<div class="comm-src-title">实体采集 <span class="comm-detail-hint">'
+        + eids.length + ' 个</span>'
+        + '<button class="btn-accent" style="font-size:11px;padding:2px 8px;margin-left:auto" '
+        + 'onclick="openAttrEditModal(\'' + escAttr(name) + '\')">编辑实体 / 字段映射</button>'
+        + '</div>'
+        + '<div style="font-size:12px;line-height:1.9">'
+        + (eids.length
+            ? eids.map(e => '<code style="font-size:11px">' + escHtml(e) + '</code>').join(' ')
+            : '<span class="hint">暂无实体</span>')
+        + '</div>'
+        + '</div>'
+        + '<div class="comm-src-card">'
+        + '<div class="comm-src-title">POST 上报 <span class="comm-detail-hint">'
+        + tokens.length + ' 个</span>'
+        + '<button class="btn-green" style="font-size:11px;padding:2px 8px;margin-left:auto" '
+        + 'onclick="commOpenTokenForm(\'' + escAttr(name) + '\')">'
+        + (commTokenFormOpenType === name ? '✕ 取消' : '＋ 新建 POST') + '</button>'
+        + '</div>'
+        + '<div>';
+      if (!tokens.length) {
+        h += '<span class="hint">暂无 POST token</span>';
+      } else {
+        tokens.forEach(x => {
+          const id = Number(x.id);
+          const token = String(x.token || '');
+          const url = commIngestUrl(token);
+          h += '<div class="comm-token-row">'
+            + '<div class="comm-token-meta">'
+            + '<b>' + escHtml(x.person_key || '') + '</b>'
+            + '<span class="hint">' + escHtml(x.my_number || '-') + '</span>'
+            + '<code style="font-size:11px" title="' + escAttr(token) + '">' + escHtml(token.substring(0, 10)) + '…</code>'
+            + '<span class="hint">' + escHtml(x.last_post_at || '未上报') + '</span>'
+            + '<span class="badge ' + (x.enabled ? 'badge-online' : 'badge-offline') + '">' + (x.enabled ? '启用' : '停用') + '</span>'
+            + '</div>'
+            + '<div class="comm-token-actions">'
+            + '<button class="btn-accent" style="font-size:11px;padding:2px 8px" onclick="commCopy(\'' + escAttr(url) + '\')">复制地址</button>'
+            + '<button class="btn-accent" style="font-size:11px;padding:2px 8px" onclick="commCopy(\'' + escAttr(token) + '\')">复制 token</button>'
+            + '<button class="btn-accent" style="font-size:11px;padding:2px 8px" onclick="commRotateToken(' + id + ')">重置</button>'
+            + '<button class="btn-accent" style="font-size:11px;padding:2px 8px" onclick="commToggleToken(' + id + ',' + (x.enabled ? 'false' : 'true') + ')">' + (x.enabled ? '停用' : '启用') + '</button>'
+            + '<button class="btn-del" style="font-size:11px;padding:2px 8px" onclick="commDeleteToken(' + id + ')">删除</button>'
+            + '</div></div>';
+        });
+      }
+      h += '</div>';
+      if (commTokenFormOpenType === name) {
+        h += '<div class="comm-token-form">'
+          + '<div class="comm-token-form-head">'
+          + '<span>新建 POST 数据源</span>'
+          + '<span class="comm-detail-hint">写入 <code>attr_' + escHtml(name) + '</code>（固定）</span>'
+          + '</div>'
+          + '<div class="comm-token-form-grid">'
+          + '<label>归属人 person_key<input id="commTokenPerson" value="pobaby"></label>'
+          + '<label>本机号码（可选）<input id="commTokenMyNumber" placeholder="133..."></label>'
+          + '<label>名称<input id="commTokenName" placeholder="通讯 POST 上报"></label>'
+          + '</div>'
+          + '<div class="comm-token-form-target">token 只写入当前类型的表 <code>attr_' + escHtml(name) + '</code>，不可更改。</div>'
+          + '<div class="comm-token-form-actions">'
+          + '<button class="btn-green" onclick="commCreateToken(\'' + escAttr(name) + '\')">创建 POST</button>'
+          + '<button class="btn-accent" onclick="commCloseTokenForm()">取消</button>'
+          + '</div>'
+          + '</div>';
+      }
+      h += '</div></div></td></tr>';
+    }
+  });
+  h += '</tbody></table></div>';
+  box.innerHTML = h;
+}
+
+function commOpenCreateForm() {
+  _moveAttrCreateForm('comm');
+  if (typeof cancelAttrConfig === 'function') cancelAttrConfig();
+  const host = document.getElementById('commCreateHost');
+  if (host) host.style.display = '';
+  const form = document.getElementById('attrCreateForm');
+  if (form && form.scrollIntoView) {
+    try { form.scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (e) { /* ignore */ }
+  }
+}
+
+function commOpenTokenForm(typeName) {
+  if (commTokenFormOpenType === typeName) { commCloseTokenForm(); return; }
+  commTokenFormOpenType = typeName;
+  commExpandedType = typeName;
+  renderCommTypes();
+}
+
+function commCloseTokenForm() {
+  if (!commTokenFormOpenType) return;
+  commTokenFormOpenType = '';
+  renderCommTypes();
+}
+
+function commIngestUrl(token) {
+  const key = (typeof getPageKey === 'function') ? (getPageKey() || '') : '';
+  return location.origin + '/api/ha_data_store/comm/ingest/' + encodeURIComponent(token)
+    + (key ? '?key=' + encodeURIComponent(key) : '');
+}
+
+function commCopy(text) {
+  const value = String(text || '');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(value).then(
+      () => showToast('已复制', true),
+      () => showToast('复制失败', false)
+    );
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = value;
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); showToast('已复制', true); }
+  catch (e) { showToast('复制失败', false); }
+  ta.remove();
+}
+
+async function commCreateToken(boundType) {
+  const person = String((document.getElementById('commTokenPerson') || {}).value || '').trim() || 'pobaby';
+  const typeName = String(boundType || '').trim();
+  const myNumber = String((document.getElementById('commTokenMyNumber') || {}).value || '').trim();
+  const name = String((document.getElementById('commTokenName') || {}).value || '').trim();
+  if (!typeName || !commTypesCache.some(t => String(t.type_name || '') === typeName)) {
+    showToast('目标表无效，请重新打开该类型的 POST 新建', false);
+    return;
+  }
+  try {
+    const resp = await fetch('/api/ha_data_store/comm/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'create', person_key: person, type_name: typeName, my_number: myNumber, name: name }),
+    });
+    const json = await resp.json();
+    if (!json.success) { showToast(json.error || '创建失败', false); return; }
+    showToast('POST 数据源已创建', true);
+    commTokenFormOpenType = '';
+    commExpandedType = typeName;
+    await loadCommData();
+  } catch (e) {
+    showToast('创建失败：' + e, false);
+  }
+}
+
+async function commRotateToken(id) {
+  if (!confirm('重置这个 token？旧地址会立即失效。')) return;
+  await commTokenAction('rotate', id, {});
+}
+
+async function commToggleToken(id, enabled) {
+  await commTokenAction('toggle', id, { enabled: !!enabled });
+}
+
+async function commDeleteToken(id) {
+  if (!confirm('删除这个 POST token？')) return;
+  await commTokenAction('delete', id, {});
+}
+
+async function commTokenAction(action, id, extra) {
+  try {
+    const body = Object.assign({ action: action, id: id }, extra || {});
+    const resp = await fetch('/api/ha_data_store/comm/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const json = await resp.json();
+    if (!json.success) { showToast(json.error || '操作失败', false); return; }
+    showToast('已更新', true);
+    await loadCommData();
+  } catch (e) {
+    showToast('操作失败：' + e, false);
+  }
 }
 
 // 属性提取总开关：停用只跳过自动采集（定时/事件），手动触发仍可用
@@ -12425,6 +13001,10 @@ async function openAttrEditModal(typeName) {
   const body = document.getElementById('attrEditBody');
   const status = document.getElementById('attrEditStatus');
   if (!overlay || !modal || !body) return;
+  // 弹窗原来放在「属性提取」面板里；从「通讯数据」打开时父面板 display:none，
+  // fixed 定位的子元素也跟着不可见。统一挂到 body，任何 tab 都能弹。
+  if (overlay.parentNode !== document.body) document.body.appendChild(overlay);
+  if (modal.parentNode !== document.body) document.body.appendChild(modal);
   const nameEl = document.getElementById('attrEditTypeName');
   if (nameEl) nameEl.textContent = typeName;
   if (status) { status.style.color = ''; status.textContent = ''; }
@@ -12433,13 +13013,14 @@ async function openAttrEditModal(typeName) {
   modal.style.display = 'flex';
 
   try {
-    const defs = await _aeFetchRows('attr_type_defs', [{ col: 'type_name', op: 'eq', val: typeName }]);
-    const defRow = (defs.rows || []).find(r => r.type_name === typeName);
-    if (!defRow) throw new Error('未找到类型定义「' + typeName + '」');
-    const ecs = await _aeFetchRows('entity_configs', [
-      { col: 'attr_type', op: 'eq', val: typeName },
-      { col: 'enabled', op: 'eq', val: '1' },
-    ]);
+    // attr_type_defs / entity_configs 属于内部表，不能走 db_viewer/data（会 403/空结果）；
+    // 这里用专用 detail 接口一次取回类型定义 + 启用中的实体配置。
+    const detailResp = await fetch(ATTR_TYPES_API + '?detail=1&type=' + encodeURIComponent(typeName));
+    const detail = await detailResp.json();
+    if (!detail.success) throw new Error(detail.error || '读取类型定义失败');
+    const defRow = detail.def || {};
+    if (!defRow.type_name) throw new Error('未找到类型定义「' + typeName + '」');
+    const ecs = { rows: detail.entities || [] };
 
     let cols = null;
     try {
@@ -12680,7 +13261,9 @@ function _aeRender() {
       + '<br>「对比最近条数」= 去重窗口（按唯一键回查最近 N 条判断已存在，命中则更新、未命中才插入）；'
       + '小数位数对数值列生效' + (isComm ? '，通讯模式建议不小于<b>单次同步的最大批量</b>（通常 ≥1000）' : '') + '。'
       + '<br><b>字段映射</b>点该行的「编辑」打开：面板里的<b>源字段候选会按该实体的采集节点刷新</b>，'
-      + '直接选该节点下的字段就行。多个实体写的是<b>同一张表</b>，各映射各自的源字段。'
+      + '直接选该节点下的字段就行。通讯模式的<b>归属人 person_key</b> 也在该面板设置，'
+      + '可填字段名或 <code>=pobaby</code> 固定值；留空由后端默认。'
+      + '多个实体写的是<b>同一张表</b>，各映射各自的源字段。'
       + '<br><b>实体 ID 可直接修改</b>（更换被采集的实体）：保存时会校验实体是否存在；'
       + '旧数据保留在原表中不迁移，新实体从下一轮采集开始写入。'
       + '<br>「🗑 删除」把该实体的<b>本类型采集配置</b>停用（软删，不影响其它类型），保存后生效。</div>';
@@ -13516,8 +14099,10 @@ async function loadEntityState() {
     document.getElementById('attrModeStep').style.display = 'block';
     document.getElementById('attrSaveStep').style.display = 'block';
 
-    // 默认选 list 模式
-    document.querySelector('input[name="attrMode"][value="list"]').checked = true;
+    // 默认选 list 模式；在「通讯数据」里打开新建表单时默认通讯模式
+    const defaultMode = attrFormContext === 'comm' ? 'comm' : 'list';
+    const defaultRadio = document.querySelector('input[name="attrMode"][value="' + defaultMode + '"]');
+    if (defaultRadio) defaultRadio.checked = true;
     onAttrModeChange();
   } catch(e) {
     document.getElementById('attrEntityMeta').textContent = '请求失败: ' + e;
@@ -13674,6 +14259,7 @@ function getNestedValue(obj, path) {
 // ---------- 通讯固定字段定义（与后端 const.py COMM_FIELDS 保持一致） ----------
 const COMM_FIELD_DEFS = [
   ['my_number',    '我方号码',   'TEXT'],
+  ['person_key',   '归属人',     'TEXT'],
   ['party_number', '对方号码',   'TEXT'],
   ['party_place',  '对方归属地', 'TEXT'],
   ['party_name',   '对方姓名',   'TEXT'],
@@ -13990,6 +14576,82 @@ function autoSuggestTypeName(entityId) {
   }
 }
 
+// 新建通讯配置时 person_key 是类型级映射；*_calls/_sms/_traffic 等实体会被内置预设整体覆盖，
+// 因此保存成功后把 person_key 再写进该实体的映射（复用现有 attr_entity_mapping 接口）。
+async function _applyPersonKeyToEntity(entityId, typeName, personSrc, arrayPath, keyField, compareLimit, decimalPlaces) {
+  if (!entityId || !typeName || !personSrc) return true;
+  try {
+    const qs = '?entity_id=' + encodeURIComponent(entityId) + '&attr_type=' + encodeURIComponent(typeName);
+    const r = await fetch(ATTR_ENTITY_MAPPING_API + qs);
+    const j = await r.json();
+    if (!j.success) return false;
+    let base = {};
+    if (j.field_mapping && Object.keys(j.field_mapping).length) {
+      base = Object.assign({}, j.field_mapping);
+    } else if (j.preset && j.preset.available && j.preset.field_mapping
+               && Object.keys(j.preset.field_mapping).length) {
+      base = Object.assign({}, j.preset.field_mapping);
+    } else {
+      base = Object.assign({}, j.type_field_mapping || {});
+    }
+    Object.keys(base).forEach(k => { if (base[k] === 'person_key') delete base[k]; });
+    base[personSrc] = 'person_key';
+    const resp = await fetch(ATTR_ENTITY_MAPPING_API, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        entity_id: entityId,
+        attr_type: typeName,
+        field_mapping: base,
+        array_path: arrayPath,
+        key_field: keyField,
+        compare_limit: compareLimit,
+        decimal_places: decimalPlaces,
+        autofill: 1,
+      }),
+    });
+    const out = await resp.json();
+    return !!out.success;
+  } catch (e) {
+    return false;
+  }
+}
+
+// ---------- 取消新建配置：清空并回到步骤 1 ----------
+function cancelAttrConfig() {
+  attrEntityState = null;
+  attrCurrentMode = '';
+  const ids = [
+    'attrTreeStep', 'attrModeStep', 'attrListConfig', 'attrFieldsConfig',
+    'attrExtraFieldsStep', 'attrJsonNodesStep', 'attrSaveStep',
+  ];
+  ids.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = 'none';
+  });
+  const setVal = (id, value) => {
+    const el = document.getElementById(id);
+    if (el) el.value = value;
+  };
+  setVal('attrEntityId', '');
+  setVal('attrTypeName', '');
+  setVal('attrRoom', '');
+  setVal('attrArrayPath', '');
+  setVal('attrKeyField', '');
+  setVal('attrCompareLimit', '30');
+  setVal('attrDecimalPlaces', '2');
+  setVal('attrFieldsDecimalPlaces', '2');
+  const tree = document.getElementById('attrTreeContent');
+  if (tree) tree.innerHTML = '';
+  const meta = document.getElementById('attrEntityMeta');
+  if (meta) meta.textContent = '';
+  ['attrFieldMappingBody', 'attrFieldsMappingBody', 'attrExtraFieldsBody',
+   'attrJsonNodesBody', 'attrCommMappingBody'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = '';
+  });
+}
+
 // ---------- 保存配置 ----------
 async function saveAttrConfig() {
   const entityId = document.getElementById('attrEntityId').value.trim();
@@ -14083,6 +14745,10 @@ async function saveAttrConfig() {
     });
   }
 
+  const personSrc = isCommMode
+    ? (Object.keys(fieldMapping).find(k => fieldMapping[k] === 'person_key') || '')
+    : '';
+
   const body = {
     type_name: typeName,
     mode: mode,
@@ -14108,8 +14774,15 @@ async function saveAttrConfig() {
     });
     const json = await resp.json();
     if (json.success) {
+      if (personSrc) {
+        const keyOk = await _applyPersonKeyToEntity(
+          entityId, typeName, personSrc, arrayPath, keyField, compareLimit, decimalPlaces
+        );
+        if (!keyOk) showToast('person_key 写入实体映射失败，请在「修改 → 该实体 → 字段映射」里补设', false);
+      }
       showToast('配置已保存: ' + json.message, true);
-      loadAttrTypes();
+      if (attrFormContext === 'comm') { commExpandedType = typeName; loadCommTypes(); }
+      else loadAttrTypes();
       loadEntities();
       // 清理表单
       document.getElementById('attrEntityId').value = '';
@@ -16879,12 +17552,12 @@ async function loadMediaPlaylists() {
       html += '<tr><td>' + p.id + '</td><td>' + escHtml(p.name) + '</td><td>' + (p.song_count || 0) +
         '</td><td>' + escHtml(p.created_at) +
         '</td><td>' + escHtml(p.updated_at) +
-        '</td><td>' +
-        '<button class="btn-blue" onclick="togglePlaylistSongs(' + p.id + ', this)">' + (expanded ? '🔼收起' : '下拉▼') + '</button> ' +
-        '<button class="btn-blue" onclick="refreshMediaMeta(' + p.id + ', this)">🔄刷新</button> ' +
-        '<button class="btn-blue" onclick="renameMediaPlaylist(' + p.id + ')">✏️重命名</button> ' +
+        '</td><td class="td-ops"><div class="ops-flex">' +
+        '<button class="btn-blue" onclick="togglePlaylistSongs(' + p.id + ', this)">' + (expanded ? '🔼收起' : '下拉▼') + '</button>' +
+        '<button class="btn-blue" onclick="refreshMediaMeta(' + p.id + ', this)">🔄刷新</button>' +
+        '<button class="btn-blue" onclick="renameMediaPlaylist(' + p.id + ')">✏️重命名</button>' +
         '<button class="btn-del" onclick="delMediaPlaylist(' + p.id + ')">🗑️删除</button>' +
-        '</td></tr>';
+        '</div></td></tr>';
     });
     html += '</tbody></table></div>';
     div.innerHTML = html;
@@ -21033,7 +21706,7 @@ function renderAutoList(items, total, page) {
   const size = 20, totalPages = Math.max(1, Math.ceil(total / size));
   const cnt = arr => (Array.isArray(arr) ? arr.length : 0);
   let html = `<div class="table-wrap"><table class="data-table">`;
-  html += `<tr><th style="width:44px">ID</th><th>名称</th><th style="width:130px">触发</th><th style="width:48px">条件</th><th style="width:48px">动作</th><th style="width:60px">启用</th><th style="width:140px">下次运行</th><th style="width:140px">上次运行</th><th style="width:80px">上次结果</th><th style="width:190px">操作</th></tr>`;
+  html += `<tr><th style="width:44px">ID</th><th>名称</th><th style="width:130px">触发</th><th style="width:48px">条件</th><th style="width:48px">动作</th><th style="width:60px">启用</th><th style="width:140px">下次运行</th><th style="width:140px">上次运行</th><th style="width:80px">上次结果</th><th style="width:230px">操作</th></tr>`;
   if (!items.length) html += `<tr><td colspan="10" style="text-align:center;color:var(--text2);padding:24px">暂无自动化，点击右上角「＋ 新增自动化」创建</td></tr>`;
   items.forEach(a => {
     html += `<tr>
@@ -21046,12 +21719,12 @@ function renderAutoList(items, total, page) {
       <td style="font-size:12px">${escHtml(a.next_run || '待计算')}</td>
       <td style="font-size:12px">${escHtml(a.last_run || '-')}</td>
       <td style="font-size:12px">${a.last_result ? escHtml(AUTO_STAT_MAP[a.last_result] || a.last_result) : '-'}</td>
-      <td>
+      <td class="td-ops"><div class="ops-flex">
         <button class="btn-filter" onclick="runAuto(${a.id}, false)">▶ 运行</button>
         <button class="btn-filter" onclick="runAuto(${a.id}, true)" title="跳过条件强制执行">⏩ 强制</button>
         <button class="btn-filter" onclick="openAutoModalById(${a.id})">✏️ 编辑</button>
         <button class="btn-filter" style="color:#f85149" onclick="deleteAuto(${a.id})">🗑 删除</button>
-      </td>
+      </div></td>
     </tr>`;
   });
   html += `</table></div>`;
@@ -23594,6 +24267,7 @@ function fpShowEditor(cfg) {
   idEl.disabled = !!cfg;
   document.getElementById('fpName').value = cfg ? (cfg.name || '') : '';
   document.getElementById('fpUser').value = cfg ? (cfg.user || '') : '';
+  document.getElementById('fpPersonKey').value = cfg ? (cfg.person_key || '') : '';
   document.getElementById('fpWatchDir').value = cfg ? (cfg.watch_dir || '') : '';
   document.getElementById('fpExts').value =
     cfg ? (cfg.watch_exts || '.csv,.txt,.log,.dat') : '.csv,.txt,.log,.dat';
@@ -23676,6 +24350,8 @@ async function fpLoadConfigs() {
         + (json.query_date || '-');
     }
     fpLoadUserStats();
+    fpLoadBackfillPersons();
+    fpLoadBackfillJobs();
   } catch (e) {
     if (wrap) wrap.innerHTML = '<div class="hint">加载失败：' + escHtml(String(e)) + '</div>';
   }
@@ -23722,6 +24398,7 @@ async function fpLoadUserStats() {
     if (wrap) wrap.innerHTML = html + '</tbody></table></div>';
     // 用户统计变了 → 配置列表的「无点数据」提示也要跟着更新
     if (fpConfigs.length) fpRenderList();
+    fpLoadBackfillPersons();
   } catch (e) {
     if (wrap) wrap.innerHTML = '<div class="hint">加载失败：' + escHtml(String(e)) + '</div>';
   }
@@ -23777,6 +24454,7 @@ async function fpSave() {
     id: document.getElementById('fpId').value.trim(),
     name: document.getElementById('fpName').value.trim(),
     user: document.getElementById('fpUser').value.trim(),
+    person_key: document.getElementById('fpPersonKey').value.trim(),
     watch_dir: document.getElementById('fpWatchDir').value.trim(),
     watch_exts: document.getElementById('fpExts').value.trim(),
     file_mode: document.getElementById('fpFileMode').value,
@@ -24000,45 +24678,185 @@ function _fpEl(id) {
   return document.getElementById(id);
 }
 
-async function fpBackfillCoords() {
+async function fpLoadBackfillPersons() {
+  const source = new Set();
+  const target = new Set();
+  (fpConfigs || []).forEach(c => {
+    const p = String((c && (c.person_key || c.user)) || '').trim();
+    if (p) { source.add(p); target.add(p); }
+  });
+  (fpUserStats || []).forEach(u => {
+    const p = String((u && (u.person_key || u.user)) || '').trim();
+    if (p) { source.add(p); target.add(p); }
+  });
+  try {
+    const r = await fetch('/api/ha_data_store/ph/users');
+    const j = await r.json();
+    ((j && j.users) || []).forEach(u => {
+      const p = String((u && u.person_key) || '').trim();
+      if (p) target.add(p);
+    });
+  } catch (e) { /* 健康用户拿不到不影响回填 */ }
+  const fill = (id, names) => {
+    const el = _fpEl(id);
+    if (!el) return;
+    const selected = new Set(Array.from(el.selectedOptions || []).map(o => o.value));
+    el.innerHTML = '';
+    Array.from(names).sort().forEach(name => {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name;
+      if (selected.has(name)) opt.selected = true;
+      el.appendChild(opt);
+    });
+  };
+  fill('fpBackfillSource', source);
+  fill('fpBackfillTargetPerson', target);
+  _fpRenderPersonPicker('fpBackfillSource', 'fpBackfillSourcePicker');
+  _fpRenderPersonPicker('fpBackfillTargetPerson', 'fpBackfillTargetPersonPicker');
+  fpBackfillModeChanged();
+}
+
+function _fpRenderPersonPicker(selectId, pickerId) {
+  const sel = _fpEl(selectId);
+  const box = _fpEl(pickerId);
+  if (!sel || !box) return;
+  const selected = new Set(Array.from(sel.selectedOptions || []).map(o => o.value));
+  const names = Array.from(sel.options || []).map(o => o.value);
+  if (!names.length) {
+    box.innerHTML = '<span class="fp-person-empty">暂无人员（不选=全部）</span>';
+    return;
+  }
+  let html = '';
+  names.forEach(name => {
+    const on = selected.has(name);
+    html += '<label class="fp-person-chip' + (on ? ' on' : '') + '">'
+      + '<input type="checkbox" value="' + escAttr(name) + '"' + (on ? ' checked' : '') + '> '
+      + escHtml(name) + '</label>';
+  });
+  html += '<button type="button" class="fp-person-all" '
+    + 'onclick="_fpPersonClear(\'' + escAttr(selectId) + '\',\'' + escAttr(pickerId) + '\')">全部</button>';
+  box.innerHTML = html;
+  box.querySelectorAll('input[type="checkbox"]').forEach(cb => {
+    cb.addEventListener('change', () => {
+      const opt = Array.from(sel.options).find(o => o.value === cb.value);
+      if (opt) opt.selected = cb.checked;
+      if (cb.parentElement) cb.parentElement.classList.toggle('on', cb.checked);
+    });
+  });
+}
+
+function _fpPersonClear(selectId, pickerId) {
+  const sel = _fpEl(selectId);
+  if (!sel) return;
+  Array.from(sel.options).forEach(o => { o.selected = false; });
+  _fpRenderPersonPicker(selectId, pickerId);
+}
+
+function _fpSelectedValues(id) {
+  const el = _fpEl(id);
+  if (!el) return [];
+  return Array.from(el.selectedOptions || []).map(o => o.value).filter(Boolean);
+}
+
+function fpBackfillModeChanged() {
+  const any = ((_fpEl('fpBackfillMatchMode') || {}).value || '') === 'any';
+  const cb = _fpEl('fpBackfillIncludeUnassigned');
+  if (!cb) return;
+  cb.disabled = !any;
+  if (!any) cb.checked = false;
+}
+
+function _fpDateStr(d) {
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+function fpBackfillQuickRange(preset) {
+  const end = new Date();
+  end.setHours(0, 0, 0, 0);
+  const start = new Date(end.getTime());
+  if (preset === '2d') start.setDate(start.getDate() - 1);
+  else if (preset === '7d') start.setDate(start.getDate() - 6);
+  else if (preset === '1m') start.setDate(start.getDate() - 29);
+  else if (preset === 'month') start.setFullYear(end.getFullYear(), end.getMonth(), 1);
+  else if (preset === 'year') start.setFullYear(end.getFullYear(), 0, 1);
+  const sEl = _fpEl('fpBackfillStart');
+  const eEl = _fpEl('fpBackfillEnd');
+  if (preset === 'clear') {
+    if (sEl) sEl.value = '';
+    if (eEl) eEl.value = '';
+    return;
+  }
+  if (sEl) sEl.value = _fpDateStr(start);
+  if (eEl) eEl.value = _fpDateStr(end);
+}
+
+async function fpBackfillCoords(preview) {
   const hint = _fpEl('fpBackfillHint');
-  const tEl = _fpEl('fpBackfillTarget');
   const mEl = _fpEl('fpBackfillMode');
   const sEl = _fpEl('fpBackfillStart');
   const eEl = _fpEl('fpBackfillEnd');
-  const wEl = _fpEl('fpBackfillWindow');
-  const target = tEl ? tEl.value : 'both';
   const mode = mEl ? mEl.value : 'missing';
   const start = sEl ? sEl.value : '';
   const end = eEl ? eEl.value : '';
-  let win = 300;
-  if (wEl) {
-    const n = parseInt(wEl.value, 10);
-    if (n > 0) win = n;
+  const win = 300;   // 时间窗口已废弃，保留接口默认值
+  const targetTypes = [];
+  if ((_fpEl('fpBackfillTypeComm') || {}).checked) targetTypes.push('comm');
+  if ((_fpEl('fpBackfillTypeBill') || {}).checked) targetTypes.push('bill');
+  if ((_fpEl('fpBackfillTypeHealth') || {}).checked) targetTypes.push('health');
+  if (!targetTypes.length) {
+    if (hint) hint.textContent = '请至少勾选一个目标类型';
+    return;
   }
-  if (hint) hint.textContent = '回填中…';
+  const sourcePersons = _fpSelectedValues('fpBackfillSource');
+  const targetPersons = _fpSelectedValues('fpBackfillTargetPerson');
+  const matchMode = (_fpEl('fpBackfillMatchMode') || {}).value || 'same_first';
+  const includeUnassigned = !!((_fpEl('fpBackfillIncludeUnassigned') || {}).checked);
+  const target = targetTypes.length === 3 ? 'all' : 'both';
+  if (!preview) {
+    const summary = [
+      '来源：' + (sourcePersons.length ? sourcePersons.join('、') : '全部足迹'),
+      '目标：' + targetTypes.join(' / '),
+      '目标人：' + (targetPersons.length ? targetPersons.join('、') : '全部'),
+      '匹配：' + matchMode,
+    ].join('；');
+    if (!confirm('确认执行回填？\n' + summary)) return;
+  }
+  if (hint) hint.textContent = preview ? '预览中…' : '回填中…';
   try {
     const resp = await fetch('/api/ha_data_store/footprint/backfill_coords', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ target: target, mode: mode, start: start, end: end, window: win }),
+      body: JSON.stringify({
+        target: target,
+        target_types: targetTypes,
+        mode: mode,
+        start: start,
+        end: end,
+        window: win,
+        source_persons: sourcePersons,
+        target_persons: targetPersons,
+        match_mode: matchMode,
+        include_unassigned: includeUnassigned,
+        preview: !!preview,
+      }),
     });
     const json = await resp.json();
     if (!json.success) {
-      if (hint) hint.textContent = '回填失败：' + (json.error ? json.error : resp.status);
+      if (hint) hint.textContent = '失败：' + (json.error ? json.error : resp.status);
       return;
     }
     const parts = [];
     const c = json.comm ? json.comm : null;
     const b = json.bill ? json.bill : null;
     if (c && c.scanned !== undefined) {
-      parts.push('通讯 ' + c.matched + '/' + c.scanned + ' 命中（' + c.days + ' 天）');
+      parts.push('通讯 ' + c.matched + '/' + c.scanned + ' 命中');
     }
     if (c && c.admin && c.admin.filled) {
       parts.push('通讯省市县 +' + c.admin.filled);
     }
     if (b && b.scanned !== undefined) {
-      parts.push('账单 ' + b.matched + '/' + b.scanned + ' 命中（' + b.days + ' 天）');
+      parts.push('账单 ' + b.matched + '/' + b.scanned + ' 命中');
     }
     if (b && b.admin && b.admin.filled) {
       parts.push('账单省市 +' + b.admin.filled);
@@ -24047,9 +24865,98 @@ async function fpBackfillCoords() {
     if (h && h.scanned !== undefined) {
       parts.push('健康 ' + h.matched + '/' + h.scanned + ' 命中');
     }
-    if (hint) hint.textContent = '✅ ' + parts.join(' · ');
+    if (json.job_id) parts.push('任务 #' + json.job_id);
+    if (hint) hint.textContent = (preview ? '预览：' : '✅ ') + parts.join(' · ');
+    if (!preview) fpLoadBackfillJobs();
   } catch (e) {
-    if (hint) hint.textContent = '回填失败：' + e;
+    if (hint) hint.textContent = '失败：' + e;
+  }
+}
+
+let fpBackfillJobsOpen = false;
+
+function fpToggleBackfillJobs() {
+  fpBackfillJobsOpen = !fpBackfillJobsOpen;
+  const box = _fpEl('fpBackfillJobs');
+  if (box) box.style.display = fpBackfillJobsOpen ? '' : 'none';
+  const arrow = _fpEl('fpBackfillJobsArrow');
+  if (arrow) arrow.textContent = fpBackfillJobsOpen ? '▲' : '▼';
+}
+
+async function fpLoadBackfillJobs() {
+  const box = _fpEl('fpBackfillJobs');
+  if (!box) return;
+  const setCount = (n) => {
+    const el = _fpEl('fpBackfillJobsCount');
+    if (el) el.textContent = String(n);
+    const arrow = _fpEl('fpBackfillJobsArrow');
+    if (arrow) arrow.textContent = fpBackfillJobsOpen ? '▲' : '▼';
+    box.style.display = fpBackfillJobsOpen ? '' : 'none';
+  };
+  try {
+    const resp = await fetch('/api/ha_data_store/footprint/backfill/jobs?limit=200');
+    const json = await resp.json();
+    if (!json.success) {
+      setCount(0);
+      box.innerHTML = '<div class="hint">任务加载失败：' + escHtml(json.error || '') + '</div>';
+      return;
+    }
+    const jobs = json.jobs || [];
+    setCount(jobs.length);
+    if (!jobs.length) {
+      box.innerHTML = '<div class="hint">暂无回填任务</div>';
+      return;
+    }
+    let h = '<div class="table-wrap"><table class="auto-fit"><thead><tr>'
+      + '<th>#</th><th>时间</th><th>来源</th><th>目标</th><th>模式</th><th>结果</th><th>状态</th><th>操作</th>'
+      + '</tr></thead><tbody>';
+    jobs.forEach(j => {
+      const src = Array.isArray(j.source_persons) && j.source_persons.length ? j.source_persons.join('、') : '全部';
+      const tgt = (Array.isArray(j.target_types) ? j.target_types : []).join('/')
+        + (Array.isArray(j.target_persons) && j.target_persons.length ? '：' + j.target_persons.join('、') : '：全部');
+      const cnt = j.counts_json || {};
+      const c = cnt.comm || {};
+      const b = cnt.bill || {};
+      const hh = cnt.health || {};
+      const result = '通讯 ' + (c.matched || 0) + ' · 账单 ' + (b.matched || 0)
+        + ' · 健康 ' + (hh.matched || 0);
+      const status = j.undone ? '已撤销' : (j.status || '');
+      h += '<tr><td>' + j.id + '</td><td style="font-size:12px">' + escHtml(j.created_at || '')
+        + '</td><td style="font-size:12px">' + escHtml(src)
+        + '</td><td style="font-size:12px">' + escHtml(tgt)
+        + '</td><td style="font-size:12px">' + escHtml(j.match_mode || '')
+        + '</td><td style="font-size:12px">' + escHtml(result)
+        + '</td><td style="font-size:12px">' + escHtml(status)
+        + '</td><td><button class="btn-del" style="font-size:11px;padding:2px 8px" '
+        + (j.undone ? 'disabled ' : '')
+        + 'onclick="fpUndoBackfill(' + j.id + ')">撤销</button></td></tr>';
+    });
+    h += '</tbody></table></div>';
+    box.innerHTML = h;
+  } catch (e) {
+    setCount(0);
+    box.innerHTML = '<div class="hint">任务加载失败：' + escHtml(String(e)) + '</div>';
+  }
+}
+
+async function fpUndoBackfill(jobId) {
+  if (!confirm('撤销回填任务 #' + jobId + '？只会恢复仍保持本次结果的字段，已被后续修改的会跳过。')) return;
+  const hint = _fpEl('fpBackfillHint');
+  try {
+    const resp = await fetch('/api/ha_data_store/footprint/backfill/undo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ job_id: jobId }),
+    });
+    const json = await resp.json();
+    if (!json.success) {
+      if (hint) hint.textContent = '撤销失败：' + (json.error || resp.status);
+      return;
+    }
+    if (hint) hint.textContent = '已撤销 #' + jobId + '：恢复 ' + json.restored + ' 行，冲突跳过 ' + json.conflicts + ' 行';
+    fpLoadBackfillJobs();
+  } catch (e) {
+    if (hint) hint.textContent = '撤销失败：' + e;
   }
 }
 

@@ -129,6 +129,8 @@ COMM_DEFAULT_TYPE_NAME = "comm_records"
 # （优先取数据表已存在者），仅在自动探测不符合预期（如同一库里有多张通讯表）时才需显式指定。
 COMM_TYPE_NAME_ENTITY_ID = "text.ha_data_store_comm_type_name"
 COMM_TYPE_NAME_DEFAULT = ""
+# 存量/旧导入数据的默认归属人（多用户导入时由调用方显式覆盖）
+DEFAULT_PERSON_KEY = "pobaby"
 
 # 固定通讯字段定义：(目标列名, 列类型, 中文标签, 是否必填)
 # 所有列在建表时全部创建，field_mapping 只决定采集时从源数据填充哪些列。
@@ -155,6 +157,10 @@ COMM_FIELDS: tuple[tuple[str, str, str, bool], ...] = (
     ("province",            "TEXT", "我的省",     False),
     ("city",                "TEXT", "我的市",     False),
     ("district",            "TEXT", "我的区县",   False),
+    # 归属人（person_key）：通讯记录的“人”；用于一生足迹按人回填，不依赖 my_number
+    ("person_key",          "TEXT", "归属人",     False),
+    # 外部唯一 ID：POST 上报幂等键（entity_id + external_id 唯一，空值不参与）
+    ("external_id",         "TEXT", "外部ID",     False),
 )
 
 # 通讯列名白名单（顺序即建表顺序）
@@ -172,6 +178,7 @@ COMM_REQUIRED_COLUMNS: tuple[str, ...] = tuple(f[0] for f in COMM_FIELDS if f[3]
 # 通讯表附加索引：(索引后缀, 列元组)
 COMM_INDEX_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("time",  ("time",)),
+    ("person_time", ("person_key", "time")),
     ("party", ("party_number", "time")),
     ("name",  ("party_name", "time")),
     ("place", ("location", "time")),
@@ -472,7 +479,7 @@ FOOTPRINT_DIRTY_MAX_DAYS = 60
 FOOTPRINT_MAX_FILES_PER_SCAN = 20
 
 # 系统版本号（与 manifest.json 同步）
-VERSION = "6.7.0"
+VERSION = "6.7.1"
 
 # ── 自动化执行引擎版本 ──
 # 独立于集成版本（VERSION）：引擎能力单独演进，集成版本跟整个仓库走。
