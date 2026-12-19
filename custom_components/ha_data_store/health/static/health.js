@@ -289,7 +289,7 @@
     const box = document.getElementById("phUserList");
     if (!box) return;
     let h = '<div class="table-wrap"><table><thead><tr>'
-      + '<th>姓名</th><th>标识</th><th>出生日期</th><th>性别</th><th>阶段</th><th>数据源</th><th>状态</th><th>最后上报</th><th>样本数</th><th>坐标</th><th style="width:240px">操作</th>'
+      + '<th>姓名</th><th>标识</th><th>出生日期</th><th>性别</th><th>阶段</th><th>数据源</th><th>状态</th><th>最后上报</th><th>样本数</th><th>坐标</th><th style="width:300px">操作</th>'
       + '</tr></thead><tbody>';
     state.users.forEach(u => {
       const genderText = u.gender === 'boy' ? '男' : u.gender === 'girl' ? '女' : '—';
@@ -307,6 +307,7 @@
         + `<td><div class="ph-actions">`
         + `<button class="btn-accent" style="font-size:12px;padding:3px 8px" onclick="HealthUI.editUser('${esc(u.person_key)}')">编辑</button>`
         + `<button class="btn-accent" style="font-size:12px;padding:3px 8px" onclick="HealthUI.showSources('${esc(u.person_key)}')">数据源</button>`
+        + `<button class="btn-accent" style="font-size:12px;padding:3px 8px" title="复制该用户的上报 token（不含地址前缀）" onclick="HealthUI.copyToken('${esc(u.token)}')">复制用户token</button>`
         + `<button class="btn-del" style="font-size:12px;padding:3px 8px;color:#e74c3c;border-color:#e74c3c;background:rgba(231,76,60,.10)" onclick="HealthUI.deleteUser('${esc(u.person_key)}')">删除</button>`
         + `</div></td></tr>`;
       // stats / geo 异步补
@@ -494,7 +495,7 @@
     td.innerHTML = `<div class="ph-inline-form">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
         <b style="font-size:13px">数据源：${esc(person)}</b>
-        <span class="hint" style="margin:0">实体变化：同值 24 小时内去重；间隔采集：每次轮询都记录（同值也记）。步数/距离/能量等累加类指标请把「取值」设为「差值（本次−上次）」，否则日汇总会重复累加</span>
+        <span class="hint" style="margin:0">实体变化：连续相同值只记一次（值变了才记录）；间隔采集：每次轮询都记录（同值也记）。步数/距离/能量等累加类指标请把「取值」设为「差值（本次−上次）」，否则日汇总会重复累加</span>
       </div>
       ${reportUrlHTML(user)}
       <div class="form-row" style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:6px;margin-bottom:8px">
@@ -683,6 +684,12 @@
 
   function copyUrl(token) {
     copy(postUrl(token));
+  }
+
+  // 只复制用户 token（不含地址前缀），方便自行拼接上报地址
+  function copyToken(token) {
+    if (!token) { toast("该用户没有可复制的 token", false); return; }
+    copy(String(token));
   }
 
   async function rotateToken(personKey) {
@@ -1357,7 +1364,7 @@
 
   window.HealthUI = {
     mount, onTypeChange, generateUrl,
-    saveUser, startCreate, resetForm, editUser, selectUser, copyUrl, rotateToken, deleteUser, testPost,
+    saveUser, startCreate, resetForm, editUser, selectUser, copyUrl, copyToken, rotateToken, deleteUser, testPost,
     saveNewUser, cancelNewUser,
     editMetric, startMetricCreate, closeMetricForm, addRefRow, saveMetric, saveMetricRefs, deleteMetric,
     rebuildStatus, maintainAges, showSources, onSourceModeChange, saveSource, deleteSource, editSource, cancelSourceEdit,
