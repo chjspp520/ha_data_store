@@ -2,7 +2,7 @@ import logging
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
-from .bridge_entities import get_bridge_entities_for_platform, get_bridge_device_info
+from .features.bridge.bridge_entities import get_bridge_entities_for_platform, get_bridge_device_info
 _LOGGER = logging.getLogger(__name__)
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -11,7 +11,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     # 实体编组：类型选「ac」的编组投影成 climate.hds_eg_<id 后缀>（域只看 kind），
     # 其余类型按各自域投影。
     try:
-        from .entity_group_entities import async_setup_entity_group_climates
+        from .features.entity_group.entity_group_entities import async_setup_entity_group_climates
         await async_setup_entity_group_climates(hass, async_add_entities)
     except Exception as e:  # noqa: BLE001
         _LOGGER.exception("[entity_group] 编组 climate 初始化失败: %s", e)

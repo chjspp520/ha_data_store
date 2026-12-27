@@ -23,10 +23,12 @@ from .const import (DOMAIN, TABLE_ENTITY_CONFIGS, TABLE_EXPORT_CONFIGS,
     COMM_TYPE_NAME_ENTITY_ID, MANAGER_PATH,
     NOTIFICATION_SENSOR_ID, NOTIFICATION_TODAY_LATEST_MAX,
     INFO_CENTER_SENSOR_ID)
-from .bridge_entities import get_bridge_entities_for_platform, get_bridge_device_info
-from .daily_summary import build_daily_summary_sync
-from .recent_devices import compute_device_last_used_sync, get_window_days
-from .system_resources import (CpuUsageSensor, DiskUsageSensor,
+from .core.security.errors import safe_error_message as _safe_error
+from .core.security.db import connect_query_only as _connect_ro
+from .features.bridge.bridge_entities import get_bridge_entities_for_platform, get_bridge_device_info
+from .features.daily_summary.daily_summary import build_daily_summary_sync
+from .features.recent_devices.recent_devices import compute_device_last_used_sync, get_window_days
+from .features.system_resources.system_resources import (CpuUsageSensor, DiskUsageSensor,
     MemoryUsageSensor, async_collect_system_info)
 
 _LOGGER = logging.getLogger(__name__)
@@ -102,7 +104,7 @@ class TodayInHistorySensor(SensorEntity):
 
     def _read_window(self) -> tuple[str, int] | None:
         """读取设置实体的时间范围；缺失/非法/留空一律返回 None（= 全部数据）。"""
-        from .onthisday import parse_window_setting  # 延迟导入，避免模块互相导入
+        from .features.onthisday.onthisday import parse_window_setting  # 延迟导入，避免模块互相导入
 
         state = self._hass.states.get(TODAY_IN_HISTORY_RANGE_ENTITY_ID)
         raw = getattr(state, "state", "") if state else ""
@@ -110,12 +112,12 @@ class TodayInHistorySensor(SensorEntity):
 
     def _read_comm_type_name(self) -> str:
         """读取通讯数据表类型名设置（与通讯 / 历史今日 API 共用同一实现，避免口径不一致）。"""
-        from .comm import read_comm_type_name_setting  # 延迟导入，避免模块互相导入
+        from .features.comm.comm import read_comm_type_name_setting  # 延迟导入，避免模块互相导入
 
         return read_comm_type_name_setting(self._hass)
 
     def _load_data(self, parsed: tuple[str, int] | None, comm_type_name: str = ""):
-        from .onthisday import describe_window_setting, run_onthisday_query
+        from .features.onthisday.onthisday import describe_window_setting, run_onthisday_query
 
         db_path = self._hass.data.get(DOMAIN, {}).get("db_path")
         if not db_path:
@@ -157,9 +159,9 @@ class TodayInHistorySensor(SensorEntity):
             try:
                 result = run_onthisday_query(db_path, query)
             except Exception as exc:  # noqa: BLE001 - 某类无数据/表未建不影响其它两类
-                node["error"] = str(exc)
+                node["error"] = _safe_error(exc)
                 nodes[source] = node
-                warnings.append(f"{source}: {exc}")
+                warnings.append(f"{source}: {_safe_error(exc)}")
                 continue
             if not exclude_ids:
                 # 三个数据源读到的是同一份设置，取其一即可
@@ -229,7 +231,7 @@ class MonitoredEntitiesSensor(SensorEntity):
         db_path = self._hass.data.get(DOMAIN, {}).get("db_path")
         if not db_path: return {"total": 0}
         try:
-            conn = sqlite3.connect(db_path, timeout=30); conn.row_factory = sqlite3.Row
+            conn = _connect_ro(db_path, timeout=30); conn.row_factory = sqlite3.Row
             try:
                 rows = [dict(r) for r in conn.execute(f"SELECT * FROM {TABLE_ENTITY_CONFIGS} WHERE enabled = 1 ORDER BY category, entity_id").fetchall()]
                 exports = [dict(r) for r in conn.execute(f"SELECT * FROM {TABLE_EXPORT_CONFIGS} WHERE enabled = 1").fetchall()]
@@ -334,7 +336,7 @@ class UserActionsSensor(SensorEntity):
             return {"window_days": days, "total_actions": 0, "total_devices": 0,
                     "devices": [], "all": [], "total_all": 0}
         try:
-            conn = sqlite3.connect(db_path, timeout=30)
+            conn = _connect_ro(db_path, timeout=30)
             conn.row_factory = sqlite3.Row
             try:
                 cutoff = int(time.time() * 1000) - days * 24 * 3600 * 1000
@@ -506,7 +508,7 @@ class ReportedEntitiesHealthSensor(SensorEntity):
         if not db_path:
             return {"total": 0, "unknown": 0, "offline": 0, "entities": []}
         try:
-            conn = sqlite3.connect(db_path, timeout=30)
+            conn = _connect_ro(db_path, timeout=30)
             conn.row_factory = sqlite3.Row
             try:
                 rows = [dict(r) for r in conn.execute(
@@ -603,7 +605,7 @@ class DeviceEventsSensor(SensorEntity):
 
     async def async_refresh_now(self, now=None):
         try:
-            from .info_center import build_stats
+            from .features.info_center.info_center import build_stats
             db_path = self._hass.data.get(DOMAIN, {}).get("db_path")
             data = await self._hass.async_add_executor_job(build_stats, db_path)
             self._attr_native_value = int(data.get("today") or 0)
@@ -691,7 +693,7 @@ class NotificationSensor(SensorEntity):
         return out
 
     def _load_data(self):
-        from .notifications import build_sensor_stats
+        from .features.notifications.manager import build_sensor_stats
         db_path = self._hass.data.get(DOMAIN, {}).get("db_path")
         # 只装「今日」+ 软上限（统计仍按全量算，见 build_sensor_stats 的注释）
         return build_sensor_stats(db_path, NOTIFICATION_TODAY_LATEST_MAX)
@@ -1026,7 +1028,7 @@ class WholeHouseUsageSensor(SensorEntity):
         MAX(id) 走主键（O(1)）。
         """
         try:
-            conn = sqlite3.connect(db_path, timeout=30)
+            conn = _connect_ro(db_path, timeout=30)
             try:
                 row = conn.execute(
                     f"SELECT COUNT(*), MAX(id) FROM {TABLE_DEVICE_HISTORY}").fetchone()
@@ -1136,7 +1138,7 @@ class AllEntitiesSensor(SensorEntity):
         if not db_path:
             return None
         try:
-            conn = sqlite3.connect(db_path, timeout=30)
+            conn = _connect_ro(db_path, timeout=30)
             try:
                 row = conn.execute(
                     f"SELECT COUNT(*), MAX(last_report_time) FROM {TABLE_REPORT_ENTITIES}"
@@ -1154,7 +1156,7 @@ class AllEntitiesSensor(SensorEntity):
         if not db_path:
             return empty
         try:
-            conn = sqlite3.connect(db_path, timeout=30)
+            conn = _connect_ro(db_path, timeout=30)
             conn.row_factory = sqlite3.Row
             try:
                 rows = [dict(r) for r in conn.execute(
@@ -1404,7 +1406,7 @@ class TimerElvesSensor(SensorEntity):
         try:
             from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-            from .timer_elves_const import TIMER_SIGNAL_UPDATE_SENSOR
+            from .features.timer_elves.timer_elves_const import TIMER_SIGNAL_UPDATE_SENSOR
 
             self.async_on_remove(
                 async_dispatcher_connect(
@@ -1477,7 +1479,7 @@ class AutomationStatusSensor(SensorEntity):
         """
         tcfg = tcfg if isinstance(tcfg, dict) else {}
         if ttype == "condition":
-            from .automations import AutomationManager
+            from .features.automations.manager import AutomationManager
             return AutomationManager._describe_condition_trigger(
                 conds if isinstance(conds, list) else [], tree, tcfg
             )
@@ -1526,7 +1528,7 @@ class AutomationStatusSensor(SensorEntity):
         if not db_path:
             return empty
         try:
-            conn = sqlite3.connect(db_path, timeout=30)
+            conn = _connect_ro(db_path, timeout=30)
             conn.row_factory = sqlite3.Row
             try:
                 # 【v7.0.4.0】多读 conditions / condition_tree：条件触发的描述由它们生成
@@ -1735,7 +1737,7 @@ class DbViewerUrlSensor(SensorEntity):
         except Exception as e:
             _LOGGER.warning("[HDS] 读取数据库文件大小失败: %s", e)
         try:
-            conn = sqlite3.connect(db_path, timeout=30)
+            conn = _connect_ro(db_path, timeout=30)
             try:
                 tables = [r[0] for r in conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
@@ -1859,7 +1861,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     # 实体编组（挂在「编组设备」下）：
     #   sensor.ha_data_store_entity_groups  目录 sensor，属性即全量快照
     #   sensor.ha_data_store_group_entities 所有编组实体，属性只留 icon/name
-    from .entity_group_entities import async_setup_entity_group_sensor
+    from .features.entity_group.entity_group_entities import async_setup_entity_group_sensor
     entity_group_sensor, group_entities_sensor = await async_setup_entity_group_sensor(hass)
     # 存引用，供按钮/服务触发按需刷新
     hass.data.setdefault(DOMAIN, {})["today_family_sensor"] = summary_sensor
@@ -2034,7 +2036,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
     # ── 一生足迹：每人一个里程传感器（独立模块，失败不影响其它传感器）──
     try:
-        from .footprint_entities import async_setup_footprint_sensors
+        from .features.footprint.footprint_entities import async_setup_footprint_sensors
         await async_setup_footprint_sensors(hass, entry, async_add_entities)
     except Exception as e:  # noqa: BLE001
         _LOGGER.warning("[footprint] 数据传感器初始化失败: %s", e)

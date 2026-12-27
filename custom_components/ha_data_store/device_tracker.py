@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+from .core.security.db import connect_query_only as _connect_ro
+
 import logging
 import sqlite3
 import time
@@ -24,7 +26,7 @@ from .const import (
     TABLE_FOOTPRINT_CONFIGS,
     TABLE_FOOTPRINT_POINTS,
 )
-from .footprint_entities import _force_entity_id, footprint_device_info
+from .features.footprint.footprint_entities import _force_entity_id, footprint_device_info
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,7 +35,7 @@ ACCURACY_OK_M = 100
 
 
 def _load_enabled_configs(db_path: str) -> list[dict]:
-    conn = sqlite3.connect(db_path, timeout=10)
+    conn = _connect_ro(db_path, timeout=10)
     conn.row_factory = sqlite3.Row
     try:
         return [dict(row) for row in conn.execute(
@@ -45,7 +47,7 @@ def _load_enabled_configs(db_path: str) -> list[dict]:
 
 def _latest_point(db_path: str, user: str) -> dict | None:
     """该 user 最新一个点（依赖索引 ix_fp_points_user_ts）。"""
-    conn = sqlite3.connect(db_path, timeout=10)
+    conn = _connect_ro(db_path, timeout=10)
     conn.row_factory = sqlite3.Row
     try:
         row = conn.execute(
@@ -61,7 +63,7 @@ def _latest_point(db_path: str, user: str) -> dict | None:
 
 
 def _count_points(db_path: str, user: str) -> int:
-    conn = sqlite3.connect(db_path, timeout=10)
+    conn = _connect_ro(db_path, timeout=10)
     try:
         return int(conn.execute(
             f"SELECT COUNT(*) FROM {TABLE_FOOTPRINT_POINTS} WHERE user = ?", (user,)

@@ -19,7 +19,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .bridge_entities import get_bridge_entities_for_platform, get_bridge_device_info
+from .features.bridge.bridge_entities import get_bridge_entities_for_platform, get_bridge_device_info
 from .const import (
     DOMAIN,
     RECENT_DAYS_ENTITY_ID,

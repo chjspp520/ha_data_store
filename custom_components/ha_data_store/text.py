@@ -43,7 +43,7 @@ from .const import (
     TODAY_IN_HISTORY_RANGE_DEFAULT,
     TODAY_IN_HISTORY_RANGE_ENTITY_ID,
 )
-from .onthisday import parse_window_setting
+from .features.onthisday.onthisday import parse_window_setting
 
 _LOGGER = logging.getLogger(__name__)
 

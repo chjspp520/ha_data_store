@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from datetime import datetime
 from typing import Any
@@ -24,7 +25,7 @@ from .const import (
     VALID_METRICS, DANGEROUS_KEYWORDS,
     DEFAULT_TIMEZONE,
 )
-from .logger import get_logger
+from .core.utils.logger import get_logger
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -746,6 +747,8 @@ class HaDataStoreOptionsFlow(OptionsFlow):
 
             if not route_path:
                 errors["route_path"] = "路由路径不能为空"
+            elif not re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", route_path):
+                errors["route_path"] = "路由路径仅支持字母/数字/下划线/中划线，最长 64 字"
             elif not sql_statement:
                 errors["sql_statement"] = "SQL 不能为空"
             else:
@@ -946,17 +949,23 @@ class HaDataStoreOptionsFlow(OptionsFlow):
             elif not access_token:
                 errors["access_token"] = "访问令牌不能为空"
             else:
-                remote_url = remote_url.rstrip("/")
-                db_path = self._db_path()
-                if not db_path:
-                    errors["base"] = "db_error"
+                from .core.api_base import _safe_outbound_url
+                ok_url, err_url = await self.hass.async_add_executor_job(
+                    _safe_outbound_url, remote_url, True)
+                if not ok_url:
+                    errors["remote_url"] = err_url
                 else:
-                    try:
-                        await self.hass.async_add_executor_job(
-                            _add_bridge_connection, db_path, remote_url, access_token, name, 1 if verify_ssl else 0,
-                        )
-                    except Exception:
+                    remote_url = remote_url.rstrip("/")
+                    db_path = self._db_path()
+                    if not db_path:
                         errors["base"] = "db_error"
+                    else:
+                        try:
+                            await self.hass.async_add_executor_job(
+                                _add_bridge_connection, db_path, remote_url, access_token, name, 1 if verify_ssl else 0,
+                            )
+                        except Exception:
+                            errors["base"] = "db_error"
             if not errors:
                 return await self.async_step_bridge_menu()
 

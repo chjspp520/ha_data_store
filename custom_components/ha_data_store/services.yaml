@@ -45,17 +45,31 @@ send_notification:
     level:
       name: 级别
       description: >-
-        影响通知卡片里的图标与颜色。内置 info / success / warning / error /
-        message / action；也可自定义（小写字母开头，字母数字下划线短横，≤24 字符）。
+        影响通知卡片里的图标与颜色。按类型定义选择：
+        info（信息）/ success（成功）/ warning（警告）/ error（错误）/
+        message（消息）/ action（操作）；也允许自定义（小写字母开头，≤24 字符）。
       example: "info"
       selector:
-        text:
+        select:
+          custom_value: true
+          options:
+            - "info"
+            - "success"
+            - "warning"
+            - "error"
+            - "message"
+            - "action"
     category:
       name: 分类
-      description: 通知卡片里的分类标签，默认「通知」。
-      example: "安防"
+      description: 通知卡片里的分类标签；按类型定义选择，默认「通知」。
+      example: "HDS安防"
       selector:
-        text:
+        select:
+          custom_value: true
+          options:
+            - "HDS安防"
+            - "系统"
+            - "通知"
     url:
       name: 点击打开页面
       description: 手机点击通知后打开的 HA 页面（相对路径）。

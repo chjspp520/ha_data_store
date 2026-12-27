@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+from .core.security.db import connect_query_only as _connect_ro
+
 import io
 import json
 import logging
@@ -21,7 +23,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, TABLE_FOOTPRINT_POINTS
-from .footprint_entities import _force_entity_id, footprint_device_info
+from .features.footprint.footprint_entities import _force_entity_id, footprint_device_info
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -68,7 +70,7 @@ def _day_points(db_path: str, day: str) -> list[tuple[float, float]]:
     """当天全部点（所有 user），按时间排序；超过 6000 点时均匀抽稀。"""
     if not db_path or not os.path.isfile(db_path):
         return []
-    conn = sqlite3.connect(db_path, timeout=10)
+    conn = _connect_ro(db_path, timeout=10)
     try:
         rows = conn.execute(
             f"SELECT lon, lat FROM {TABLE_FOOTPRINT_POINTS} WHERE date = ? ORDER BY ts, id",

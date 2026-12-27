@@ -14,6 +14,6 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    from .footprint_entities import async_setup_footprint_date
+    from .features.footprint.footprint_entities import async_setup_footprint_date
 
     await async_setup_footprint_date(hass, entry, async_add_entities)

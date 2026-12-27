@@ -400,11 +400,18 @@ NOTIFICATION_ATTACH_KINDS = ("image", "video", "audio", "file")
 # sensor.latest 里每条最多带几个附件（其余走单条 API，控属性体积）
 NOTIFICATION_ATTACH_ATTR_MAX = 2
 # 实体来源（camera/image）快照的落盘目录（相对 config 目录）
-NOTIFICATION_TMP_SUBDIR = ("www", "chj", "_notify_tmp")
+NOTIFICATION_TMP_SUBDIR = ("www", "pobaby_package", "_notify_tmp")
+# 旧版内置目录（启动自动迁移用，迁移完旧目录为空即删除）
+LEGACY_NOTIFICATION_TMP_SUBDIR = ("www", "chj", "_notify_tmp")
 # 附件代理接口禁止访问的路径（相对 config；防 .storage / 私钥 / 数据库本体外泄）
 NOTIFICATION_ASSET_DENY_DIRS = (".storage", ".cloud", "ssl")
 NOTIFICATION_ASSET_DENY_FILES = ("secrets.yaml", "configuration.yaml")
 NOTIFICATION_ASSET_DENY_SUFFIX = (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3")
+# 附件代理白名单：内置只允许集成自己生成的临时附件目录（替代纯黑名单）
+NOTIFICATION_ASSET_ALLOW_DIR = NOTIFICATION_TMP_SUBDIR
+# 管理员在「系统配置 → 通知中心」配置的可信任附件目录（每项 {"dir": ..., "exts": [...]}）
+NOTIFICATION_ASSET_DIRS_KEY = "notification_asset_dirs"
+MAX_NOTIFICATION_ASSET_DIRS = 20
 
 # ── 文件接收（file_inbox.py，v6.4.0）──
 #   · 其他应用通过 POST 提交文件，落盘不落库
@@ -479,7 +486,7 @@ FOOTPRINT_DIRTY_MAX_DAYS = 60
 FOOTPRINT_MAX_FILES_PER_SCAN = 20
 
 # 系统版本号（与 manifest.json 同步）
-VERSION = "6.7.1"
+VERSION = "7.0.0"
 
 # ── 自动化执行引擎版本 ──
 # 独立于集成版本（VERSION）：引擎能力单独演进，集成版本跟整个仓库走。

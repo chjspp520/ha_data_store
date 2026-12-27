@@ -2,7 +2,7 @@ import logging
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
-from .bridge_entities import get_bridge_entities_for_platform, get_bridge_device_info
+from .features.bridge.bridge_entities import get_bridge_entities_for_platform, get_bridge_device_info
 _LOGGER = logging.getLogger(__name__)
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -10,7 +10,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
     # 实体编组：窗帘编组（成员全是 cover / kind=curtain）投影成 cover 实体
     try:
-        from .entity_group_entities import async_setup_entity_group_covers
+        from .features.entity_group.entity_group_entities import async_setup_entity_group_covers
         await async_setup_entity_group_covers(hass, async_add_entities)
     except Exception as e:  # noqa: BLE001
         _LOGGER.exception("[entity_group] 编组 cover 初始化失败: %s", e)

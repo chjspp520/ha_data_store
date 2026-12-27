@@ -31,6 +31,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
+from .core.api_base import _safe_error
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -184,7 +185,7 @@ class DatabaseCompressButton(ButtonEntity):
             }
         except Exception as exc:
             _LOGGER.exception("[HDS] 数据库压缩执行失败")
-            return {"error": str(exc)}
+            return {"error": _safe_error(exc)}
 
     async def async_press(self) -> None:
         """点击执行数据库压缩。"""
@@ -278,7 +279,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     ]
     # 一生足迹设备下的「立即扫描」（独立设备，不挂在主设备上）
     try:
-        from .footprint_entities import footprint_device_info
+        from .features.footprint.footprint_entities import footprint_device_info
         entities.append(FootprintScanButton(hass, footprint_device_info(hass)))
     except Exception as exc:  # noqa: BLE001
         _LOGGER.warning("[footprint] 立即扫描按钮创建失败: %s", exc)

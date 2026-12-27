@@ -2,7 +2,7 @@ import logging
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
-from .bridge_entities import get_bridge_entities_for_platform, get_bridge_device_info
+from .features.bridge.bridge_entities import get_bridge_entities_for_platform, get_bridge_device_info
 _LOGGER = logging.getLogger(__name__)
 
 async def async_setup_entry(hass, entry, async_add_entities):

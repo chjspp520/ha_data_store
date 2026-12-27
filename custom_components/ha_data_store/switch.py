@@ -19,13 +19,15 @@ from .const import (
     PUSH_CONTROL_SWITCH_KEY,
     TABLE_API_SETTINGS,
 )
-from .bridge_entities import get_bridge_entities_for_platform, get_bridge_device_info
+from .core.security import settings_cache as _settings_cache
+from .features.bridge.bridge_entities import get_bridge_entities_for_platform, get_bridge_device_info
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class HaDataStoreMasterSwitch(SwitchEntity, RestoreEntity):
     _attr_has_entity_name = True
+    _INSTANCES: set = set()  # 供登录熔断运行时统一关闭对应实体
     def __init__(self, hass, device_info, key=None, translation_key=None):
         self._hass = hass
         self._key = key or getattr(self, '_key', 'unknown')
@@ -37,9 +39,160 @@ class HaDataStoreMasterSwitch(SwitchEntity, RestoreEntity):
     async def async_turn_on(self, **kwargs): self._attr_is_on = True; self._hass.data.setdefault(DOMAIN, {})[self._key] = True; self.async_write_ha_state()
     async def async_turn_off(self, **kwargs): self._attr_is_on = False; self._hass.data.setdefault(DOMAIN, {})[self._key] = False; self.async_write_ha_state()
     async def async_added_to_hass(self):
+        HaDataStoreMasterSwitch._INSTANCES.add(self)
         await super().async_added_to_hass(); last = await self.async_get_last_state()
         if last is not None: self._attr_is_on = last.state == "on"
+        # 登录熔断跨重启持久化：熔断期间强制关闭 3 个高危开关，不被 RestoreEntity 恢复
+        from .core.security.auth_code import get_lockdown, LOCKDOWN_SWITCHES
+        if self._key in LOCKDOWN_SWITCHES:
+            db_path = self._hass.data.get(DOMAIN, {}).get("db_path")
+            if db_path and get_lockdown(db_path).get("active"):
+                self._attr_is_on = False
         self._hass.data.setdefault(DOMAIN, {})[self._key] = self._attr_is_on
+
+    async def async_will_remove_from_hass(self):
+        HaDataStoreMasterSwitch._INSTANCES.discard(self)
+        await super().async_will_remove_from_hass()
+
+def _lockdown_inst(key: str):
+    for i in HaDataStoreMasterSwitch._INSTANCES:
+        if getattr(i, "_key", "") == key:
+            return i
+    return None
+
+
+async def async_enter_lockdown(hass, db_path: str, *, ip: str = "-",
+                               fails: int = 0, reason: str = "manual") -> dict:
+    """统一进入熔断：快照 3 个高危开关状态 → 关闭 → 撤销短期凭证 → 持久化 → 通知。"""
+    from .core.security.auth_code import (LOCKDOWN_SWITCHES, set_lockdown, get_lockdown,
+                            async_send_security_notification,
+                            clear_sec_unlocks, clear_code)
+    from .const import TABLE_API_KEYS
+    import sqlite3
+    # 已处于熔断时不重复进入：避免以「3 开关全 OFF」覆盖原始快照或清掉在途解锁验证码
+    if get_lockdown(db_path).get("active"):
+        return get_lockdown(db_path)
+    # 熔断后不得凭旧解锁令牌/验证码/页面会话 Key 继续操作；
+    # 保留已登录的 hds_auth 会话，以便管理员仍能进入管理页完成强认证解锁。
+    clear_sec_unlocks()
+    clear_code(db_path)
+
+    def _drop_page_keys() -> None:
+        conn = sqlite3.connect(db_path, timeout=30)
+        try:
+            conn.execute(f"DELETE FROM {TABLE_API_KEYS} WHERE name = '__db_viewer__'")
+            conn.commit()
+        finally:
+            conn.close()
+            _settings_cache.invalidate(db_path)
+
+    try:
+        await hass.async_add_executor_job(_drop_page_keys)
+    except Exception:  # noqa: BLE001
+        pass
+    prev = {}
+    for k in LOCKDOWN_SWITCHES:
+        inst = _lockdown_inst(k)
+        prev[k] = bool(inst._attr_is_on) if inst else bool(hass.data.get(DOMAIN, {}).get(k, False))
+    st = set_lockdown(db_path, ip, fails, prev_states=prev, reason=reason)
+    for k in LOCKDOWN_SWITCHES:
+        inst = _lockdown_inst(k)
+        if inst is not None:
+            try:
+                await inst.async_turn_off()
+            except Exception:  # noqa: BLE001
+                pass
+    ent = _lockdown_inst("security_lockdown_switch")
+    if ent is not None:
+        ent._attr_is_on = True
+        hass.data.setdefault(DOMAIN, {})["security_lockdown_switch"] = True
+        ent.async_write_ha_state()
+    who = "手动触发" if reason == "manual" else f"来源 {ip} 连续登录失败"
+    ok, err = await async_send_security_notification(
+        hass,
+        "⚠️ 登录失败触发安全熔断" if reason != "manual" else "⚠️ 已手动触发安全熔断",
+        f"{who}，已关闭前端执行SQL、数据库修改、实体网络控制",
+        detail=(f"熔断状态已持久化，重启不会自动解除；原开关状态已保存，解除时会自动恢复。"
+                f"恢复方式：在 HA「设备与服务」关闭「登录安全熔断」开关，"
+                f"或在管理页「🛡️ 安全设置」点解除。时间：{st['time']}"),
+        notify_type="security_lockdown", dedup_key="login_lockdown",
+    )
+    if not ok:
+        _LOGGER.warning("[auth] 熔断通知未发出: %s", err)
+    return st
+
+
+async def async_exit_lockdown(hass, db_path: str) -> None:
+    """统一解除熔断：清标记 + 按快照恢复开关 + 清登录失败计数。"""
+    from .core.security.auth_code import (LOCKDOWN_SWITCHES, get_lockdown, clear_lockdown,
+                            reset_login_fails)
+    st = get_lockdown(db_path)
+    prev = st.get("prev_states") or {}
+    clear_lockdown(db_path)
+    reset_login_fails()
+    for k in LOCKDOWN_SWITCHES:
+        inst = _lockdown_inst(k)
+        if inst is None:
+            continue
+        # db_sql_enabled 设计为每次启动强制关闭，解除熔断不按快照重新打开；
+        # 其余开关按快照恢复，无快照时保守保持关闭。
+        want = False if k == "db_sql_enabled" else bool(prev.get(k, False))
+        try:
+            if want:
+                await inst.async_turn_on()
+            else:
+                await inst.async_turn_off()
+        except Exception:  # noqa: BLE001
+            pass
+    ent = _lockdown_inst("security_lockdown_switch")
+    if ent is not None:
+        ent._attr_is_on = False
+        hass.data.setdefault(DOMAIN, {})["security_lockdown_switch"] = False
+        ent.async_write_ha_state()
+
+
+class HaDataStoreSecurityLockdownSwitch(HaDataStoreMasterSwitch):
+    """登录安全熔断实体开关：ON = 熔断中，OFF = 正常。
+
+    手动打开 = 一键熔断（快照并关闭 3 个高危开关）；
+    手动关闭 = 解除熔断并按快照恢复原开关状态。
+    本地 HA 实体不经过 HTTP 鉴权，是熔断后的万能恢复入口。
+    """
+
+    _key = "security_lockdown_switch"
+    _attr_name = "登录安全熔断"
+    _attr_suggested_object_id = "hds_security_lockdown"
+    _forced_entity_id = "switch.hds_security_lockdown"
+    _attr_icon = "mdi:lock-alert"
+
+    def __init__(self, hass, device_info, key=None, translation_key=None):
+        super().__init__(hass, device_info, key, translation_key)
+        self._attr_is_on = False
+
+    async def async_added_to_hass(self):
+        await HaDataStoreMasterSwitch.async_added_to_hass(self)
+        # 把已注册的拼音长名实体迁移到固定 ID（目标被占用时保留原样并告警）
+        from .features.footprint.footprint_entities import _force_entity_id
+        _force_entity_id(
+            self._hass, "switch", self.unique_id, self._forced_entity_id
+        )
+        from .core.security.auth_code import get_lockdown
+        db_path = self._hass.data.get(DOMAIN, {}).get("db_path")
+        if db_path and get_lockdown(db_path).get("active"):
+            self._attr_is_on = True
+            self._hass.data.setdefault(DOMAIN, {})[self._key] = True
+        self.async_write_ha_state()
+
+    async def async_turn_on(self, **kwargs):
+        db_path = self._hass.data.get(DOMAIN, {}).get("db_path")
+        if db_path:
+            await async_enter_lockdown(self._hass, db_path, reason="manual")
+
+    async def async_turn_off(self, **kwargs):
+        db_path = self._hass.data.get(DOMAIN, {}).get("db_path")
+        if db_path:
+            await async_exit_lockdown(self._hass, db_path)
+
 
 class HaDataStoreApiSwitch(HaDataStoreMasterSwitch):
     _key = "api_enabled"; _attr_translation_key = "api_access"
@@ -76,13 +229,13 @@ class HaDataStoreFootprintAutoScanSwitch(HaDataStoreMasterSwitch):
     def __init__(self, hass, device_info, key=None, translation_key=None):
         super().__init__(hass, device_info, key, translation_key)
         # 覆盖主设备 device_info → 挂到「一生足迹」设备下
-        from .footprint_entities import footprint_device_info
+        from .features.footprint.footprint_entities import footprint_device_info
         self._attr_device_info = footprint_device_info(hass)
         self._attr_is_on = True
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        from .footprint_entities import _force_entity_id
+        from .features.footprint.footprint_entities import _force_entity_id
         _force_entity_id(
             self._hass, "switch", self._attr_unique_id, self._forced_entity_id
         )
@@ -174,6 +327,7 @@ class HaDataStoreFileUploadSwitch(HaDataStoreMasterSwitch):
                 conn.commit()
             finally:
                 conn.close()
+            _settings_cache.invalidate(self._hass.data.get(DOMAIN, {}).get("db_path", ""))
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("[file_inbox] 开关状态落库失败（不影响本次操作）: %s", exc)
 
@@ -241,7 +395,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     # 实体编组：类型为 socket / mixed（混编）/ device 的编组投影成聚合 switch
     # （switch.hds_eg_<group_id 后缀>），实体统一挂在独立设备「编组设备」下。
     try:
-        from .entity_group_entities import async_setup_entity_group_switches
+        from .features.entity_group.entity_group_entities import async_setup_entity_group_switches
         await async_setup_entity_group_switches(hass, async_add_entities)
     except Exception as e:  # noqa: BLE001
         _LOGGER.exception("[entity_group] 编组 switch 初始化失败: %s", e)
@@ -252,6 +406,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         HaDataStoreDbEditSwitch(hass, device_info),
         HaDataStoreRemoteAccessSwitch(hass, device_info),
         HaDataStoreDbSQLSwitch(hass, device_info),
+        HaDataStoreSecurityLockdownSwitch(hass, device_info),
         HaDataStorePushControlSwitch(hass, device_info),
         HaDataStoreFileUploadSwitch(hass, device_info),
         HaDataStoreFootprintAutoScanSwitch(hass, device_info),
