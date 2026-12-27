@@ -10,7 +10,7 @@ ha_data_store 是一款 Home Assistant 自定义集成：**无需修改 `configu
 | **对外** | 完整 HTTP API（API Key 鉴权、安全沙箱下的自定义 SQL 路由）、**实体→网络（读数据 / 控制设备）**、实体→JSON 文件、文件源 / API 源 ↔ 实体映射 |
 | **交互** | 远程 HA 设备桥接（WebSocket）、虚拟设备、原生辅助元素自管实体化、轻量自动化引擎、**通知中心（HA 官方推送 + 历史）** |
 | **分析展示** | 内置数据库浏览器、可视化查询构造器、通用指标引擎、家庭洞察、今日家庭状态中文总结、系统健康监控传感器 |
-| **安全** | API 访问 / 数据库浏览 / 数据库修改 / 实体网络控制 等独立开关，控制类接口另有读写凭证分离、动作白名单、参数锁定与审计日志 |
+| **安全** | 声明式资源组权限矩阵 + 接口级 API Key 授权 + 登录二次认证与验证码 + 登录熔断；控制类接口另有读写凭证分离、动作白名单、参数锁定与审计日志（详见 [安全架构](#安全架构)） |
 
 ---
 
@@ -89,8 +89,8 @@ ha_data_store 是一款 Home Assistant 自定义集成：**无需修改 `configu
 | 🌐 **API源 → 实体** | 定时请求外部 HTTP API，将 JSON 响应解析并映射为 HA 实体 |
 | 📄 **实体 → JSON 文件** | 将 HA 实体状态实时导出为 JSON 文件，供外部系统消费 |
 | 🌐 **实体→网络（读 / 控制）** | 把实体映射成外部可直接调用的 HTTP 地址：**读地址**（`GET /push_data/{token}`，只读凭证）与**控制地址**（`POST /push_control/{token}`，独立写凭证；动作白名单 + 参数可锁定为固定值/限幅 + 限流 + 审计日志）；同一实体可挂多套配置，总闸为开关「实体网络控制」 |
-| 🔑 **API 密钥** | API Key 鉴权，支持多密钥，可独立开关 |
-| 🛡️ **安全控制** | 三个独立开关控制 API 访问、数据库浏览、数据库修改 |
+| 🔑 **API 密钥** | API Key 鉴权，支持多密钥、独立开关、独立接口范围（按组/按接口授权）与只读判定 |
+| 🛡️ **安全控制** | 8 个资源组声明式权限矩阵、可信 CIDR、登录二次认证、通知验证码、登录熔断与自建开关策略（详见 [安全架构](#安全架构)） |
 | 📈 **系统监控** | `sensor.ha_data_store_info` 实时展示 6 大类健康状态（设备/环境/属性/导出/文件源/API源） |
 | 📋 **内置数据库浏览器** | 管理页面直接浏览、编辑数据库，无需 SQL 工具；支持可视化「新建表」 |
 | 🧩 **查询构造器** | db_viewer 内可视化定义查询接口：选表 → 动态参数（字段/时间段/LIKE/多值 IN）→ 排序/上限 → 汇总(总条数/合计) → 试运行 → 发布；定义落库随库迁移 |
@@ -1001,7 +1001,8 @@ db_viewer：「API 工具 → **家庭洞察**」分组提供上面两个接口�
 - **恢复**：不在运行期覆盖库 —— 校验后排队，**重启 HA 时在数据库被打开之前原子替换**，
   替换前自动留一份「恢复前快照」；校验失败则取消恢复并保留现有库
 - **设置存放**：`api_settings` 表的 `backup_*` 键（不新增表，库损坏时模块仍可用）
-- 备份目录默认 `storage/ha_data_store_backups`，可改为 **NAS 挂载后的绝对路径**
+- 备份目录默认 `storage/ha_data_store_backups`，可点「📂 选择目录」逐级浏览点选，也可手工填入绝对路径（如 `/media/media/备份`）；**仅限 `addon_configs` / `addons` / `backup` / `config` / `media` / `share` 及其子目录**，另拒绝协议地址（`smb://` 等）和 `www` / `.storage` / `ssl` / `secrets.yaml` 等静态/敏感目录
+- 修改备份设置与排队恢复均需**管理密码 +（开启二次认证时）通知验证码**；备份文件含凭据，请妥善保管
 
 #### 20.1 备份目录与网络共享（SMB / NFS）
 
@@ -1540,7 +1541,7 @@ GET      /api/ha_data_store/onthisday/entities     # 候选实体列表（供页
 
 ### 22. 数据导入 / 导出（CSV · JSON）
 
-数据浏览页工具栏：**📥 导入数据**（把外部数据写进任意数据表）、**⬇️ 导出CSV**（导出当前表）。
+数据浏览页工具栏：**📥 导入数据**（把外部数据写进任意数据表）、**⬇️ 导出CSV ▾**（三档：仅导出表头 / 导出当前页（含排序与筛选）/ 导出全部内容（上限 20 万行））。
 
 #### 22.1 导入流程（5 步）
 
@@ -1570,7 +1571,8 @@ GET      /api/ha_data_store/onthisday/entities     # 候选实体列表（供页
 POST /api/ha_data_store/import/parse       解析数据源文本（列名 + 全部行 + 前 20 行预览）
 POST /api/ha_data_store/import             单批导入（支持 dry_run 试运行）
 GET  /api/ha_data_store/import/template?table=xxx    下载目标表空模板 CSV
-GET  /api/ha_data_store/export/csv?table=xxx         导出表数据为 CSV
+GET  /api/ha_data_store/export/csv?table=xxx&scope=header|page|all
+                                                  scope 默认 all；page 模式可带 page/page_size/order_by/order_dir/filter（与数据浏览同口径）；all 上限 20 万行
 ```
 
 **大文件处理**：解析只回传列名、总行数与前 20 行预览（**不回传全量数据**）；
@@ -2526,14 +2528,14 @@ POST /footprint/points ┘            │
 
 #### 28.3 配置（可多个）
 
-「系统配置 → 👣 一生足迹」新建，每个配置 = 一个人：
+「系统配置 → 👣 一生足迹」新建，每个配置 = 一个人。删除配置时**默认保留已采集的点位/日汇总**（确认弹窗会提示）；但会立即停止该配置的扫描与实体来源写入，并移除 `sensor.hds_<id>` / 定位实体：
 
 | 字段 | 说明 |
 |---|---|
 | `id` | 小写字母/数字/下划线，决定传感器 id `sensor.hds_<id>` |
 | `name` | 显示名（可中文） |
 | `user` | 点归属人；文件导入恒用此值，`POST` 可覆盖 |
-| `watch_dir` | 监控目录，只允许 **config 内相对路径**（如 `storage/ha_data_store_in_file/足迹`），支持一层子目录 |
+| `watch_dir` | 监控目录，只允许 **config 内相对路径**（如 `storage/ha_data_store_in_file/足迹`），支持一层子目录；界面可点「📂 选择」逐级浏览点选，自动换算为相对路径 |
 | `watch_exts` | 扩展名白名单，如 `.csv,.txt,.log,.dat` |
 | `file_mode` | `delete`（解析成功即删除，推荐）/ `keep`（原地保留）/ `move`（移到 `done/`） |
 | `enabled` | 停用后不再自动扫描 |
@@ -2734,7 +2736,7 @@ GET /api/ha_data_store/footprint/entities?q=phone
 
 #### 28.13 坐标回填（通讯 / 账单）
 
-用一生足迹的点回填另外两张表的坐标（`footprint_geo_fill.py`）。
+用一生足迹的点回填另外两张表的坐标（`footprint_geo_fill.py`）。每次回填的任务与「回填前的值」快照（撤销依据）**只保留最近 3 次**，更早的自动删除；保留的 3 次仍可点「撤销」。
 
 **定位算法**（阶梯 + 有条件插值，9 种情况）：
 
@@ -4190,26 +4192,90 @@ GET /api/ha_data_store/custom?q=SELECT...&key=xxx
 
 ## 安全架构
 
+> 本节对应当前版本（v6.6.6+ 安全加固版）。所有 HTTP 入口统一由 `_BaseDBView` 包装鉴权，
+> 权限策略集中在 `permissions.py`，验证码与登录安全集中在 `auth_code.py`。
+
+### 1. 凭证与访问入口
+
+| 凭证 | 用途 | 说明 |
+|---|---|---|
+| **API Key** | 所有 `/api/ha_data_store/*` 接口 | `?key=your_api_key` 或 `Authorization: Bearer your_api_key`；库内只存哈希 + 前 8 位前缀，可多枚、独立启用/禁用、独立受控开关、独立接口范围 |
+| **管理会话 cookie** | `db_viewer` 管理页与 `auth_allow_admin` 接口 | 随机会话 ID + 服务端指纹 + 过期；改密/重置后全部撤销；仍受远程访问 CIDR 与熔断门禁约束 |
+| **页面会话 Key（`__db_viewer__`）** | 管理页前端 fetch 自动附带 | 每次打开管理页现场生成一枚随机 Key（只存哈希，仅本次 HTML 注入），固定全量权限、不可在权限矩阵修改；旧 Key 在熔断/登出时删除 |
+| **各自 token** | `push_data/{token}`、`push_control/{token}`、`ph/ingest/{token}`、`billhub/ingest/{token}`、`footprint/points/{token}`、`comm/ingest/{token}` | 仅用于归属/读写凭证分离，**仍必须同时携带全局 API Key**；控制类另有动作白名单、参数锁定、限流与审计日志 |
+
 ```
-外部网络                    局域网
-    │                         │
-    │  query?key=xxx          │  db_viewer（管理页）
-    │  ✅ 允许               │  ⚠️ 同网段+密码
-    │                         │  （远程访问开关可放行跨网段）
-    │  db_viewer              │  密钥管理 → 需密码
-    │  ❌ 拒绝                │  修改密码 → 需旧密码
+外部网络                                  HA 局域网 / 可信 CIDR
+  │                                          │
+  │  API Key + 接口级授权                     │  db_viewer（管理页登录）
+  │  ✅ 数据查询/上报（api_enabled 开）        │  ⚠️ 同网段 + 管理密码
+  │  ⚠️ 管理/配置类受「允许远程访问」+CIDR 约束 │     （allow_remote_access 打开后放行跨网段）
+  │                                          │  密钥管理 / 权限矩阵 / 安全设置 → 管理密码 +（2FA 开时）验证码
 ```
 
-**API Key 鉴权方式：**
-- URL 参数：`?key=your_api_key`
-- Header：`Authorization: Bearer your_api_key`
+### 2. 声明式资源组与启动自检
 
-**安全管理：**
-- 三个独立开关控制 API/浏览/修改
-- 管理员密码用于管理页面登录
-- API Key 可独立启用/禁用
-- SQL 注入防护：禁止危险关键字
-- 子网检测：管理接口仅限同 /24 子网
+所有 `_BaseDBView` 子类（共 240 个具体 View）**必须显式声明 `perm_group`**，
+`audit_perm_groups(strict=True)` 在集成启动时检查，缺声明会直接阻断加载，防止新接口静默落入最宽松组。
+
+| `perm_group` | 默认绑定开关 | 覆盖范围 |
+|---|---|---|
+| `api_data` | `api_enabled` | 普通数据查询/上报、外部采集入口 |
+| `bootstrap` | `db_viewer_enabled` | 管理页、bootstrap、monitor_bundle、静态资源 |
+| `db_viewer` | `db_viewer_enabled` | 数据库浏览、统计、监控、日志读取、配置读取 |
+| `db_edit` | `db_edit_enabled` | 建表/改表/删表/清空、数据导入、配置与凭据管理、备份 |
+| `db_sql` | `db_sql_enabled` | 管理页直接执行任意 SQL（默认关闭） |
+| `push_control` | `push_control_enabled` | `/push_control/*` 实体网络控制 |
+| `file_upload` | `file_upload_enabled` | `/file/*` 文件接收 |
+| `sensitive_config` | `db_viewer_enabled` | 安全设置、权限矩阵、API Key 管理、通知渠道、备份下载/恢复 |
+
+鉴权求值规则：
+- **API Key 分支**：同时求值视图自身 `perm_group` 与 `api_data`，再执行接口级授权 `is_api_allowed()` 与每枚 Key 的独立开关；
+- **管理会话分支**：求值视图自身 `perm_group`（不叠加 `api_data` 的外部 Key 自建开关，避免管理员被锁死）；
+- 带**无效 Key** 一律拒绝，仅熔断解锁所需的 `/admin/security` 与 `/db_viewer` 在有效管理会话下允许页面旧 Key 回退，并仍做同源校验与资源组求值；
+- `REMOTE_GUARDED_GROUPS`（`auth_entry` / `bootstrap` / `sensitive_config`）对**所有凭证**执行「允许远程访问」开关 + 可信 CIDR 门禁。
+
+### 3. 权限矩阵与接口级授权
+
+管理页「🔑 密钥与授权（权限管理）」提供可视化权限矩阵，支持：
+
+1. **内置开关矩阵**：为 8 个资源组配置默认处置（`error` 403 / `drop` 204 / `allow`）与自建开关绑定（`input_boolean.*` / `switch.*`，同组全部 on 才放行）；
+2. **可信 CIDR**：仅认 `request.remote` 与规范化 CIDR，不信任 `X-Forwarded-For`；无法推断 HA 局域网时 fail-closed（默认拒绝）；
+3. **API Key × 接口组**：`set_key_api_groups` / `set_key_api_items` / `set_key_apis` / `key_scopes`；受限 Key 的接口键**只由 `(method, path)` 反查目录**（`API_ROUTE_META` 23 条独立路径 + 动态目录项 `ext:<name>`、`custom/<route>`），未命中即拒绝（fail-closed）；`?type` 仅对 `/query`、`/attr_types`、`/ph` 三个参数化入口生效，method 不匹配不放行；
+4. **只读判定**：按目录 `access` 与写接口清单识别写键，避免只读 Key 被授予写权限；
+5. 熔断期：`LOCKDOWN_DROP_GROUPS` 以及 `api_data` 上的写/删方法一律 **204 静默丢弃**，不给未授权方反馈；熔断真相取持久化状态，不依赖可被改名的 HA 实体 ID。
+
+### 4. 二次认证（2FA）与验证码
+
+登录安全开关由「🛡️ 安全设置 → 登录二次认证」控制（需先配置至少一个通知渠道才能开启）：
+
+| 场景 | 2FA 开启 | 2FA 关闭 |
+|---|---|---|
+| 新设备登录 `db_viewer` | 管理密码 + 6 位通知验证码（信任设备 30 天免验） | 仅需管理密码 |
+| 进入「通知渠道 / 安全设置 / 通知参数 / 密钥与授权」验证身份 | 管理密码 + 6 位验证码 | **仅需管理密码（点「🔓 验证密码」）** |
+| 「🔑 忘记密码」重置管理员密码 | **始终需要** 6 位通知验证码 | **始终需要** 6 位通知验证码 |
+| 修改密码 / 创建 Key / 清表 / 删日志 / 备份设置与恢复 / 熔断强认证解锁 | 管理密码 + 6 位验证码 | 管理密码（部分操作另有旧密码/确认） |
+
+**验证码机制（`auth_code.py`）：**
+- `secrets.randbelow(1000000)` 生成 6 位数字，HMAC-SHA256 绑定 `secret|purpose|ip|pending_id|expires`，`hmac.compare_digest` 比对，原子消费、一次性、错 3 次作废；
+- 用途隔离（`login_2fa` / `reset_password` / `sensitive_op`），绑定来源 IP 与会话，不信任 `X-Forwarded-For`；
+- 「🔔 通知参数」页面在二次认证后可调整 6 个参数（保存后立即生效并清空内存限流窗口）：`CODE_TTL`（默认 300s）、`CODE_MAX_FAILS`（3）、`RATE_MIN_GAP`（60s）、`RATE_WINDOW`（600s）、`RATE_MAX`（3）、`NOTIFY_MIN_GAP`（30s）；
+- 通知渠道支持 HA 通知服务、实体（`input_text.*` / `text.*`）与内置渠道；**把验证码写入实体是按设计支持的方式**，同一用途有最小通知间隔去重；
+- 开启 2FA 时会作废旧解锁令牌，避免关闭期间签发的令牌在开启后绕过 2FA。
+
+### 5. 登录安全与熔断
+
+- 管理员密码错误按阶梯锁定并发送告警，达到阈值自动进入持久化熔断（`switch.hds_security_lockdown` 同步展示）；
+- 熔断期间所有高危组与 `api_data` 写/删请求 204 静默丢弃；仅 `/admin/security` 的 `send_sensitive_code` 与 `unlock` 允许强认证（管理密码 + 2FA 码，不接受旧解锁令牌）解锁；也可通过 HA「设备与服务」关闭「登录安全熔断」开关恢复；
+- 所有安全事件写入本地审计日志（`logs/YYYY-MM-DD.log`），可通过「📋 日志」查看；删除日志需管理密码 +（2FA 开时）验证码。
+
+### 6. 边界防护与已知限制
+
+- **HTTP 边界白名单**：只把显式字段传给业务函数，禁止透传整个 `request.query` / `request.json()`；内部 SQL 片段参数 `__extra_where` / `__extra_args` 在 HTTP 层剥离；
+- **SQL / 路径 / 出站**：统一 `_safe_identifier()` + `_assert_user_table()`（内部表黑名单）、`_safe_config_path()`（路径边界，拒 `.storage`/`ssl`/`secrets.yaml`）、`_safe_outbound_url()`（仅 http(s)、禁内嵌凭据/环回/链路本地/元数据；桥接 `allow_lan=True` 仅放行 RFC1918/ULA 私网，禁重定向），Web API 与 `config_flow.py` 共用校验；
+- **脱敏与前端**：bootstrap 的 token 脱敏、桥接 `access_token` 脱敏、日志/实体属性 URL 去查询串、异常统一 `_safe_error()`；前端 `innerHTML` 插值与内联 `onclick` 参数（含 HA 实体 state 与后端字段）统一经 `escHtml` / `escAttr` / `escJsAttr`，上报/复制地址一律用 `?key=<你的key>` 占位，不泄露当前页面 Key；
+- **备份安全**：整库备份含 API Key 哈希、各上报 token 与 HMAC 密钥，请妥善保管；备份目录与目录选择器统一受 `ALLOWED_FS_ROOTS` 限制（内置 `addon_configs` / `addons` / `backup` / `config` / `media` / `share` 及其子目录固定不可删），可在「🛡️ 安全设置 → ④ 允许的文件根目录」额外添加自定义挂载根（最多 10 个，需管理密码 + 2FA 验证码，禁止 `/`、`/etc`、`/root` 等系统目录及 `www` / `.storage` / `ssl` / `secrets.yaml`）；另拒绝协议地址，修改备份设置与排队恢复均需管理密码 +（2FA 开时）验证码；
+- **已知边界**：出站 URL 校验与 aiohttp 连接之间存在 DNS rebinding（TOCTOU）窗口；HMAC 密钥与验证码状态同库（库文件泄露时可离线枚举 6 位码）；行政区缓存使用本地固定路径的 `pickle.load`；CSV 全表导出与 raw 上传存在内存放大。生产环境建议配合网络出口策略与数据库文件权限保护。
 
 ---
 
@@ -4353,14 +4419,9 @@ https://ha.你的域名.com/api/ha_data_store/query?type=xxx&key=你的Key
 
 ### Q: 如何重置管理员密码？
 
-通过 API：
-```bash
-curl -X POST /api/ha_data_store/apikey/settings \
-  -H "Content-Type: application/json" \
-  -d '{"old_password": "旧密码", "new_password": "新密码"}'
-```
-
-或者直接在数据库浏览器中编辑 `api_settings` 表的 `admin_password` 记录。
+- **记得旧密码**：管理页 `🔐 账户与安全 → 🔐 修改密码`，输入旧密码与新密码（开启二次认证时还需验证码）。
+- **忘记旧密码**：管理页 `🔐 账户与安全 → 🔑 忘记密码`，先点「📱 发送验证码」，凭已配置通知渠道收到的 6 位验证码重设密码（**无论是否开启二次认证，此流程都需要验证码**）。
+- `api_settings` 是内部表，密码以哈希存储，请勿在数据库浏览器中直接编辑；先导出了整库备份时，也可通过「💾 数据备份」排队恢复并重启 HA。
 
 ### Q: 数据量大会不会影响 HA 性能？
 
@@ -4393,5 +4454,9 @@ curl -X POST /api/ha_data_store/apikey/settings \
 - **API 框架**: Home Assistant HTTP View (aiohttp)
 - **桥接协议**: WebSocket (aiohttp) + REST API
 - **配置方式**: Config Flow / Options Flow / REST API
+
+---
+
+> **注意**：本集成是一个综合性数据平台，功能丰富但配置复杂度较高。建议先配置设备类和传感器类采集核心数据，再逐步探索属性提取、桥接等高级功能。
 
 ---
