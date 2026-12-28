@@ -2375,7 +2375,7 @@ async function addExportConfig() {
     });
     const json = await resp.json();
     showToast(json.success ? json.message : ('失败: ' + json.error), json.success);
-    if (json.success) { document.getElementById('exportEntityId').value = ''; document.getElementById('exportFileName').value = ''; loadExportConfigs(); }
+    if (json.success) { document.getElementById('exportEntityId').value = ''; document.getElementById('exportFileName').value = ''; loadExportConfigs(); hdsCloseModalFor('exportCreateSection'); }
   } catch(e) { showToast('请求失败', false); }
 }
 
@@ -2431,7 +2431,7 @@ async function addFileSource() {
     });
     const json = await resp.json();
     showToast(json.success ? json.message : ('失败: ' + json.error), json.success);
-    if (json.success) { document.getElementById('fsFilePath').value = ''; loadFileSources(); }
+    if (json.success) { document.getElementById('fsFilePath').value = ''; loadFileSources(); hdsCloseModalFor('fileSrcCreateSection'); }
   } catch(e) { showToast('请求失败', false); }
 }
 
@@ -2534,7 +2534,7 @@ async function addApiSource() {
     });
     const json = await resp.json();
     showToast(json.success ? json.message : ('失败: ' + json.error), json.success);
-    if (json.success) { document.getElementById('asUrl').value = ''; loadApiSources(); }
+    if (json.success) { document.getElementById('asUrl').value = ''; loadApiSources(); hdsCloseModalFor('apiSrcCreateSection'); }
   } catch(e) { showToast('请求失败', false); }
 }
 

@@ -1372,7 +1372,9 @@ async function loadMonitorVirtual() {
 // 辅助元素类型显示名
 var HELPER_TYPE_LABEL = {
   input_boolean: '开关', binary_sensor: '二元状态', input_number: '数值',
-  counter: '计数器', input_select: '下拉', input_button: '按钮', input_text: '文本'
+  counter: '计数器', input_select: '下拉', input_button: '按钮', input_text: '文本',
+  net_switch: '网络开关', net_number: '网络数值', net_select: '网络下拉',
+  net_button: '网络按钮', net_text: '网络文本'
 };
 
 async function loadMonitorHelper() {
@@ -2161,15 +2163,27 @@ function renderEntityGroupList() {
   wrap.innerHTML = html;
 }
 
-function egNew() {
-  // 再次点击「➕ 新建编组」时收起表单（与其它模块的新增/收起一致）
-  const box = document.getElementById('egEditor');
-  if (!egEditingId && box && box.style.display !== 'none') {
-    egCloseEditor();
-    return;
-  }
+function _egModalCleanup() {
   egEditingId = '';
   egOriginalMembers = [];
+  const box = document.getElementById('egEditor');
+  if (box) box.style.display = 'none';
+  const b = document.getElementById('egCreateToggle');
+  if (b) b.textContent = '➕ 新建编组';
+}
+function _openEgModal() {
+  const box = document.getElementById('egEditor');
+  if (!box) return;
+  box.style.display = '';
+  const titleEl = document.getElementById('egEditorTitle');
+  const b = document.getElementById('egCreateToggle');
+  if (b) b.textContent = '✕ 收起添加';
+  HdsModal.open({ titleEl: titleEl, width: 880, nodes: [box], onClose: _egModalCleanup });
+}
+function egNew() {
+  egEditingId = '';
+  egOriginalMembers = [];
+  const box = document.getElementById('egEditor');
   if (!box) return;
   document.getElementById('egEditorTitle').textContent = '新建编组';
   document.getElementById('egGroupId').value = '';
@@ -2180,10 +2194,7 @@ function egNew() {
   document.getElementById('egEnabled').checked = true;
   document.getElementById('egMembers').value = '';
   document.getElementById('egEditorHint').textContent = '';
-  box.style.display = '';
-  const _egBtn = document.getElementById('egCreateToggle');
-  if (_egBtn) _egBtn.textContent = '✕ 收起添加';
-  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  _openEgModal();
 }
 
 function egEdit(gid) {
@@ -2207,17 +2218,13 @@ function egEdit(gid) {
     return m.name ? (m.entity_id + ', ' + m.name) : m.entity_id;
   }).join('\n');
   document.getElementById('egEditorHint').textContent = 'id=' + gid + ' · rev=' + (g.rev || 1);
-  box.style.display = '';
-  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  _openEgModal();
 }
 
 function egCloseEditor() {
-  egEditingId = '';
-  egOriginalMembers = [];
   const box = document.getElementById('egEditor');
-  if (box) box.style.display = 'none';
-  const _egBtn = document.getElementById('egCreateToggle');
-  if (_egBtn) _egBtn.textContent = '➕ 新建编组';
+  if (box && HdsModal.hasNode(box)) { HdsModal.close(); return; }
+  _egModalCleanup();
 }
 
 // 「entity_id」或「entity_id, 显示名」→ 成员数组（顺序即输入顺序）
@@ -2556,7 +2563,11 @@ async function loadEntities(cat) {
       return;
     }
     manageLoaded = true;
-    let ents = (json.data || []).filter(e => e.enabled !== 0);
+    const allRows = json.data || [];
+    // 角标与列表同步：新增/删除设备类、传感器类后立即更新两个子标签角标
+    setSubTabBadge('device', allRows.filter(e => e.enabled !== 0 && e.category === 'device').length);
+    setSubTabBadge('env', allRows.filter(e => e.enabled !== 0 && e.category === 'environment').length);
+    let ents = allRows.filter(e => e.enabled !== 0);
     if (cat === 'device') ents = ents.filter(e => e.category === 'device');
     if (cat === 'env') ents = ents.filter(e => e.category === 'environment');
     // 设备类配置缓存：点「编辑」时用它回填表单
@@ -2989,6 +3000,7 @@ async function saveDeviceForm() {
         msg += '（用电量配置只能三选一，已保留「' + j.power_normalized + '」）';
       }
       if (out) out.textContent = msg;
+      showToast(msg, true);
       if (wasEditing) {
         // 退出编辑态，标题恢复
         DEVICE_EDITING = '';
@@ -3014,6 +3026,7 @@ async function saveDeviceForm() {
         onDevEntityStateChange();
       }
       loadEntities('device');
+      hdsCloseModalFor('devCreateSection');
     } else {
       if (out) out.textContent = '❌ ' + ((j && j.error) || '保存失败');
     }
@@ -3166,6 +3179,7 @@ async function saveEnvForm() {
       if (out) { out.textContent = msg; out.style.color = 'var(--green)'; }
       showToast('传感器已保存', true);
       loadEntities('env');
+      hdsCloseModalFor('envCreateSection');
     } else {
       const err = (j && j.error) || '保存失败';
       if (out) { out.textContent = '❌ ' + err; out.style.color = 'var(--accent)'; }
@@ -3820,19 +3834,33 @@ async function syncMetrics(reset) {
   } catch (e) { HdsDialog.alert('同步失败：' + e); }
 }
 
+function _metricModalCleanup() {
+  const w1 = document.getElementById('metricEditWrap');
+  const w2 = document.getElementById('metricTestWrap');
+  if (w1) w1.style.display = 'none';
+  if (w2) w2.style.display = 'none';
+  const tr = document.getElementById('metricTestResult');
+  if (tr) tr.innerHTML = '';
+  const b = document.getElementById('metricCreateToggle');
+  if (b) b.textContent = '➕ 新建指标';
+}
+function _openMetricModal() {
+  const w1 = document.getElementById('metricEditWrap');
+  const w2 = document.getElementById('metricTestWrap');
+  if (!w1) return;
+  w1.style.display = '';
+  if (w2) w2.style.display = '';
+  const titleEl = document.getElementById('metricEditTitle');
+  const b = document.getElementById('metricCreateToggle');
+  if (b) b.textContent = '✕ 收起添加';
+  HdsModal.open({
+    titleEl: titleEl, width: 920, nodes: w2 ? [w1, w2] : [w1],
+    onClose: _metricModalCleanup,
+  });
+}
 function newMetric() {
-  // 再次点击「➕ 新建指标」时收起表单（与其它模块的新增/收起一致）
-  const wrap = document.getElementById('metricEditWrap');
-  if (!metricEditId && wrap && wrap.style.display !== 'none') {
-    closeMetricEdit();
-    return;
-  }
   metricEditId = '';
   document.getElementById('metricEditTitle').textContent = '新建指标';
-  document.getElementById('metricEditWrap').style.display = '';
-  const _mBtn = document.getElementById('metricCreateToggle');
-  if (_mBtn) _mBtn.textContent = '✕ 收起添加';
-  document.getElementById('metricTestWrap').style.display = '';
   document.getElementById('metricEditHint').textContent = '';
   ['mMetricId', 'mName', 'mValueExpr', 'mFilters', 'mUnit', 'mIcon', 'mRemark'].forEach(id => {
     document.getElementById(id).value = '';
@@ -3845,6 +3873,7 @@ function newMetric() {
   onMetricGroupChange();
   if (!metricSchema.length) { loadMetricSchema().then(() => { fillMetricTables(); }); }
   else { fillMetricTables(); }
+  _openMetricModal();
   document.getElementById('mTable').focus();
 }
 
@@ -3853,9 +3882,8 @@ function editMetric(id) {
   if (!m) return;
   metricEditId = id;
   document.getElementById('metricEditTitle').textContent = '编辑指标：' + id + (m.builtin ? '（内置，不可删除）' : '');
-  document.getElementById('metricEditWrap').style.display = '';
-  document.getElementById('metricTestWrap').style.display = '';
   document.getElementById('metricEditHint').textContent = '';
+  _openMetricModal();
   document.getElementById('mMetricId').value = m.metric_id || '';
   document.getElementById('mMetricId').disabled = true;   // 编辑时不允许改 ID
   document.getElementById('mName').value = m.name || '';
@@ -3896,11 +3924,9 @@ async function copyMetric(id) {
 }
 
 function closeMetricEdit() {
-  document.getElementById('metricEditWrap').style.display = 'none';
-  document.getElementById('metricTestWrap').style.display = 'none';
-  document.getElementById('metricTestResult').innerHTML = '';
-  const _mBtn = document.getElementById('metricCreateToggle');
-  if (_mBtn) _mBtn.textContent = '➕ 新建指标';
+  const w1 = document.getElementById('metricEditWrap');
+  if (w1 && HdsModal.hasNode(w1)) { HdsModal.close(); return; }
+  _metricModalCleanup();
 }
 
 function buildMetricPayload() {
@@ -4626,13 +4652,23 @@ function dsOnEntityInput() {
   sid.value = (obj || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40);
 }
 
-function dsNew() {
-  // 再次点击「➕ 新建统计」时收起表单（与其余模块的新增/收起一致）
+function _dsModalCleanup() {
   const wrap = document.getElementById('dsEditWrap');
-  if (!dsEditId && wrap && wrap.style.display !== 'none') {
-    dsCloseEdit();
-    return;
-  }
+  if (wrap) wrap.style.display = 'none';
+  const b = document.getElementById('dsCreateToggle');
+  if (b) b.textContent = '➕ 新建统计';
+  dsEditId = '';
+}
+function _openDsModal() {
+  const wrap = document.getElementById('dsEditWrap');
+  if (!wrap) return;
+  wrap.style.display = '';
+  const titleEl = document.getElementById('dsEditTitle');
+  const b = document.getElementById('dsCreateToggle');
+  if (b) b.textContent = '✕ 收起添加';
+  HdsModal.open({ titleEl: titleEl, width: 820, nodes: [wrap], onClose: _dsModalCleanup });
+}
+function dsNew() {
   dsEditId = '';
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
   set('dsEntity', ''); set('dsName', ''); set('dsIcon', 'mdi:calendar-clock');
@@ -4649,9 +4685,7 @@ function dsNew() {
   document.getElementById('dsEnabled').checked = true;
   document.getElementById('dsEditTitle').textContent = '新建统计';
   document.getElementById('dsEditHint').textContent = '';
-  document.getElementById('dsEditWrap').style.display = '';
-  const _dsBtn = document.getElementById('dsCreateToggle');
-  if (_dsBtn) _dsBtn.textContent = '✕ 收起添加';
+  _openDsModal();
   dsOnUsageModeChange();
   dsLoadEntities(false);
 }
@@ -4680,16 +4714,14 @@ function dsEdit(statId) {
   document.getElementById('dsEnabled').checked = !!row.enabled;
   document.getElementById('dsEditTitle').textContent = '编辑统计：' + statId;
   document.getElementById('dsEditHint').textContent = '';
-  document.getElementById('dsEditWrap').style.display = '';
+  _openDsModal();
   dsOnUsageModeChange();
 }
 
 function dsCloseEdit() {
   const wrap = document.getElementById('dsEditWrap');
-  if (wrap) wrap.style.display = 'none';
-  const _dsBtn = document.getElementById('dsCreateToggle');
-  if (_dsBtn) _dsBtn.textContent = '➕ 新建统计';
-  dsEditId = '';
+  if (wrap && HdsModal.hasNode(wrap)) { HdsModal.close(); return; }
+  _dsModalCleanup();
 }
 
 function dsBuildPayload() {

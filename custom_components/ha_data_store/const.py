@@ -378,7 +378,8 @@ INFO_CENTER_DELAY_SECONDS = 4  # 写死：等 user_actions 异步回填的窗口
 # 通道只有 HA 官方推送 notify.*：后端统一投递 + 落库，前端读 sensor / API 展示。
 NOTIFICATION_LEVELS = ("info", "success", "warning", "error")
 NOTIFICATION_SENSOR_ID = "sensor.ha_data_store_notifications"
-NOTIFICATION_RETENTION_DAYS = 90    # 历史保留天数（唯一条数闸门：不再限制总条数）
+NOTIFICATION_RETENTION_DAYS = 90    # 默认历史保留天数（可在「系统配置 → 通知中心」修改；0=永久保存）
+NOTIFICATION_RETENTION_KEY = "notification_retention_days"  # api_settings 键：保留天数（0=永久）
 NOTIFICATION_RETENTION_MAX = 2000   # 【已停用】原「历史最大条数」；保留常量供老代码引用
 NOTIFICATION_LATEST_LIMIT = 20      # 【旧】sensor 属性里保留的条数（v6.2 起改用 TODAY_LATEST_MAX）
 # sensor 属性里「今日」最多保留的条数（软上限）：
@@ -486,7 +487,7 @@ FOOTPRINT_DIRTY_MAX_DAYS = 60
 FOOTPRINT_MAX_FILES_PER_SCAN = 20
 
 # 系统版本号（与 manifest.json 同步）
-VERSION = "7.0.0"
+VERSION = "7.0.1"
 
 # ── 自动化执行引擎版本 ──
 # 独立于集成版本（VERSION）：引擎能力单独演进，集成版本跟整个仓库走。

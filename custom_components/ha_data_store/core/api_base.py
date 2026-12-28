@@ -189,8 +189,13 @@ def audit_perm_groups(logger=None, *, strict: bool = False) -> list[str]:
     return missing
 
 
-def _safe_outbound_url(url: str, *, allow_lan: bool = False) -> tuple[bool, str]:
-    """校验出站 URL：仅 http(s)、禁内嵌凭据；allow_lan=True 时仅额外放行私有网段（桥接局域网 HA）。环回/链路本地/元数据始终拒绝。"""
+def _safe_outbound_url(url: str, *, allow_lan: bool = False,
+                       allow_any_nonlocal: bool = False) -> tuple[bool, str]:
+    """校验出站 URL：仅 http(s)、禁内嵌凭据；allow_lan=True 时仅额外放行私有网段（桥接局域网 HA）。环回/链路本地/元数据始终拒绝。
+
+    allow_any_nonlocal=True 时同时放行公网与私网（仍拒绝环回/链路本地/组播/保留地址）——
+    用于用户配置的辅助元素 HTTP 动作地址（可能指向局域网设备，也可能是公网 webhook）。
+    """
     raw = str(url or "").strip()
     if not raw:
         return False, "URL 不能为空"
@@ -215,6 +220,8 @@ def _safe_outbound_url(url: str, *, allow_lan: bool = False) -> tuple[bool, str]
         ip = ipaddress.ip_address(info[4][0])
         if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
             return False, "禁止访问环回/链路本地/元数据地址"
+        if allow_any_nonlocal:
+            continue
         if allow_lan:
             # 仅允许 RFC1918 / IPv6 ULA 私网；CGNAT(100.64/10) 与 192.0.0.0/24 等保留段一律拒绝
             if not ip.is_private:
@@ -222,6 +229,11 @@ def _safe_outbound_url(url: str, *, allow_lan: bool = False) -> tuple[bool, str]
         elif not ip.is_global:
             return False, "禁止访问私有地址"
     return True, ""
+
+
+def _safe_outbound_url_any(url: str) -> tuple[bool, str]:
+    """辅助元素 HTTP 动作/同步地址：公网与私网都允许，仍拒绝环回/链路本地/元数据/内嵌凭据。"""
+    return _safe_outbound_url(url, allow_any_nonlocal=True)
 
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

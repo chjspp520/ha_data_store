@@ -1840,39 +1840,146 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
 
     <div class="section" id="helperCreateSection" style="display:none">
       <div class="eg-editor-card">
-        <h4 class="eg-editor-title">🆕 新建辅助元素</h4>
-        <div class="hint" style="margin-bottom:10px">
+        <h4 class="eg-editor-title" id="helperFormTitle">🆕 新建辅助元素</h4>
+        <div class="hint" id="helperFormHint" style="margin-bottom:10px">
           在 HA 中即时创建一个本集成自管的辅助元素实体（RestoreEntity，重启自动恢复），无需通过原生 HA「辅助元素」再导入。
         </div>
-        <div class="form-grid">
-          <div>
-            <label>类型</label>
-            <select id="helperNewType" onchange="onHelperNewTypeChange()" style="width:100%">
-              <option value="input_boolean">开关 (input_boolean→switch)</option>
-              <option value="binary_sensor">二元状态 (binary_sensor)</option>
-              <option value="input_number">数值 (input_number→number)</option>
-              <option value="counter">计数器 (counter→number)</option>
-              <option value="input_select">下拉选择 (input_select→select)</option>
-              <option value="input_button">按钮 (input_button→button)</option>
-              <option value="input_text">文本 (input_text→text)</option>
-            </select>
-          </div>
-          <div>
-            <label>实体 ID（后段，如 test_flag）</label>
-            <input type="text" id="helperNewEntityId" placeholder="test_flag" style="width:100%">
-          </div>
-          <div>
-            <label>实体名称</label>
-            <input type="text" id="helperNewName" placeholder="如：测试开关" style="width:100%">
-          </div>
-          <div>
-            <label>图标 (mdi:xxx，可空)</label>
-            <input type="text" id="helperNewIcon" placeholder="mdi:lightbulb" style="width:100%">
-          </div>
+        <div class="hds-helper-tabs" id="helperModalTabs">
+          <button type="button" class="hds-helper-tab active" id="helperTabBtnLocal" onclick="switchHelperModalTab('local')">🧩 本地辅助元素</button>
+          <button type="button" class="hds-helper-tab" id="helperTabBtnNetwork" onclick="switchHelperModalTab('network')">🌐 网络辅助元素</button>
         </div>
-        <div id="helperNewExtraFields" style="display:none;margin-top:12px"></div>
-        <div class="form-actions" style="margin-top:12px">
-          <button class="btn-green" onclick="createHelper()">✨ 立即创建</button>
+        <div id="helperTabLocal">
+          <div class="form-grid">
+            <div>
+              <label>类型</label>
+              <select id="helperNewType" onchange="onHelperNewTypeChange()" style="width:100%">
+                <option value="input_boolean">开关 (input_boolean→switch)</option>
+                <option value="binary_sensor">二元状态 (binary_sensor)</option>
+                <option value="input_number">数值 (input_number→number)</option>
+                <option value="counter">计数器 (counter→number)</option>
+                <option value="input_select">下拉选择 (input_select→select)</option>
+                <option value="input_button">按钮 (input_button→button)</option>
+                <option value="input_text">文本 (input_text→text)</option>
+              </select>
+            </div>
+            <div>
+              <label>实体 ID（前缀由类型决定，只需填后半段）</label>
+              <div class="id-prefix-wrap with-copy">
+                <span class="id-prefix" id="helperNewEntityPrefix">switch.</span>
+                <input type="text" id="helperNewEntityId" placeholder="test_flag">
+                <button type="button" class="btn-accent helper-copy-id-btn" onclick="copyHelperEntityId('local')" title="复制完整实体 ID">📋 复制</button>
+              </div>
+            </div>
+            <div>
+              <label>实体名称</label>
+              <input type="text" id="helperNewName" placeholder="如：测试开关" style="width:100%">
+            </div>
+            <div>
+              <label>图标 (mdi:xxx，可空)</label>
+              <input type="text" id="helperNewIcon" placeholder="mdi:lightbulb" style="width:100%">
+            </div>
+          </div>
+          <div id="helperNewExtraFields" style="display:none;margin-top:12px"></div>
+        </div>
+        <div id="helperTabNetwork" style="display:none">
+          <div class="form-grid">
+            <div>
+              <label>类型</label>
+              <select id="helperNetType" onchange="onHelperNetTypeChange()" style="width:100%">
+                <option value="net_switch">网络开关 (→switch)</option>
+                <option value="net_number">网络数值 (→number)</option>
+                <option value="net_select">网络下拉 (→select)</option>
+                <option value="net_button">网络按钮 (→button)</option>
+                <option value="net_text">网络文本 (→text)</option>
+              </select>
+            </div>
+            <div>
+              <label>实体 ID（前缀由类型决定，只需填后半段）</label>
+              <div class="id-prefix-wrap with-copy">
+                <span class="id-prefix" id="helperNetEntityPrefix">switch.</span>
+                <input type="text" id="helperNetEntityId" placeholder="test_flag">
+                <button type="button" class="btn-accent helper-copy-id-btn" onclick="copyHelperEntityId('network')" title="复制完整实体 ID">📋 复制</button>
+              </div>
+            </div>
+            <div>
+              <label>实体名称</label>
+              <input type="text" id="helperNetName" placeholder="如：网络开关" style="width:100%">
+            </div>
+            <div>
+              <label>图标 (mdi:xxx，可空)</label>
+              <input type="text" id="helperNetIcon" placeholder="mdi:lightbulb" style="width:100%">
+            </div>
+          </div>
+          <div id="helperNetExtraFields" style="margin-top:12px"></div>
+          <details class="hds-helper-block hds-helper-fold">
+            <summary class="hds-helper-block-title">🔗 ① 连接与请求设置</summary>
+            <div class="form-grid">
+              <div class="full">
+                <label>动作地址 URL</label>
+                <input type="text" id="helperNetUrl" placeholder="http://192.168.1.10:8080/control" style="width:100%">
+              </div>
+              <div class="full">
+                <label>请求头（JSON 对象，可空）</label>
+                <textarea id="helperNetHeaders" rows="2" placeholder='{"Authorization": "Bearer xxx"}' style="width:100%"></textarea>
+                <div class="hint">编辑时原请求头的值显示为 ***，保持 *** 不改即沿用原值。</div>
+              </div>
+              <div>
+                <label>超时（秒）</label>
+                <input type="number" id="helperNetTimeout" value="10" min="1" max="120" style="width:100%">
+              </div>
+              <div>
+                <label>SSL 证书校验</label>
+                <select id="helperNetVerifySsl" style="width:100%">
+                  <option value="1">校验证书（默认）</option>
+                  <option value="0">忽略证书（仅限自签设备）</option>
+                </select>
+              </div>
+            </div>
+          </details>
+          <details class="hds-helper-block hds-helper-fold">
+            <summary class="hds-helper-block-title">📨 ② 请求体与响应成功判定</summary>
+            <div class="hint" style="margin:0 0 0">
+              每个动作单独配置：① 发送给外部接口的 JSON 请求体；② 用返回的响应 JSON 判断操作是否成功
+              （节点路径 + 字段 + 期望值，相等且 HTTP 2xx 才算成功；不满足会回滚状态）；③ 可选从响应回写状态。
+              请求体仅支持 &#123;&#123; value &#125;&#125; 值占位符。
+            </div>
+            <div id="helperNetActionCards" style="margin-top:10px"></div>
+            <div id="helperNetValueSection" style="margin-top:10px;display:none">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+                <b style="font-size:12px;color:var(--text2)">特定值单独请求体（可选，命中当值时优先使用）</b>
+                <button type="button" class="btn-accent" style="font-size:11px;padding:2px 8px" onclick="addHelperNetValueEntry()">＋ 特定值</button>
+              </div>
+              <div id="helperNetValueEntries"></div>
+            </div>
+          </details>
+          <details class="hds-helper-block hds-helper-fold">
+            <summary class="hds-helper-block-title">⏱ ③ 定时 GET 同步（可选）</summary>
+            <div class="form-grid" style="margin-top:0">
+              <label class="full">
+                <input type="checkbox" id="helperNetPollEnabled"> 定时 GET 同步外部状态
+              </label>
+              <div>
+                <label>轮询地址（留空=同动作地址）</label>
+                <input type="text" id="helperNetPollUrl" placeholder="留空沿用动作地址" style="width:100%">
+              </div>
+              <div>
+                <label>轮询间隔（秒，≥10）</label>
+                <input type="number" id="helperNetPollInterval" value="30" min="10" style="width:100%">
+              </div>
+              <div>
+                <label>状态 JSON 路径</label>
+                <input type="text" id="helperNetPollPath" placeholder="data.state" style="width:100%">
+              </div>
+              <div>
+                <label>连续失败阈值（置不可用）</label>
+                <input type="number" id="helperNetPollThreshold" value="3" min="1" max="100" style="width:100%">
+              </div>
+            </div>
+          </details>
+        </div>
+        <div class="form-actions" style="margin-top:14px">
+          <button class="btn-green" id="helperSubmitBtn" onclick="submitHelperForm()">✨ 立即创建</button>
+          <button class="btn-accent" id="helperEditCancelBtn" style="display:none" onclick="cancelHelperEdit()">取消编辑</button>
           <span class="hint" id="helperNewHint">创建后无需重启 HA，立即可用</span>
         </div>
       </div>
@@ -1904,6 +2011,8 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
             <button class="btn-accent" onclick="exportImportedHelpers()">⬇️ 导出已导入的辅助元素</button>
             <label><input type="checkbox" id="helperScanIncludeBS" style="width:auto;accent-color:var(--accent)">
               含 binary_sensor（可能混入真实传感器）</label>
+            <label style="margin-left:10px"><input type="checkbox" id="helperExportIncludeSecrets" style="width:auto;accent-color:var(--accent)">
+              导出网络实体时包含 Token / 请求头（默认不含）</label>
           </div>
           <div id="helperScanResult" class="hint" style="margin-top:8px"></div>
         </div>
@@ -3254,6 +3363,26 @@ sensor.xxx"></textarea>
           <button class="btn-green" type="button" onclick="ncAddAssetDir()">＋ 添加目录</button>
         </div>
         <div class="hint" id="ncAssetMsg" style="margin-top:8px">验证通过后 5 分钟内可直接添加 / 删除目录，保存后即时生效。</div>
+      </div>
+      <div class="eg-editor-card" id="ncRetentionCard" style="display:none;margin-top:10px">
+        <div class="sec-panel-hd"><span>③ 历史保留天数</span><span class="sec-badge" id="ncRetentionBadge">90 天</span></div>
+        <div class="hint" style="margin:4px 0 10px;line-height:1.65">
+          通知历史超过保留天数时会在每天 04:00 自动清理（并清理不再被引用的附件文件）。默认 90 天；
+          勾选「永久保存」后不注册清理定时任务、不自动清理，同时保留天数输入框锁定为灰色；取消勾选后即可填写天数。
+        </div>
+        <div class="form-grid" style="grid-template-columns:minmax(0, 260px) minmax(0, 1fr);align-items:end;gap:10px">
+          <div>
+            <label>保留天数（1~36500）</label>
+            <input type="number" id="ncRetentionDays" min="1" max="36500" value="90" style="width:100%">
+          </div>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;margin:0 0 8px;color:var(--text)">
+            <input type="checkbox" id="ncRetentionForever" onchange="ncOnRetentionForeverChange()" style="width:auto;accent-color:var(--accent)"> 永久保存（不自动清理）
+          </label>
+          <div style="grid-column:1 / -1;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <button class="btn-green" type="button" onclick="ncSaveRetention()">💾 保存保留天数</button>
+            <span class="hint" id="ncRetentionMsg" style="margin:0"></span>
+          </div>
+        </div>
       </div>
     </div>
   </div>

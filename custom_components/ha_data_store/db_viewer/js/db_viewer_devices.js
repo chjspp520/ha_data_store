@@ -797,7 +797,8 @@ async function editPushTarget(id) {
   const t = pushTargetsCache.find(function(x) { return x.id === id; });
   if (!t) { showToast('未找到该配置，请先刷新列表', false); return; }
   await ptLoadIntoForm(t);
-  document.getElementById('sub-push').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  toggleCreateSection('pushCreateSection', 'pushCreateToggle',
+    '➕ 添加数据访问', '✕ 收起添加', 'ptEntityId', true);
   showToast('已载入 #' + id + '，修改后点保存生效', true);
 }
 
@@ -950,6 +951,7 @@ async function savePushTarget() {
       ptResetForm();
       loadPushTargets();
       loadPushControlLogs();
+      hdsCloseModalFor('pushCreateSection');
     } else {
       showToast('失败: ' + json.error, false);
     }
@@ -1494,6 +1496,7 @@ async function addBridgeConnection() {
       document.getElementById('bridgeConnUrl').value = '';
       document.getElementById('bridgeConnToken').value = '';
       loadBridgeData();
+      hdsCloseModalFor('bridgeConnCreateSection');
     } else {
       showToast('添加失败: ' + (json.error || '未知错误'), false);
     }
@@ -1534,6 +1537,7 @@ async function addBridgeEntities() {
       showToast('已添加 ' + json.added + ' 个桥接实体 ✓', true);
       document.getElementById('bridgeEntityIds').value = '';
       loadBridgeData();
+      hdsCloseModalFor('bridgeEntityCreateSection');
     } else {
       showToast('添加失败: ' + (json.error || '未知错误'), false);
     }
@@ -1624,19 +1628,8 @@ function onVdTypeChange() {
 
 // 创建虚拟设备表单：默认隐藏，点标题栏按钮展开/收起
 function toggleVdCreate(force) {
-  const sec = document.getElementById('vdCreateSection');
-  const btn = document.getElementById('vdCreateToggle');
-  if (!sec) return;
-  const show = (force === undefined) ? sec.style.display === 'none' : !!force;
-  sec.style.display = show ? '' : 'none';
-  if (btn) btn.textContent = show ? '✕ 收起创建' : '➕ 创建虚拟设备';
-  if (show) {
-    try {
-      sec.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      const inp = document.getElementById('vdEntityId');
-      if (inp) inp.focus();
-    } catch (e) { /* ignore */ }
-  }
+  _sectionModalToggle('vdCreateSection', 'vdCreateToggle',
+    '➕ 创建虚拟设备', '✕ 收起创建', 'vdEntityId', force, 760);
 }
 
 async function loadVirtualDevices() {
@@ -1933,6 +1926,7 @@ async function createVirtualDevice() {
       document.getElementById('vdDeviceName').value = '';
       document.getElementById('vdEntityName').value = '';
       loadVirtualDevices();
+      hdsCloseModalFor('vdCreateSection');
     } else {
       showToast('创建失败: ' + (json.error || '未知错误'), false);
     }
@@ -2022,18 +2016,85 @@ async function importVirtualDevices(input) {
 //  辅助元素管理（方案Y：原生 helper → 本集成自管实体）
 // ==============================
 const HELPER_API = '/api/ha_data_store/helper';
+const HELPER_NET_TYPES = {
+  net_switch: 'switch', net_number: 'number', net_select: 'select',
+  net_button: 'button', net_text: 'text'
+};
+const HELPER_NET_ACTION_BODIES = {
+  net_switch: { on: '{"state": "on"}', off: '{"state": "off"}' },
+  net_number: { default: '{"value": {{ value }}}' },
+  net_select: { default: '{"value": "{{ value }}"}' },
+  net_button: { press: '{"action": "press"}' },
+  net_text: { default: '{"value": "{{ value }}"}' }
+};
+const HELPER_TYPE_LABELS = {
+  input_boolean: '开关', binary_sensor: '二元状态', input_number: '数值',
+  counter: '计数器', input_select: '下拉', input_button: '按钮', input_text: '文本',
+  net_switch: '网络开关', net_number: '网络数值', net_select: '网络下拉',
+  net_button: '网络按钮', net_text: '网络文本'
+};
+let helperEditingId = '';
+let helperEditingSourceType = '';
+let helperEditingIsNetwork = false;
+let helperModalTab = 'local';
 
-// 新建辅助元素：目标域映射
+// 目标域映射（本地 + 网络）
 function helperTargetDomain(t) {
-  return { input_boolean: 'switch', binary_sensor: 'binary_sensor',
-           input_number: 'number', counter: 'number',
-           input_select: 'select', input_button: 'button',
-           input_text: 'text' }[t] || t;
+  return Object.assign({
+    input_boolean: 'switch', binary_sensor: 'binary_sensor',
+    input_number: 'number', counter: 'number',
+    input_select: 'select', input_button: 'button',
+    input_text: 'text'
+  }, HELPER_NET_TYPES)[t] || t;
+}
+
+function _updateHelperEntityPrefix(which) {
+  var isNet = which === 'network';
+  var sel = document.getElementById(isNet ? 'helperNetType' : 'helperNewType');
+  var span = document.getElementById(isNet ? 'helperNetEntityPrefix' : 'helperNewEntityPrefix');
+  if (sel && span) span.textContent = helperTargetDomain(sel.value) + '.';
+}
+
+function copyHelperEntityId(which) {
+  var isNet = which === 'network';
+  var prefixEl = document.getElementById(isNet ? 'helperNetEntityPrefix' : 'helperNewEntityPrefix');
+  var input = document.getElementById(isNet ? 'helperNetEntityId' : 'helperNewEntityId');
+  var prefix = prefixEl ? String(prefixEl.textContent || '') : '';
+  var suffix = input ? String(input.value || '').trim() : '';
+  if (!suffix) {
+    showToast('请先填写实体 ID 后段', false);
+    if (input) input.focus();
+    return;
+  }
+  var full = suffix.indexOf('.') >= 0 ? suffix : (prefix + suffix);
+  var fallback = function () {
+    var ta = document.createElement('textarea');
+    ta.value = full;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      showToast('已复制实体 ID：' + full, true);
+    } catch (e) {
+      showToast('复制失败，请手动复制', false);
+    } finally {
+      document.body.removeChild(ta);
+    }
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(full).then(
+      function () { showToast('已复制实体 ID：' + full, true); }, fallback);
+    return;
+  }
+  fallback();
 }
 
 function onHelperNewTypeChange() {
   var t = document.getElementById('helperNewType').value;
   var div = document.getElementById('helperNewExtraFields');
+  _updateHelperEntityPrefix('local');
   var hint = document.getElementById('helperNewHint');
   if (hint) hint.textContent = '创建后无需重启 HA，立即可用';
   if (t === 'input_boolean' || t === 'binary_sensor') {
@@ -2066,19 +2127,314 @@ function onHelperNewTypeChange() {
   }
 }
 
+function _setHelperModalTab(tab) {
+  helperModalTab = tab === 'network' ? 'network' : 'local';
+  var localPane = document.getElementById('helperTabLocal');
+  var netPane = document.getElementById('helperTabNetwork');
+  var btnLocal = document.getElementById('helperTabBtnLocal');
+  var btnNet = document.getElementById('helperTabBtnNetwork');
+  if (localPane) localPane.style.display = helperModalTab === 'local' ? '' : 'none';
+  if (netPane) netPane.style.display = helperModalTab === 'network' ? '' : 'none';
+  if (btnLocal) btnLocal.classList.toggle('active', helperModalTab === 'local');
+  if (btnNet) btnNet.classList.toggle('active', helperModalTab === 'network');
+}
+
+function switchHelperModalTab(tab) {
+  var editTab = helperEditingIsNetwork ? 'network' : 'local';
+  if (helperEditingId && tab !== editTab) {
+    showToast('编辑时不能切换辅助元素类型；如需更换类型请删除后重新创建', false);
+    return;
+  }
+  _setHelperModalTab(tab);
+}
+
+function _helperSetFormMode(mode) {
+  // mode: 'create' | 'edit'
+  var isEdit = mode === 'edit';
+  var title = document.getElementById('helperFormTitle');
+  if (title) title.textContent = isEdit ? '✏ 编辑辅助元素' : '🆕 新建辅助元素';
+  var hint = document.getElementById('helperFormHint');
+  if (hint) {
+    hint.textContent = isEdit
+      ? '编辑不会重建实体，当前状态保持不变；网络辅助元素请求头中的 *** 表示保留原值。'
+      : '在 HA 中即时创建一个本集成自管的辅助元素实体（RestoreEntity，重启自动恢复），无需通过原生 HA「辅助元素」再导入。';
+  }
+  var submit = document.getElementById('helperSubmitBtn');
+  if (submit) submit.textContent = isEdit ? '💾 保存修改' : '✨ 立即创建';
+  var cancel = document.getElementById('helperEditCancelBtn');
+  if (cancel) cancel.style.display = isEdit ? '' : 'none';
+  var newHint = document.getElementById('helperNewHint');
+  if (newHint) newHint.textContent = isEdit ? '保存后立即生效，无需重启 HA' : '创建后无需重启 HA，立即可用';
+}
+
+function _netActionDefaults(type) {
+  var raw = HELPER_NET_ACTION_BODIES[type] || {};
+  var out = {};
+  Object.keys(raw).forEach(function (k) {
+    out[k] = { body: raw[k], success: { node: '', field: '', equals: '' }, state_path: '' };
+  });
+  if (type !== 'net_switch' && type !== 'net_button') out.values = {};
+  return out;
+}
+
+function _netActionCardHtml(title, entry, opts) {
+  opts = opts || {};
+  entry = entry || {};
+  var s = entry.success || {};
+  var body = entry.body != null ? entry.body : '';
+  var eq = s.equals != null ? s.equals : '';
+  var testMode = opts.testMode || 'default';
+  var testKey = opts.testKey || '';
+  return '<details class="hds-neta-card' + (opts.cls ? ' ' + opts.cls : '') + '"' + (opts.keyAttr || '') + ' open>' +
+    '<summary class="hds-neta-card-summary">' +
+      '<span class="hds-neta-action-name">' + escHtml(title) + '</span>' +
+      (opts.badge ? '<span class="hds-neta-badge">' + escHtml(opts.badge) + '</span>' : '') +
+    '</summary>' +
+    '<div class="hds-neta-card-body">' +
+      (opts.showValue ? '<div class="hds-neta-value-head"><div class="hds-neta-value-field"><label>当值（精确匹配，如选项名 / 数值 / 文本）</label>' +
+        '<input type="text" class="neta-value" value="' + escAttr(opts.value != null ? String(opts.value) : '') +
+        '" placeholder="输入匹配值"></div></div>' : '') +
+      '<div class="hds-neta-part">' +
+        '<div class="hds-neta-part-title">① 请求体（POST 发送的 JSON）</div>' +
+        '<textarea class="neta-body" rows="2" placeholder=\'{"value": "{{ value }}"}\'>' + escHtml(body) + '</textarea>' +
+      '</div>' +
+      '<div class="hds-neta-part">' +
+        '<div class="hds-neta-part-title">② 响应成功判定（用返回 JSON 判断本次是否成功）</div>' +
+        '<div class="hds-neta-success-grid">' +
+          '<div><label>响应节点路径（可空=根节点）</label>' +
+            '<input type="text" class="neta-node" value="' + escAttr(s.node || '') + '" placeholder="如 data"></div>' +
+          '<div><label>节点下的字段</label>' +
+            '<input type="text" class="neta-field" value="' + escAttr(s.field || '') + '" placeholder="如 code / ok"></div>' +
+          '<div><label>字段值等于（文本）</label>' +
+            '<input type="text" class="neta-equals" value="' + escAttr(eq) + '" placeholder="如 0 / true / ok"></div>' +
+        '</div>' +
+        '<div class="hds-neta-success-example">示例：响应 <code>{"data":{"ok":true}}</code> → 节点路径 <code>data</code>、字段 <code>ok</code>、期望值 <code>true</code></div>' +
+      '</div>' +
+      '<div class="hds-neta-part">' +
+        '<div class="hds-neta-part-title">③ 响应状态回写路径（可选）</div>' +
+        '<input type="text" class="neta-state-path" value="' + escAttr(entry.state_path || '') + '" placeholder="如 data.state；留空则保持操作后的状态">' +
+      '</div>' +
+      '<div class="hds-neta-card-foot">' +
+        '<button type="button" class="btn-accent hds-neta-test-btn" data-test-mode="' + escAttr(testMode) +
+          '" data-test-key="' + escAttr(testKey) + '" onclick="testHelperNetAction(this)">📡 测试此请求</button>' +
+        (opts.removable ? '<button type="button" class="btn-del hds-neta-remove-btn" onclick="this.closest(\'.hds-neta-card\').remove()">移除</button>' : '') +
+        '<span class="hint neta-test-result"></span>' +
+      '</div>' +
+    '</div>' +
+  '</details>';
+}
+
+function addHelperNetValueEntry(value, entry) {
+  var wrap = document.getElementById('helperNetValueEntries');
+  if (!wrap) return;
+  var tmp = document.createElement('div');
+  tmp.innerHTML = _netActionCardHtml('特定值请求体', entry || {}, {
+    showValue: true, removable: true, value: value || '',
+    badge: '命中当值时优先使用此请求体', testMode: 'value'
+  });
+  if (tmp.firstChild) wrap.appendChild(tmp.firstChild);
+}
+
+function renderHelperNetActionCards(type, actions) {
+  var wrap = document.getElementById('helperNetActionCards');
+  if (!wrap) return;
+  actions = actions || _netActionDefaults(type);
+  var valuesSection = document.getElementById('helperNetValueSection');
+  var valuesWrap = document.getElementById('helperNetValueEntries');
+  var html = '';
+  if (type === 'net_switch') {
+    var onEntry = actions.on || _netActionDefaults(type).on;
+    var offEntry = actions.off || _netActionDefaults(type).off;
+    html += _netActionCardHtml('开（ON）', onEntry, {
+      keyAttr: ' data-action-key="on"', cls: 'is-on',
+      badge: '打开开关时发送并校验', testMode: 'switch', testKey: 'on'
+    });
+    html += _netActionCardHtml('关（OFF）', offEntry, {
+      keyAttr: ' data-action-key="off"', cls: 'is-off',
+      badge: '关闭开关时发送并校验', testMode: 'switch', testKey: 'off'
+    });
+    if (valuesSection) valuesSection.style.display = 'none';
+    if (valuesWrap) valuesWrap.innerHTML = '';
+  } else if (type === 'net_button') {
+    var pressEntry = actions.press || _netActionDefaults(type).press;
+    html += _netActionCardHtml('按下（PRESS）', pressEntry, {
+      keyAttr: ' data-action-key="press"',
+      badge: '点击按钮时发送并校验', testMode: 'button', testKey: 'press'
+    });
+    if (valuesSection) valuesSection.style.display = 'none';
+    if (valuesWrap) valuesWrap.innerHTML = '';
+  } else {
+    var defaults = _netActionDefaults(type);
+    var defEntry = actions.default || defaults.default;
+    html += _netActionCardHtml('默认请求体', defEntry, {
+      keyAttr: ' data-action-key="default"',
+      badge: '未命中特定值时使用', testMode: 'default'
+    });
+    if (valuesSection) valuesSection.style.display = '';
+    if (valuesWrap) {
+      valuesWrap.innerHTML = '';
+      var vals = actions.values || {};
+      Object.keys(vals).forEach(function (k) { addHelperNetValueEntry(k, vals[k]); });
+    }
+  }
+  wrap.innerHTML = html;
+}
+
+function _readHelperNetActionCards(strict) {
+  var type = document.getElementById('helperNetType').value;
+  var wrap = document.getElementById('helperNetActionCards');
+  if (!wrap) throw new Error('未找到请求体配置区域');
+  function readCard(card, label, valueRequired) {
+    var body = String((card.querySelector('.neta-body') || {}).value || '').trim();
+    var node = String((card.querySelector('.neta-node') || {}).value || '').trim();
+    var field = String((card.querySelector('.neta-field') || {}).value || '').trim();
+    var equals = String((card.querySelector('.neta-equals') || {}).value || '').trim();
+    var statePath = String((card.querySelector('.neta-state-path') || {}).value || '').trim();
+    var value = '';
+    if (valueRequired) {
+      value = String((card.querySelector('.neta-value') || {}).value || '').trim();
+      if (!strict && !value) return null;
+      if (!value) throw new Error('特定值请求体需填写「当值」');
+    }
+    if (!body) throw new Error(label + '请求体不能为空');
+    var success = null;
+    if (field || equals) {
+      if (!field) throw new Error(label + '的成功判定缺少字段');
+      if (equals === '') throw new Error(label + '的成功判定缺少期望值');
+      success = { node: node, field: field, equals: equals };
+    } else if (strict) {
+      throw new Error(label + '需填写响应成功判定（节点路径 / 字段 / 期望值）');
+    }
+    return {
+      body: body,
+      success: success,
+      state_path: statePath,
+      _value: value
+    };
+  }
+  function clean(entry) {
+    return { body: entry.body, success: entry.success, state_path: entry.state_path };
+  }
+  var result = {};
+  if (type === 'net_switch') {
+    ['on', 'off'].forEach(function (k) {
+      var card = wrap.querySelector('.hds-neta-card[data-action-key="' + k + '"]');
+      var label = k === 'on' ? '开（on）' : '关（off）';
+      if (!card) throw new Error('缺少' + label + '请求体配置');
+      result[k] = clean(readCard(card, label, false));
+    });
+    return result;
+  }
+  if (type === 'net_button') {
+    var pcard = wrap.querySelector('.hds-neta-card[data-action-key="press"]');
+    if (!pcard) throw new Error('缺少按下（press）请求体配置');
+    result.press = clean(readCard(pcard, '按下（press）', false));
+    return result;
+  }
+  var dcard = wrap.querySelector('.hds-neta-card[data-action-key="default"]');
+  if (!dcard) throw new Error('缺少默认请求体配置');
+  result.default = clean(readCard(dcard, '默认请求体', false));
+  var values = {};
+  var vwrap = document.getElementById('helperNetValueEntries');
+  if (vwrap) {
+    Array.prototype.forEach.call(vwrap.querySelectorAll('.hds-neta-card'), function (card) {
+      var label = '特定值请求体';
+      var ve = readCard(card, label, true);
+      if (!ve) return;
+      values[ve._value] = clean(ve);
+    });
+  }
+  result.values = values;
+  return result;
+}
+
+function onHelperNetTypeChange() {
+  var t = document.getElementById('helperNetType').value;
+  var div = document.getElementById('helperNetExtraFields');
+  _updateHelperEntityPrefix('network');
+  if (!div) return;
+  if (t === 'net_switch') {
+    div.innerHTML = '<div class="form-grid">' +
+      '<div><label>初始状态</label><select id="helperNetState" style="width:100%"><option value="">OFF</option><option value="on">ON</option></select></div>' +
+      '</div>';
+  } else if (t === 'net_number') {
+    div.innerHTML = '<div class="form-grid">' +
+      '<div><label>最小值</label><input type="number" id="helperNetMin" value="0" style="width:100%"></div>' +
+      '<div><label>最大值</label><input type="number" id="helperNetMax" value="100" style="width:100%"></div>' +
+      '<div><label>步长</label><input type="number" id="helperNetStep" value="1" step="0.1" style="width:100%"></div>' +
+      '<div><label>单位</label><input type="text" id="helperNetUnit" placeholder="个/%" style="width:100%"></div>' +
+      '<div class="full"><label>初始值</label><input type="number" id="helperNetValue" style="width:100%"></div>' +
+      '</div>';
+  } else if (t === 'net_select') {
+    div.innerHTML = '<div class="form-grid">' +
+      '<div class="full"><label>选项（逗号分隔）</label><input type="text" id="helperNetOptions" value="选项1,选项2,选项3" style="width:100%"></div>' +
+      '<div><label>默认选项</label><input type="text" id="helperNetOptionDef" style="width:100%"></div>' +
+      '</div>';
+  } else if (t === 'net_text') {
+    div.innerHTML = '<div class="form-grid">' +
+      '<div class="full"><label>初始文本</label><input type="text" id="helperNetText" style="width:100%"></div>' +
+      '</div>';
+  } else if (t === 'net_button') {
+    div.innerHTML = '<div class="hint">按钮无状态，每次按下都会向动作地址发送 POST 请求。</div>';
+  } else {
+    div.innerHTML = '';
+  }
+  renderHelperNetActionCards(t, _netActionDefaults(t));
+}
+
+function resetHelperModalForCreate() {
+  helperEditingId = '';
+  helperEditingSourceType = '';
+  helperEditingIsNetwork = false;
+  _setHelperModalTab('local');
+  _helperSetFormMode('create');
+
+  ['helperTabBtnLocal', 'helperTabBtnNetwork'].forEach(function (id) {
+    var b = document.getElementById(id); if (b) b.disabled = false;
+  });
+  var localType = document.getElementById('helperNewType');
+  if (localType) { localType.disabled = false; localType.value = 'input_boolean'; }
+  var localEid = document.getElementById('helperNewEntityId');
+  if (localEid) { localEid.disabled = false; localEid.readOnly = false; localEid.value = ''; }
+  ['helperNewName', 'helperNewIcon'].forEach(function (id) {
+    var el = document.getElementById(id); if (el) el.value = '';
+  });
+  onHelperNewTypeChange();
+
+  var netType = document.getElementById('helperNetType');
+  if (netType) { netType.disabled = false; netType.value = 'net_switch'; }
+  var netEid = document.getElementById('helperNetEntityId');
+  if (netEid) { netEid.disabled = false; netEid.readOnly = false; netEid.value = ''; }
+  ['helperNetName', 'helperNetIcon', 'helperNetUrl', 'helperNetHeaders',
+   'helperNetPollUrl', 'helperNetPollPath'].forEach(function (id) {
+    var el = document.getElementById(id); if (el) el.value = '';
+  });
+  var timeoutEl = document.getElementById('helperNetTimeout'); if (timeoutEl) timeoutEl.value = '10';
+  var sslEl = document.getElementById('helperNetVerifySsl'); if (sslEl) sslEl.value = '1';
+  var pollChk = document.getElementById('helperNetPollEnabled'); if (pollChk) pollChk.checked = false;
+  var pollInt = document.getElementById('helperNetPollInterval'); if (pollInt) pollInt.value = '30';
+  var pollTh = document.getElementById('helperNetPollThreshold'); if (pollTh) pollTh.value = '3';
+  onHelperNetTypeChange();
+}
+
 async function createHelper() {
-  var t = document.getElementById('helperNewType').value;
-  var suffix = (document.getElementById('helperNewEntityId').value || '').trim();
-  if (!suffix || suffix.indexOf('.') >= 0) { showToast('请填写纯后段实体 ID（不含点）', false); return; }
-  var domain = helperTargetDomain(t);
-  var entityId = domain + '.' + suffix;
+  await submitHelperForm();
+}
+
+function _helperLocalSuffixOf(entityId) {
+  var s = String(entityId || '');
+  var i = s.indexOf('.');
+  return i >= 0 ? s.slice(i + 1) : s;
+}
+
+function _collectHelperLocalBody(entityId, sourceType) {
+  var t = sourceType || document.getElementById('helperNewType').value;
   var body = {
     source_type: t,
     entity_id: entityId,
     device_name: (document.getElementById('helperNewName').value || '').trim(),
     icon: (document.getElementById('helperNewIcon').value || '').trim() || null,
   };
-  // 按类型收集附加参数
   if (t === 'input_boolean' || t === 'binary_sensor') {
     body.state = document.getElementById('helperNewState') ? document.getElementById('helperNewState').value : '';
   } else if (t === 'input_number' || t === 'counter') {
@@ -2090,41 +2446,331 @@ async function createHelper() {
     if (!isNaN(val)) body.value = val;
   } else if (t === 'input_select') {
     var opts = (document.getElementById('helperNewOptions').value || '')
-      .split(',').map(function(s) { return s.trim(); }).filter(function(s) { return s; });
-    if (!opts.length) { showToast('请至少填写一个选项', false); return; }
+      .replace(/，/g, ',').split(',').map(function (s) { return s.trim(); }).filter(function (s) { return s; });
+    if (!opts.length) throw new Error('请至少填写一个选项');
     body.options = opts;
     var def = (document.getElementById('helperNewOptionDef').value || '').trim();
     if (def && opts.indexOf(def) >= 0) body.current_option = def;
   } else if (t === 'input_text') {
     body.value = document.getElementById('helperNewText') ? document.getElementById('helperNewText').value : '';
   }
+  return body;
+}
 
-  try {
-    var resp = await fetch(HELPER_API, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    var json = await resp.json();
-    if (json.success) {
-      showToast('✅ 已创建 ' + entityId, true);
-      document.getElementById('helperNewEntityId').value = '';
-      document.getElementById('helperNewName').value = '';
-      document.getElementById('helperNewIcon').value = '';
-      loadHelpers();
-    } else {
-      showToast('创建失败: ' + (json.error || '未知错误'), false);
+function _collectHelperNetConfig(strict) {
+  var url = (document.getElementById('helperNetUrl').value || '').trim();
+  if (!url) throw new Error('请填写动作地址 URL');
+  var headersRaw = (document.getElementById('helperNetHeaders').value || '').trim();
+  var headers = {};
+  if (headersRaw) {
+    try { headers = JSON.parse(headersRaw); }
+    catch (e) { throw new Error('请求头需为合法 JSON 对象'); }
+    if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
+      throw new Error('请求头需为 JSON 对象，例如 {"Authorization":"Bearer xxx"}');
     }
-  } catch(e) {
-    showToast('请求失败', false);
+  }
+  var timeout = parseFloat(document.getElementById('helperNetTimeout').value);
+  if (!isFinite(timeout) || timeout <= 0) timeout = 10;
+  var pollInterval = parseInt(document.getElementById('helperNetPollInterval').value, 10);
+  if (!isFinite(pollInterval) || pollInterval < 10) pollInterval = 30;
+  var pollThreshold = parseInt(document.getElementById('helperNetPollThreshold').value, 10);
+  if (!isFinite(pollThreshold) || pollThreshold < 1) pollThreshold = 3;
+  var actions = _readHelperNetActionCards(strict === true);
+  return {
+    url: url,
+    headers: headers,
+    timeout: timeout,
+    verify_ssl: (document.getElementById('helperNetVerifySsl').value || '1') === '1',
+    actions: actions,
+    poll: {
+      enabled: !!(document.getElementById('helperNetPollEnabled') || {}).checked,
+      url: (document.getElementById('helperNetPollUrl').value || '').trim(),
+      interval: pollInterval,
+      state_path: (document.getElementById('helperNetPollPath').value || '').trim(),
+      fail_threshold: pollThreshold,
+    },
+  };
+}
+
+function _collectHelperNetBody(entityId, sourceType) {
+  var t = sourceType || document.getElementById('helperNetType').value;
+  var body = {
+    source_type: t,
+    entity_id: entityId,
+    device_name: (document.getElementById('helperNetName').value || '').trim(),
+    icon: (document.getElementById('helperNetIcon').value || '').trim() || null,
+  };
+  if (t === 'net_switch') {
+    body.state = document.getElementById('helperNetState') ? document.getElementById('helperNetState').value : '';
+  } else if (t === 'net_number') {
+    body.min = parseFloat(document.getElementById('helperNetMin').value);
+    if (!isFinite(body.min)) body.min = 0;
+    body.max = parseFloat(document.getElementById('helperNetMax').value);
+    if (!isFinite(body.max)) body.max = 100;
+    body.step = parseFloat(document.getElementById('helperNetStep').value);
+    if (!isFinite(body.step) || body.step <= 0) body.step = 1;
+    body.unit = (document.getElementById('helperNetUnit').value || '').trim() || null;
+    var numVal = parseFloat(document.getElementById('helperNetValue').value);
+    if (isFinite(numVal)) body.value = numVal;
+  } else if (t === 'net_select') {
+    var opts = (document.getElementById('helperNetOptions').value || '')
+      .replace(/，/g, ',').split(',').map(function (s) { return s.trim(); }).filter(function (s) { return s; });
+    if (!opts.length) throw new Error('请至少填写一个选项');
+    body.options = opts;
+    var def = (document.getElementById('helperNetOptionDef').value || '').trim();
+    if (def && opts.indexOf(def) >= 0) body.current_option = def;
+    else body.current_option = opts[0];
+  } else if (t === 'net_text') {
+    body.value = document.getElementById('helperNetText') ? document.getElementById('helperNetText').value : '';
+  }
+  body.network = _collectHelperNetConfig(true);
+  return body;
+}
+
+async function _helperSubmitRequest(body, isEdit) {
+  var opts = {
+    method: isEdit ? 'PUT' : 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  };
+  var resp = await fetch(HELPER_API, opts);
+  var json = await resp.json();
+  if (!json.success) {
+    showToast((isEdit ? '保存失败: ' : '创建失败: ') + (json.error || '未知错误'), false);
+    return;
+  }
+  showToast(json.message || (isEdit ? '已更新' : '已创建'), true);
+  resetHelperModalForCreate();
+  hdsCloseModalFor('helperCreateSection');
+  loadHelpers();
+}
+
+async function submitHelperForm() {
+  var isEdit = !!helperEditingId;
+  var isNet = isEdit ? helperEditingIsNetwork : (helperModalTab === 'network');
+  try {
+    if (isNet) {
+      var t = isEdit ? helperEditingSourceType : document.getElementById('helperNetType').value;
+      var entityId = isEdit ? helperEditingId : '';
+      if (!isEdit) {
+        var suffix = (document.getElementById('helperNetEntityId').value || '').trim();
+        if (!suffix || suffix.indexOf('.') >= 0) { showToast('请填写纯后段实体 ID（不含点）', false); return; }
+        if (!/^[a-z0-9_]+$/.test(suffix)) { showToast('实体 ID 后段只能包含小写字母 / 数字 / 下划线', false); return; }
+        entityId = helperTargetDomain(t) + '.' + suffix;
+      }
+      var body = _collectHelperNetBody(entityId, t);
+      await _helperSubmitRequest(body, isEdit);
+    } else {
+      var lt = isEdit ? helperEditingSourceType : document.getElementById('helperNewType').value;
+      var leid = isEdit ? helperEditingId : '';
+      if (!isEdit) {
+        var lsuffix = (document.getElementById('helperNewEntityId').value || '').trim();
+        if (!lsuffix || lsuffix.indexOf('.') >= 0) { showToast('请填写纯后段实体 ID（不含点）', false); return; }
+        if (!/^[a-z0-9_]+$/.test(lsuffix)) { showToast('实体 ID 后段只能包含小写字母 / 数字 / 下划线', false); return; }
+        leid = helperTargetDomain(lt) + '.' + lsuffix;
+      }
+      var lbody = _collectHelperLocalBody(leid, lt);
+      await _helperSubmitRequest(lbody, isEdit);
+    }
+  } catch (e) {
+    showToast((e && e.message) ? e.message : '请求失败', false);
   }
 }
 
-// 通用：标题栏按钮切换下方表单区展开/收起（默认隐藏）
-function toggleCreateSection(secId, btnId, openText, closeText, focusId, force) {
+async function testHelperNetAction(btn) {
+  var card = btn ? btn.closest('.hds-neta-card') : null;
+  var resultEl = card ? card.querySelector('.neta-test-result') : null;
+  try {
+    var t = document.getElementById('helperNetType').value;
+    var suffix = (document.getElementById('helperNetEntityId').value || '').trim();
+    var eid = helperEditingId || (helperTargetDomain(t) + '.' + (suffix || 'test'));
+    var mode = (btn && btn.dataset && btn.dataset.testMode) || 'default';
+    var key = (btn && btn.dataset && btn.dataset.testKey) || '';
+    var actionKey = mode === 'switch' ? key : (mode === 'button' ? 'press' : (mode === 'value' ? 'value' : 'default'));
+    var actionValue = null;
+    if (mode === 'value') {
+      actionValue = String((card && card.querySelector('.neta-value') || {}).value || '').trim();
+      if (!actionValue) throw new Error('请先填写「当值」再测试');
+    }
+    var network = _collectHelperNetConfig(false);
+    var testValue = '';
+    if (t === 'net_switch') {
+      testValue = key || 'on';
+    } else if (t === 'net_number') {
+      testValue = (document.getElementById('helperNetValue') || {}).value;
+      if (testValue === '' || testValue == null) testValue = 0;
+    } else if (t === 'net_select') {
+      var opts = (document.getElementById('helperNetOptions') || {}).value || '';
+      testValue = (document.getElementById('helperNetOptionDef') || {}).value
+        || opts.replace(/，/g, ',').split(',')[0] || '';
+    } else if (t === 'net_text') {
+      testValue = (document.getElementById('helperNetText') || {}).value || '';
+    } else {
+      testValue = 'press';
+    }
+    if (mode === 'value') testValue = actionValue;
+    if (resultEl) resultEl.textContent = '发送中…';
+    var resp = await fetch(HELPER_API + '/test', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source_type: t, entity_id: eid, network: network,
+        test_value: testValue, action_key: actionKey, action_value: actionValue,
+      }),
+    });
+    var json = await resp.json();
+    if (!json.success) {
+      if (resultEl) resultEl.textContent = '❌ ' + (json.error || '测试失败');
+      return;
+    }
+    var d = json.data || {};
+    var preview = String(d.response || '').replace(/\s+/g, ' ').slice(0, 160);
+    if (d.ok) {
+      if (resultEl) resultEl.textContent = '✅ HTTP ' + d.status + ' · ' + d.elapsed_ms + 'ms' + (preview ? ' · ' + preview : '');
+    } else {
+      if (resultEl) resultEl.textContent = '❌ ' + (d.error || '失败') + (d.status ? ' (HTTP ' + d.status + ')' : '') + (preview ? ' · ' + preview : '');
+    }
+  } catch (e) {
+    if (resultEl) resultEl.textContent = '❌ ' + ((e && e.message) ? e.message : '测试请求失败');
+  }
+}
+
+function editHelper(entityId) {
+  var items = window.__helperConfigsCache || [];
+  var item = items.find(function (x) { return x.entity_id === entityId; });
+  if (!item) { showToast('未找到辅助元素配置，请先刷新列表', false); return; }
+  resetHelperModalForCreate();
+  helperEditingId = entityId;
+  helperEditingSourceType = item.source_type || '';
+  helperEditingIsNetwork = !!item.is_network;
+  _helperSetFormMode('edit');
+  var editTab = helperEditingIsNetwork ? 'network' : 'local';
+  _setHelperModalTab(editTab);
+  ['helperTabBtnLocal', 'helperTabBtnNetwork'].forEach(function (id) {
+    var b = document.getElementById(id); if (b) b.disabled = true;
+  });
+  var targetFocus = '';
+  if (helperEditingIsNetwork) {
+    var netType = document.getElementById('helperNetType');
+    if (netType) { netType.disabled = true; netType.value = helperEditingSourceType; }
+    onHelperNetTypeChange();
+    var netEid = document.getElementById('helperNetEntityId');
+    if (netEid) { netEid.disabled = true; netEid.value = _helperLocalSuffixOf(entityId); }
+    var netName = document.getElementById('helperNetName');
+    if (netName) { netName.value = item.device_name || ''; targetFocus = 'helperNetName'; }
+    var netIcon = document.getElementById('helperNetIcon');
+    if (netIcon) netIcon.value = item.icon || '';
+    // 类型专属字段
+    if (helperEditingSourceType === 'net_switch') {
+      var st = document.getElementById('helperNetState'); if (st) st.value = item.initial_on ? 'on' : '';
+    } else if (helperEditingSourceType === 'net_number') {
+      var setN = function (id, v) { var el = document.getElementById(id); if (el && v != null) el.value = v; };
+      setN('helperNetMin', item.min); setN('helperNetMax', item.max);
+      setN('helperNetStep', item.step); setN('helperNetUnit', item.unit || '');
+      setN('helperNetValue', item.value);
+    } else if (helperEditingSourceType === 'net_select') {
+      var optsEl = document.getElementById('helperNetOptions');
+      if (optsEl) optsEl.value = (item.options || []).join(',');
+      var defEl = document.getElementById('helperNetOptionDef');
+      if (defEl) defEl.value = item.current_option || '';
+    } else if (helperEditingSourceType === 'net_text') {
+      var txtEl = document.getElementById('helperNetText');
+      if (txtEl) txtEl.value = item.value || '';
+    }
+    var net = item.network || {};
+    var setV = function (id, v) { var el = document.getElementById(id); if (el && v != null) el.value = v; };
+    setV('helperNetUrl', net.url || '');
+    var hdrEl = document.getElementById('helperNetHeaders');
+    if (hdrEl) {
+      var hdrs = (net.headers && typeof net.headers === 'object') ? net.headers : {};
+      hdrEl.value = Object.keys(hdrs).length ? JSON.stringify(hdrs) : '';
+    }
+    setV('helperNetTimeout', net.timeout != null ? net.timeout : 10);
+    var sslEl = document.getElementById('helperNetVerifySsl');
+    if (sslEl) sslEl.value = (net.verify_ssl === false || net.verify_ssl === 0) ? '0' : '1';
+    renderHelperNetActionCards(helperEditingSourceType, net.actions || _netActionDefaults(helperEditingSourceType));
+    var poll = net.poll || {};
+    var pollChk = document.getElementById('helperNetPollEnabled');
+    if (pollChk) pollChk.checked = !!poll.enabled;
+    setV('helperNetPollUrl', (poll.url && poll.url !== net.url) ? poll.url : '');
+    setV('helperNetPollInterval', poll.interval != null ? poll.interval : 30);
+    setV('helperNetPollPath', poll.state_path || '');
+    setV('helperNetPollThreshold', poll.fail_threshold != null ? poll.fail_threshold : 3);
+    } else {
+    var localType = document.getElementById('helperNewType');
+    if (localType) { localType.disabled = true; localType.value = helperEditingSourceType; }
+    onHelperNewTypeChange();
+    var localEid = document.getElementById('helperNewEntityId');
+    if (localEid) { localEid.disabled = true; localEid.value = _helperLocalSuffixOf(entityId); }
+    var localName = document.getElementById('helperNewName');
+    if (localName) { localName.value = item.device_name || ''; targetFocus = 'helperNewName'; }
+    var localIcon = document.getElementById('helperNewIcon');
+    if (localIcon) localIcon.value = item.icon || '';
+    if (helperEditingSourceType === 'input_boolean' || helperEditingSourceType === 'binary_sensor') {
+      var lstate = document.getElementById('helperNewState'); if (lstate) lstate.value = item.initial_on ? 'on' : '';
+    } else if (helperEditingSourceType === 'input_number' || helperEditingSourceType === 'counter') {
+      var setLN = function (id, v) { var el = document.getElementById(id); if (el && v != null) el.value = v; };
+      setLN('helperNewMin', item.min); setLN('helperNewMax', item.max);
+      setLN('helperNewStep', item.step); setLN('helperNewUnit', item.unit || '');
+      setLN('helperNewValue', item.value);
+    } else if (helperEditingSourceType === 'input_select') {
+      var lopts = document.getElementById('helperNewOptions');
+      if (lopts) lopts.value = (item.options || []).join(',');
+      var ldef = document.getElementById('helperNewOptionDef');
+      if (ldef) ldef.value = item.current_option || '';
+    } else if (helperEditingSourceType === 'input_text') {
+      var ltxt = document.getElementById('helperNewText');
+      if (ltxt) ltxt.value = item.value || '';
+    }
+  }
+  _sectionModalToggle('helperCreateSection', 'helperCreateToggle',
+    '➕ 新建辅助元素', '✕ 收起新建', targetFocus, true, 880);
+}
+
+function cancelHelperEdit() {
+  resetHelperModalForCreate();
+  hdsCloseModalFor('helperCreateSection');
+}
+
+// 需要改为弹窗打开的新增/编辑表单 section 及宽度
+const _MODAL_SECTION_WIDTHS = {
+  devCreateSection: 860, envCreateSection: 880, esCreateSection: 820,
+  exportCreateSection: 820, fileSrcCreateSection: 820, apiSrcCreateSection: 820,
+  pushCreateSection: 820, bridgeConnCreateSection: 760, bridgeEntityCreateSection: 760,
+  pmCreateSection: 760, xiaoaiCreateSection: 760, printerCreateSection: 760,
+};
+function _sectionModalToggle(secId, btnId, openText, closeText, focusId, force, width) {
   const sec = document.getElementById(secId);
   const btn = document.getElementById(btnId);
+  if (!sec) return false;
+  const show = (force === undefined) ? !HdsModal.hasNode(sec) : !!force;
+  if (!show) {
+    if (HdsModal.hasNode(sec)) HdsModal.close();
+    sec.style.display = 'none';
+    if (btn) btn.textContent = openText;
+    return false;
+  }
+  sec.style.display = '';
+  const titleEl = sec.querySelector('h3, h4');
+  if (btn) btn.textContent = closeText;
+  HdsModal.open({
+    titleEl: titleEl,
+    title: (openText || '').replace(/^[➕＋+✕]\s*/, ''),
+    width: width || 780,
+    nodes: [sec],
+    focusId: focusId,
+    onClose: function () { sec.style.display = 'none'; if (btn) btn.textContent = openText; },
+  });
+  return true;
+}
+// 通用：标题栏按钮切换下方表单区展开/收起（新增加/编辑弹窗；其它区段保持内联展开）
+function toggleCreateSection(secId, btnId, openText, closeText, focusId, force) {
+  const sec = document.getElementById(secId);
   if (!sec) return;
+  if (Object.prototype.hasOwnProperty.call(_MODAL_SECTION_WIDTHS, secId)) {
+    _sectionModalToggle(secId, btnId, openText, closeText, focusId, force, _MODAL_SECTION_WIDTHS[secId]);
+    return;
+  }
+  const btn = document.getElementById(btnId);
   const show = (force === undefined) ? (sec.style.display === 'none') : !!force;
   sec.style.display = show ? '' : 'none';
   if (btn) btn.textContent = show ? closeText : openText;
@@ -2138,19 +2784,11 @@ function toggleCreateSection(secId, btnId, openText, closeText, focusId, force) 
 
 // 新建辅助元素表单：默认隐藏，点标题栏按钮展开/收起
 function toggleHelperCreate(force) {
-  const sec = document.getElementById('helperCreateSection');
-  const btn = document.getElementById('helperCreateToggle');
-  if (!sec) return;
-  const show = (force === undefined) ? sec.style.display === 'none' : !!force;
-  sec.style.display = show ? '' : 'none';
-  if (btn) btn.textContent = show ? '✕ 收起新建' : '➕ 新建辅助元素';
-  if (show) {
-    try {
-      sec.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      const inp = document.getElementById('helperNewEntityId');
-      if (inp) inp.focus();
-    } catch (e) { /* ignore */ }
-  }
+  var sec = document.getElementById('helperCreateSection');
+  var willShow = (force === undefined) ? !HdsModal.hasNode(sec) : !!force;
+  if (willShow) resetHelperModalForCreate();
+  _sectionModalToggle('helperCreateSection', 'helperCreateToggle',
+    '➕ 新建辅助元素', '✕ 收起新建', 'helperNewEntityId', force, 880);
 }
 
 async function loadHelpers() {
@@ -2159,11 +2797,12 @@ async function loadHelpers() {
     var resp = await fetch(HELPER_API);
     var json = await resp.json();
     var items = json.data || [];
+    window.__helperConfigsCache = items;
     setSubTabBadge('helper', items.length);
     var hintEl = document.getElementById('helperListHint');
     if (hintEl) hintEl.textContent = '共 ' + items.length + ' 个';
     if (!items.length) {
-      div.innerHTML = '<div class="empty" style="padding:14px">暂无辅助元素，可在「📦 备份迁移」中扫描导入原生 HA 辅助元素，或点右上角新建。</div>';
+      div.innerHTML = '<div class="empty" style="padding:14px">暂无辅助元素，可在「📦 备份迁移」中扫描导入原生 HA 辅助元素，或点右上角新建（支持本地 / 网络辅助元素）。</div>';
       return;
     }
     var html = '<div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">' +
@@ -2171,16 +2810,38 @@ async function loadHelpers() {
       '<button class="btn-del" style="font-size:11px;padding:2px 8px" onclick="batchDelHelpers()">🗑 删除选中</button>' +
       '<span class="hint" id="batchCnt-helperTable">共 ' + items.length + ' 条</span></div>' +
       '<div class="table-wrap"><table id="helperTable" class="auto-fit"><thead><tr>' +
-      '<th style="width:30px"></th><th>实体 ID</th><th>源类型</th><th>源实体</th><th>名称</th><th style="width:70px">操作</th>' +
+      '<th style="width:30px"></th><th>实体 ID</th><th>类型</th><th>名称</th><th>动作地址 / 源实体</th><th style="width:120px">操作</th>' +
       '</tr></thead><tbody>';
     items.forEach(function(d) {
+      var isNet = !!d.is_network;
+      var typeLabel = HELPER_TYPE_LABELS[d.source_type] || d.source_type;
+      var typeCell = (isNet
+        ? '<span style="display:inline-block;font-size:10px;padding:1px 5px;border-radius:999px;background:rgba(64,158,255,.18);color:var(--accent);margin-right:4px">网络</span>'
+        : '') + escHtml(typeLabel);
+      var targetCell = '';
+      if (isNet) {
+        var url = d.network_url || ((d.network && d.network.url) || '');
+        var errTxt = d.last_error ? String(d.last_error) : '';
+        targetCell = '<span style="font-size:11px;color:var(--text2);word-break:break-all">' + escHtml(url) + '</span>';
+        if (d.available === false) {
+          targetCell += ' <span style="font-size:10px;color:var(--accent)">[不可用]</span>';
+        }
+        if (errTxt) {
+          targetCell += '<div style="font-size:10px;color:var(--accent);word-break:break-all" title="' + escAttr(errTxt) + '">' + escHtml(errTxt.length > 80 ? errTxt.slice(0, 80) + '…' : errTxt) + '</div>';
+        }
+      } else {
+        targetCell = '<code style="font-size:11px;color:var(--text2)">' + escHtml(d.source_entity_id || '-') + '</code>';
+      }
       html += '<tr>' +
         '<td><input type="checkbox" class="row-check" value="' + escAttr(d.entity_id) + '" onchange="updateBatchCnt(\'helperTable\')"></td>' +
         '<td><code>' + escHtml(d.entity_id) + '</code></td>' +
-        '<td style="font-size:12px">' + escHtml(d.source_type) + '</td>' +
-        '<td><code style="font-size:11px;color:var(--text2)">' + escHtml(d.source_entity_id) + '</code></td>' +
-        '<td>' + escHtml(d.device_name) + '</td>' +
-        '<td><button class="btn-del" style="font-size:11px;padding:2px 7px" onclick="delHelper(\'' + escJsAttr(d.entity_id) + '\')">🗑 删除</button></td>' +
+        '<td style="font-size:12px">' + typeCell + '</td>' +
+        '<td>' + escHtml(d.device_name || '') + '</td>' +
+        '<td>' + targetCell + '</td>' +
+        '<td style="white-space:nowrap">' +
+          '<button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="editHelper(\'' + escJsAttr(d.entity_id) + '\')">✏ 编辑</button> ' +
+          '<button class="btn-del" style="font-size:11px;padding:2px 7px" onclick="delHelper(\'' + escJsAttr(d.entity_id) + '\')">🗑 删除</button>' +
+        '</td>' +
         '</tr>';
     });
     html += '</tbody></table></div>';
@@ -2258,13 +2919,20 @@ async function scanNativeHelpers() {
 
 async function exportImportedHelpers() {
   try {
-    var resp = await fetch(HELPER_API + '/export');
+    var includeSecrets = !!(document.getElementById('helperExportIncludeSecrets') || {}).checked;
+    if (includeSecrets) {
+      var ok = await HdsDialog.confirm('导出文件将包含网络辅助元素的请求头 / Token 明文，\n请妥善保管导出文件。确定继续？');
+      if (!ok) return;
+    }
+    var url = HELPER_API + '/export' + (includeSecrets ? '?include_secrets=1' : '');
+    var resp = await fetch(url);
     var json = await resp.json();
     if (!json.success || !json.data) { showToast('导出失败: ' + (json.error || '未知错误'), false); return; }
     var items = (json.data.items) || [];
     if (!items.length) { showToast('当前没有已导入的辅助元素', false); return; }
     downloadHelperJson(json.data, 'helper_elements_exported');
-    showToast('✅ 已导出 ' + items.length + ' 个辅助元素（含状态）', true);
+    showToast('✅ 已导出 ' + items.length + ' 个辅助元素（含状态'
+      + (includeSecrets ? '，含 Token/请求头' : '，未含 Token/请求头') + '）', true);
   } catch(e) { showToast('导出请求失败', false); }
 }
 
@@ -2406,7 +3074,8 @@ async function editPowerMeter(entityId) {
     var unitSel = document.getElementById('pmUnit');
     if (unitSel) unitSel.value = (d.unit || 'W');
     showToast('已带出原配置，修改后点「登记并生成实体」即可沿用历史数据', true);
-    document.getElementById('pmEntityId').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    toggleCreateSection('pmCreateSection', 'pmCreateToggle',
+      '➕ 登记功率实体', '✕ 收起登记', 'pmEntityId', true);
   } catch(e) { showToast('请求失败', false); }
 }
 
@@ -2605,6 +3274,7 @@ async function createPowerMeter() {
       syncPmDailyEntityId();
       loadPowerMeters();
       loadMonitorPower();
+      hdsCloseModalFor('pmCreateSection');
     } else {
       showToast('登记失败: ' + (json.error || '未知错误'), false);
     }
@@ -3001,6 +3671,7 @@ async function addXiaoaiConfig() {
       document.getElementById('xiaoaiEntityId').value = '';
       document.getElementById('xiaoaiName').value = '';
       loadXiaoaiConfigs();
+      hdsCloseModalFor('xiaoaiCreateSection');
     }
   } catch(e) { showToast('请求失败', false); }
 }
@@ -3265,6 +3936,7 @@ async function addPrinterConfig() {
       document.getElementById('printerStatsEntity').value = '';
       document.getElementById('printerDetailEntity').value = '';
       loadPrinterConfigs();
+      hdsCloseModalFor('printerCreateSection');
     }
   } catch(e) { showToast('请求失败', false); }
 }

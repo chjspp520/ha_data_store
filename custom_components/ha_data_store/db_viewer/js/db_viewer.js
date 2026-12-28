@@ -306,6 +306,151 @@ const HdsDialog = (() => {
   };
 })();
 
+// ============================================================
+//  通用内容弹窗（表单/编辑面板复用）
+//  - 打开时把现有 DOM 节点临时移入弹窗内容区，关闭时还原原位并隐藏；
+//  - 保留原节点 id 与内联事件，原表单的取值/提交/校验逻辑无需改写。
+// ============================================================
+const HdsModal = (() => {
+  let _state = null;
+  function ensureStyle() {
+    if (document.getElementById('hdsModalStyle')) return;
+    const st = document.createElement('style');
+    st.id = 'hdsModalStyle';
+    st.textContent = [
+      '.hds-modal-mask{position:fixed;inset:0;z-index:2000;background:rgba(0,0,0,.58);display:flex;align-items:center;justify-content:center;padding:16px}',
+      '.hds-modal-box{background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:12px;box-shadow:0 18px 60px rgba(0,0,0,.55);max-height:92vh;width:min(780px,94vw);display:flex;flex-direction:column;overflow:hidden}',
+      '.hds-modal-head{display:flex;align-items:center;gap:10px;padding:13px 18px;border-bottom:1px solid var(--border);flex:0 0 auto}',
+      '.hds-modal-title{margin:0;font-size:16px;font-weight:600;color:var(--text);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.hds-modal-x{background:transparent;border:none;color:var(--text2);font-size:18px;line-height:1;cursor:pointer;padding:2px 8px;border-radius:6px}',
+      '.hds-modal-x:hover{background:var(--hover);color:var(--text)}',
+      '.hds-modal-body{padding:14px 18px 18px;overflow:auto;flex:1 1 auto;min-height:0}',
+      '.hds-modal-body > *{display:block}',
+      '.hds-modal-body > * + *{margin-top:12px}',
+      '.hds-modal-body .section{border:none;background:transparent;margin:0;padding:0;box-shadow:none}',
+      '.hds-modal-body .hds-modal-orig-title{display:none!important}',
+    ].join('');
+    document.head.appendChild(st);
+  }
+  function cleanup(silent) {
+    if (!_state) return;
+    const st = _state;
+    _state = null;
+    try { document.removeEventListener('keydown', st.onKey, true); } catch (e) {}
+    try { if (st.obs) st.obs.disconnect(); } catch (e) {}
+    try { if (st.titleEl) st.titleEl.classList.remove('hds-modal-orig-title'); } catch (e) {}
+    (st.entries || []).slice().reverse().forEach(function (ent) {
+      try {
+        ent.node.style.display = 'none';
+        if (ent.parent) {
+          if (ent.next && ent.next.parentNode === ent.parent) ent.parent.insertBefore(ent.node, ent.next);
+          else ent.parent.appendChild(ent.node);
+        }
+      } catch (e) {}
+    });
+    try { st.mask.remove(); } catch (e) {}
+    try { document.body.style.overflow = st.prevOverflow || ''; } catch (e) {}
+    if (!silent && typeof st.onClose === 'function') {
+      try { st.onClose(); } catch (e) {}
+    }
+  }
+  function open(opts) {
+    ensureStyle();
+    cleanup(false);
+    const nodes = (opts && opts.nodes) || [];
+    if (!nodes.length) return null;
+    const width = Number((opts && opts.width) || 780);
+    const mask = document.createElement('div');
+    mask.className = 'hds-modal-mask';
+    mask.innerHTML = '<div class="hds-modal-box" role="dialog" aria-modal="true">'
+      + '<div class="hds-modal-head"><h4 class="hds-modal-title"></h4>'
+      + '<button type="button" class="hds-modal-x" aria-label="关闭">✕</button></div>'
+      + '<div class="hds-modal-body"></div></div>';
+    const box = mask.querySelector('.hds-modal-box');
+    box.style.width = 'min(' + width + 'px, 94vw)';
+    const titleElOut = mask.querySelector('.hds-modal-title');
+    const body = mask.querySelector('.hds-modal-body');
+    const entries = [];
+    nodes.forEach(function (node) {
+      if (!node) return;
+      entries.push({ node: node, parent: node.parentNode, next: node.nextSibling });
+      try { node.style.display = ''; } catch (e) {}
+      body.appendChild(node);
+    });
+    if (!entries.length) return null;
+    let srcTitle = null;
+    if (opts && opts.titleEl && opts.titleEl.parentNode) {
+      srcTitle = opts.titleEl;
+      srcTitle.classList.add('hds-modal-orig-title');
+      titleElOut.textContent = String(srcTitle.textContent || '').trim();
+    } else if (opts && opts.title) {
+      titleElOut.textContent = String(opts.title);
+    } else {
+      const h = body.querySelector('h3, h4');
+      if (h) {
+        srcTitle = h;
+        h.classList.add('hds-modal-orig-title');
+        titleElOut.textContent = String(h.textContent || '').trim();
+      }
+    }
+    if (!titleElOut.textContent) titleElOut.textContent = '';
+    let obs = null;
+    if (srcTitle && typeof MutationObserver !== 'undefined') {
+      try {
+        obs = new MutationObserver(function () {
+          titleElOut.textContent = String(srcTitle.textContent || '').trim();
+        });
+        obs.observe(srcTitle, { childList: true, subtree: true, characterData: true });
+      } catch (e) { obs = null; }
+    }
+    const onKey = function (e) {
+      if (e.key !== 'Escape') return;
+      if (document.querySelector('.hds-dlg-mask')) return;  // 让 HdsDialog 自己处理 Esc
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    };
+    mask.addEventListener('mousedown', function (e) { if (e.target === mask) close(); });
+    mask.querySelector('.hds-modal-x').addEventListener('click', function () { close(); });
+    document.addEventListener('keydown', onKey, true);
+    _state = {
+      mask: mask, entries: entries, titleEl: srcTitle, obs: obs, onKey: onKey,
+      onClose: opts && opts.onClose,
+      prevOverflow: document.body.style.overflow,
+    };
+    document.body.style.overflow = 'hidden';
+    document.body.appendChild(mask);
+    setTimeout(function () {
+      try {
+        const focusId = opts && opts.focusId;
+        let el = focusId ? document.getElementById(focusId) : null;
+        if (!el || !body.contains(el)) {
+          el = body.querySelector('input:not([type=hidden]):not([disabled]), select:not([disabled]), textarea:not([disabled])');
+        }
+        if (el) el.focus();
+        else box.querySelector('.hds-modal-x').focus();
+      } catch (e) {}
+    }, 20);
+    return mask;
+  }
+  function close(silent) { cleanup(silent === true); }
+  return {
+    open: open,
+    close: close,
+    isOpen: function () { return !!_state; },
+    hasNode: function (node) {
+      if (!_state || !node) return false;
+      return (_state.entries || []).some(function (ent) { return ent.node === node; });
+    },
+  };
+})();
+
+// 关闭指定节点所在的弹窗（仅当该节点正被 HdsModal 承载时生效）
+function hdsCloseModalFor(secId) {
+  const sec = document.getElementById(secId);
+  if (sec && typeof HdsModal !== 'undefined' && HdsModal.hasNode(sec)) HdsModal.close();
+}
+
 function ensurePwDialogStyle() {
   if (document.getElementById('hdsPwDialogStyle')) return;
   const st = document.createElement('style');

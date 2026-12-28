@@ -31,9 +31,6 @@ function fpSetBadge(n) {
 function fpShowEditor(cfg) {
   const box = document.getElementById('fpEditor');
   if (!box) return;
-  box.style.display = '';
-  const createBtn = document.getElementById('fpCreateToggle');
-  if (createBtn) createBtn.textContent = '✕ 收起添加';
   document.getElementById('fpEditorTitle').textContent =
     cfg ? ('编辑：' + (cfg.name || cfg.id)) : '新建配置';
   const idEl = document.getElementById('fpId');
@@ -61,7 +58,18 @@ function fpShowEditor(cfg) {
   document.getElementById('fpImportMode').value = cfg ? (cfg.import_mode || 'append') : 'append';
   fpToggleSourceFields();
   document.getElementById('fpEditorHint').textContent = '';
-  box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const titleEl = document.getElementById('fpEditorTitle');
+  box.style.display = '';
+  const createBtn = document.getElementById('fpCreateToggle');
+  if (createBtn) createBtn.textContent = '✕ 收起添加';
+  HdsModal.open({
+    titleEl: titleEl, width: 840, nodes: [box],
+    onClose: function () {
+      box.style.display = 'none';
+      const b = document.getElementById('fpCreateToggle');
+      if (b) b.textContent = '➕ 新建配置';
+    },
+  });
 }
 
 function fpToggleSourceFields() {
@@ -102,12 +110,13 @@ const FP_ENTITIES_API = '/api/ha_data_store/footprint/entities';
 
 function fpToggleEditor() {
   const box = document.getElementById('fpEditor');
-  if (box && box.style.display !== 'none') fpCloseEditor();
-  else fpOpenEditor();
+  if (box && HdsModal.hasNode(box)) { HdsModal.close(); return; }
+  fpOpenEditor();
 }
 function fpOpenEditor() { fpShowEditor(null); }
 function fpCloseEditor() {
   const box = document.getElementById('fpEditor');
+  if (box && HdsModal.hasNode(box)) { HdsModal.close(); return; }
   if (box) box.style.display = 'none';
   const btn = document.getElementById('fpCreateToggle');
   if (btn) btn.textContent = '➕ 新建配置';

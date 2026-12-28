@@ -2183,6 +2183,7 @@ def _register_api_views(hass: HomeAssistant, db_path: str) -> None:
         HelperScanView,
         HelperExportView,
         HelperImportView,
+        HelperTestView,
         HelperView,
         PowerEnergyView,
         DeviceCleanView,
@@ -2308,6 +2309,7 @@ def _register_api_views(hass: HomeAssistant, db_path: str) -> None:
     hass.http.register_view(HelperScanView(db_path))
     hass.http.register_view(HelperExportView(db_path))
     hass.http.register_view(HelperImportView(db_path))
+    hass.http.register_view(HelperTestView(db_path))
     hass.http.register_view(HelperView(db_path))
     hass.http.register_view(PowerEnergyView(db_path))
     hass.http.register_view(DeviceCleanView(db_path))
@@ -3284,6 +3286,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     hass.data[DOMAIN]["cancel_api_src"] = cancel_api_src
 
+    # 辅助元素网络同步：每 5 秒调度一次（各实体按自己的 poll_interval 取状态）
+    async def _helper_net_poll_callback(now=None) -> None:
+        try:
+            from .features.helper_entities.http_helper import poll_due_helper_networks
+            await poll_due_helper_networks(hass)
+        except Exception:
+            local_logger = get_logger()
+            if local_logger:
+                local_logger.exception("[helper] 网络同步轮询异常")
+
+    cancel_helper_net_poll = async_track_time_interval(
+        hass, _helper_net_poll_callback, timedelta(seconds=5),
+    )
+    hass.data[DOMAIN]["cancel_helper_net_poll"] = cancel_helper_net_poll
+
     # 整库备份：每 10 分钟检查一次是否到期（改计划无需重注册；HA 中途重启也能补上当天备份）
     from .features.backup import TICK_MINUTES as _backup_tick_minutes
 
@@ -3472,7 +3489,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _source_registry.clear()
     # 重载时必须逐个取消：async_track_* / bus 监听挂在 hass 上，不随 ConfigEntry 卸载而消失，
     # 漏掉的每一项都会在每次重载后多出一套（vacuum 监听、kWh 轮询、媒体队列监听）
-    for key in ("cancel_bus_listener", "cancel_auto_trigger_listener", "cancel_script_started_listener", "cancel_vacuum_listener", "cancel_media_queue_listener", "cancel_env_poll", "cancel_attr_poll", "cancel_device_kwh", "cancel_file_src", "cancel_api_src", "cancel_midnight_split", "cancel_correction_scan", "cancel_daily_summary", "cancel_backup_tick"):
+    for key in ("cancel_bus_listener", "cancel_auto_trigger_listener", "cancel_script_started_listener", "cancel_vacuum_listener", "cancel_media_queue_listener", "cancel_env_poll", "cancel_attr_poll", "cancel_device_kwh", "cancel_file_src", "cancel_api_src", "cancel_helper_net_poll", "cancel_midnight_split", "cancel_correction_scan", "cancel_daily_summary", "cancel_backup_tick"):
         cancel = hass.data.get(DOMAIN, {}).get(key)
         if cancel:
             try:

@@ -94,7 +94,7 @@ from .features.virtual_devices.api import (
 )
 
 from .features.helper_entities.api import (
-    HelperExportView, HelperImportView, HelperScanView, HelperView,
+    HelperExportView, HelperImportView, HelperScanView, HelperTestView, HelperView,
 )
 
 from .features.recent_devices.api import (

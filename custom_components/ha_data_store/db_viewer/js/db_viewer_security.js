@@ -732,6 +732,9 @@ async function loadSecurityStatus() {
     } else if (window.__HDS_NOTIFY_ASSET_DIRS_LOADED__ !== true && !window.__HDS_NOTIFY_ASSET_DIRS__) {
       ncRenderAssetDirs([]);
     }
+    if (j.notification_retention_days !== undefined && j.notification_retention_days !== null) {
+      ncRenderRetention(j.notification_retention_days);
+    }
   } catch (e) { /* 安全状态加载失败不阻塞页面 */ }
 }
 function secRenderFsRoots(roots, builtin) {
@@ -849,6 +852,8 @@ function ncShowAuthBox(show, reason) {
   if (box) box.style.display = show ? '' : 'none';
   const dirsCard = document.getElementById('ncAssetDirsCard');
   if (dirsCard) dirsCard.style.display = show ? 'none' : '';
+  const retentionCard = document.getElementById('ncRetentionCard');
+  if (retentionCard) retentionCard.style.display = show ? 'none' : '';
   if (show) {
     const cr = document.getElementById('ncAssetCodeBox');
     const code = document.getElementById('ncAssetCode');
@@ -980,6 +985,73 @@ async function ncDelAssetDir(i) {
   await ncSetAssetDirs(dirs, '可信任目录已删除');
 }
 function ncBrowseAssetDir() { pickDir('ncAssetDirInput', {check: true}); }
+// ── 通知中心：历史保留天数（0 = 永久保存） ──
+function ncRenderRetention(days) {
+  const n = Number(days);
+  const forever = !(n > 0);
+  const inp = document.getElementById('ncRetentionDays');
+  const chk = document.getElementById('ncRetentionForever');
+  const badge = document.getElementById('ncRetentionBadge');
+  if (chk) chk.checked = forever;
+  if (inp) {
+    if (!forever) inp.value = String(n);
+    else if (!inp.value) inp.value = '90';
+    inp.disabled = forever;   // 勾选永久保存 → 灰色锁定；取消勾选才可输入
+  }
+  if (badge) badge.textContent = forever ? '永久保存' : (n + ' 天');
+  window.__HDS_NOTIFY_RETENTION__ = forever ? 0 : n;
+}
+function ncOnRetentionForeverChange() {
+  const chk = document.getElementById('ncRetentionForever');
+  const inp = document.getElementById('ncRetentionDays');
+  const badge = document.getElementById('ncRetentionBadge');
+  const forever = !!(chk && chk.checked);
+  if (inp) {
+    inp.disabled = forever;
+    if (!forever && (!inp.value || Number(inp.value) <= 0)) inp.value = '90';
+  }
+  if (badge) badge.textContent = forever ? '永久保存' : ((parseInt((inp && inp.value) || '90', 10) || 90) + ' 天');
+  const msg = document.getElementById('ncRetentionMsg');
+  if (msg) msg.textContent = '';
+}
+async function ncSaveRetention() {
+  const chk = document.getElementById('ncRetentionForever');
+  const inp = document.getElementById('ncRetentionDays');
+  const msg = document.getElementById('ncRetentionMsg');
+  const forever = !!(chk && chk.checked);
+  let days = 0;
+  if (!forever) {
+    days = parseInt((inp && inp.value) || '', 10);
+    if (!isFinite(days) || days < 1 || days > 36500) {
+      showToast('保留天数需为 1~36500 的整数，或勾选永久保存', false);
+      return;
+    }
+  }
+  const j = await _secPost(_secBody({action: 'set_notification_retention_days', days: days}), '');
+  if (!j) {
+    ncShowAuthBox(true, '当前处于登录安全熔断，请在「账户安全」完成强认证解锁');
+    return;
+  }
+  if (j.success) {
+    const saved = (j.notification_retention_days !== undefined && j.notification_retention_days !== null)
+      ? j.notification_retention_days : days;
+    ncRenderRetention(saved);
+    ncShowAuthBox(false);
+    if (msg) {
+      msg.textContent = saved <= 0 ? '已保存：永久保存（不自动清理）' : ('已保存：保留 ' + saved + ' 天');
+      msg.style.color = 'var(--green)';
+    }
+    await loadSecurityStatus();
+  } else {
+    const err = j.error || '保存失败';
+    if (/管理密码|验证码|身份|二次认证/.test(err)) {
+      window.__HDS_SEC_TOKEN__ = '';
+      ncShowAuthBox(true, '需要重新验证身份（上方输入管理密码'
+        + (window.__HDS_2FA_ENABLED__ ? ' + 6 位验证码' : '') + '）');
+    }
+    if (msg) { msg.textContent = err; msg.style.color = 'var(--red)'; }
+  }
+}
 function _secBody(extra) {
   return Object.assign({
     admin_password: (document.getElementById('secPw') || {}).value || '',
