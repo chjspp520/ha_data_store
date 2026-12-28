@@ -64,7 +64,6 @@ ha_data_store 是一款 Home Assistant 自定义集成：**无需修改 `configu
 - [日志系统](#日志系统)
 - [常见问题](#常见问题)
 - [技术栈](#技术栈)
-- [更新日志](#更新日志)
 
 ---
 
@@ -79,7 +78,7 @@ ha_data_store 是一款 Home Assistant 自定义集成：**无需修改 `configu
 | 🩺 **健康数据** | 存储血压、体温、身高、体重等健康记录，支持按人员查询 |
 | 🔗 **设备桥接** | 通过 WebSocket 连接远程 HA，将远程实体的状态和控制在本地无缝映射（开关/灯光/气候/窗帘/风扇/门锁/数值/选择/传感器/二进制传感器） |
 | 🖥️ **虚拟设备** | 动态创建自定义实体，支持多种设备类型和自定义属性；**虚拟灯光支持开关/亮度/色温/颜色（HS·RGB）全功能**（色温范围可配、状态可恢复，db_viewer 有「🎛 调光」面板 + `POST /virtual_device/state` 控制接口）；支持导出/导入（配置+状态）跨机迁移 |
-| 🧩 **辅助元素** | 扫描原生 HA 辅助元素（input_* / counter / binary_sensor）导出，B 机导入转为本集成自管实体（switch/number/select/button/text/binary_sensor），支持前台新建、全选批量删除；汇总实体 `sensor.ha_data_store_helper` |
+| 🧩 **辅助元素** | 扫描原生 HA 辅助元素（input_* / counter / binary_sensor）导出，B 机导入转为本集成自管实体（switch/number/select/button/text/binary_sensor）；支持前台新建/编辑本地辅助元素与**网络辅助元素**（net_switch/net_number/net_select/net_button/net_text，按动作配置独立 POST 请求体 + 响应节点字段成功判定 + 可选状态回写/定时 GET 同步，失败回滚；导出默认不含 Token）；汇总实体 `sensor.ha_data_store_helper` |
 | ⚡ **用电计量** | 登记功率实体，10 秒采样积分自动生成日/月/年用电量实体并按天入库；汇总实体 `sensor.ha_data_store_all_power`；API 工具含查询分组 |
 | 🧹 **设备清理** | 一键扫描并清理本集成下无实体的空设备（安全，不误删主设备） |
 | 💾 **整库备份** | 顶部选项卡「💾 数据备份」：`VACUUM INTO` / 在线备份取一致快照，支持关闭·每小时·每天·每周计划 + 保留份数；恢复采用「校验后排队 → 重启 HA 时在数据库被打开前原子替换」，替换前自动留快照；支持备份到 NAS 挂载点（本地生成校验后再写入共享） |
@@ -107,7 +106,7 @@ ha_data_store 是一款 Home Assistant 自定义集成：**无需修改 `configu
 | 📞 **通讯数据** | 属性提取新增 `comm` 采集模式：按数组展开写入 **18 个固定字段**（我方/对方号码、归属地、姓名、通讯时间、地点、消息类型、数据来源、呼叫类型、时长、金额、流量、流量类型、内容、图片路径、我的坐标、对方运营商、对方坐标），列名与类型由系统固定，目标列可选源字段或**直接填固定值**；`2026/9/1 17:24` 自动规范化为 `2026-09-01 17:24:00`，`3分53秒` 等中文时长自动换算为秒，`1.5GB` / `512MB` 等流量自动换算为 MB；`comm.py` 提供明细/日期/排行/趋势/汇总/联系人/地点/时段 8 类查询，API 工具含专属分组 |
 | 📥 **数据导入 / 导出** | 数据浏览页把 CSV / JSON 导入任意表：字段映射 + 固定值、**追加 / Upsert**（多列唯一键）、自动建表与补列、🧪 试运行、分批进度与错误明细；基础值转换（`¥1,234.5`→`1234.5`、`2026/9/1`→`2026-09-01`）；导出表数据或空模板为 CSV（UTF-8 BOM，Excel 友好） |
 | 🧾 **个人账单** | 独立模块 `personal_bill.py` + 新表 `personal_bills`（支付宝 / 微信账单落库）：**42 类查询/分析**（明细、按单号/账号/多名称、多值分类汇总、数据可用性多档、分组/趋势/排行、交叉汇总、资金流向、净现金流、同比、异常、定期订阅、固定开销、金额分位数等）+ **写接口**（增 / 批 / 改 / 删）；支持**多名称**与**逗号多值**过滤、`fields` 返回字段**手动点选**、可编辑备注 `note`（`POST /bill/remark` 单独提交、`GET /bill/notes` 取候选供点击） |
-| 🔔 **通知中心** | 后端统一调 HA 官方推送 `notify.*` 并把结果落库留痕：服务 `ha_data_store.send_notification` + 6 个 HTTP 接口（列表 / 单条 / 收件人 / 标记 / 删除 / 发送）；传感器 `sensor.ha_data_store_notifications`（state = 未读数，属性含最近 20 条 + **可用收件人清单**）；前端 room-elves-card 的 `notice_center` 卡片按「实体状态驱动」自动弹出（关闭即已读），不新建 WS 通道；与微信 ClawBot 无关 |
+| 🔔 **通知中心** | 后端统一调 HA 官方推送 `notify.*` 并把结果落库留痕：服务 `ha_data_store.send_notification` + HTTP 接口（列表/单条/收件人/标记/删除/发送/附件代理）；传感器 `sensor.ha_data_store_notifications`（state = 今日未读数，`latest` 今日最多 50 条 + 可用收件人清单）；历史默认保留 90 天，可在「系统配置 → 🔔 通知中心」修改天数或永久保存（0，不注册清理定时任务也不清理）；前端 room-elves-card 的 `notice_center` 卡片默认显示当日全部（超过 50 条自动 API 补全，日历选日期精确到当天）；与微信 ClawBot 无关 |
 | 🔗 **实体编组** | 独立模块 `entity_group_store.py` / `entity_group_views.py` / `entity_group_entities.py` / `entity_group_actions.py` + 三张新表（`entity_groups` / `entity_group_members` / `entity_groups_meta`）：把一组实体当一个设备控制，**每个启用编组自动生成一个对应域的实体**——**灯光组 `light.hds_eg_*`、窗帘组 `cover.hds_eg_*`、媒体组 `media_player.hds_eg_*`、空调组 `climate.hds_eg_*`**、其余（socket / 混编 / 设备）为聚合开关 `switch.hds_eg_*`（**实体域只由「类型」决定，与成员域无关**，域平台不可用则降级为开关；成员是 switch 的灯/窗帘也能用 `turn_on/off` 兜底控制；亮度/色温/颜色、位置、音量、温度/模式/风速/摆风都直接广播给成员；state 由成员实时汇总，含 `on_count` / `partial` / `missing` / `on_entities`；单监听 + 反向索引只刷受影响实体；编组 id 可自定义、改名即换实体 id、域变化自动重建）；编组动作与 `automations.actions` 同构并支持 `$group` / `$group:light` 占位符；REST 全套 `/api/ha_data_store/entity_groups`（列表/新建/详情/全量·局部更新/删除/成员增删改排序/批量/排序/按实体反查/自检 `_diag`），db_viewer「🔗 实体编组」可视化编辑；所有编组实体挂在独立**「编组设备」**下，含两个传感器：`sensor.ha_data_store_entity_groups`（目录全量快照）、`sensor.ha_data_store_group_entities`（所有编组实体，精简投影 `entity_id`/`name`/`icon`，供前端与语音助手直接遍历） |
 | 📆 **日积月累** | 独立模块 `daily_stats.py` + 两张新表（`daily_stats_configs` / `daily_stats_sessions`）：在「系统配置 → 📆 日积月累」选一个源实体，**每次「开启↔关闭」记录一段会话**（开/关时间、时长、可选使用量：会话读数差 或 固定功率），并投影成 `sensor.hds_ds_<stat_id>`（设备「日积月累」）；state 可选 今日次数 / 今日使用量 / 今日开启时长 / 当前状态，属性 `daylist` 全量（含逐段会话）、`monthlist` / `yearlist` 按需生成（实时聚合不落表）；**只在判定翻转时写库与写状态**（零轮询，仅午夜拆段），跨日自动拆段、重启自动对账；不配置则无实体、无设备；API 工具与系统监控页均已接入 |
 | 📤 **文件接收（上传）** | 独立模块 `file_inbox.py`：其他应用用 `POST /api/ha_data_store/file/upload` 提交文件（multipart 字段 `file` 或 raw `application/octet-stream`，单文件 ≤15MB）。**磁盘文件名 = 上传时的原始文件名**（同名直接覆盖，本地日志写「同名覆盖，旧文件 N 字节」）；目录布局 = `dir`（一级子目录，可选）× `date_dir`（是否再按日期分子目录），四种组合任意；文件**不进数据库**、也不进整库备份；配套列表（扫描目录）/ 下载（支持 Range）/ 删除接口；总闸为开关 `switch.has_file_in_box`（默认关闭，用户操作后跨重启保留），落盘 `config/storage/ha_data_store_in_file/` |
@@ -765,21 +764,37 @@ GET  /api/ha_data_store/action_log?days=30   查询近 N 天原始记录
 
 ### 12. 辅助元素
 
-原生 HA 辅助元素（`input_boolean/input_number/input_select/input_text/input_button/counter/binary_sensor`）的配置存于 HA `.storage`，无法由本集成直接管理。本功能把 A 机原生 helper 扫描导出为 JSON（配置 + 状态），在 B 机导入后转换为**本集成自管实体**（RestoreEntity，无需重启、状态自动回填并在重启后保持）：
+原生 HA 辅助元素（`input_boolean/input_number/input_select/input_text/input_button/counter/binary_sensor`）的配置存于 HA `.storage`，无法由本集成直接管理。本功能把 A 机原生 helper 扫描导出为 JSON（配置 + 状态），在 B 机导入后转换为**本集成自管实体**（RestoreEntity，无需重启、状态自动回填并在重启后保持）；同时支持在 db_viewer 前台直接创建**本地辅助元素**与**网络辅助元素**。
 
-| 源 | 目标 | 保留 |
+| 源/类型 | 目标域 | 保留/说明 |
 |------|------|------|
-| `input_boolean` | `switch` | icon/name + on/off |
-| `input_number` | `number` | min/max/step/unit + 当前值 |
-| `counter` | `number` | min/max/step/initial + 计数 |
-| `input_select` | `select` | options + 当前选项 |
-| `input_button` | `button` | 配置（无状态） |
-| `input_text` | `text` | 文本值 |
+| `input_boolean` / `net_switch` | `switch` | icon/name + on/off |
+| `input_number` / `counter` / `net_number` | `number` | min/max/step/unit + 当前值 |
+| `input_select` / `net_select` | `select` | options + 当前选项 |
+| `input_button` / `net_button` | `button` | 无状态；网络按钮每次按下发 POST |
+| `input_text` / `net_text` | `text` | 文本值 |
 | `binary_sensor` | `binary_sensor` | on/off |
 
-- **UI**：db_viewer「系统配置 → 🧩 辅助元素」——已导入列表(可删/全选批量删)、扫描并导出、导出已导入项、导入文件(可覆盖同名)、🆕 前台新建；
+**UI（db_viewer「系统配置 → 🧩 辅助元素」）**：
+- 弹窗含「🧩 本地辅助元素 / 🌐 网络辅助元素」两个页签；本地页签沿用原生 helper 类型（扫描/导出/导入/前台新建），网络页签提供 `net_switch / net_number / net_select / net_button / net_text` 五种网络类型。
+- 实体 ID 输入框固定显示随类型变化的域前缀（`switch.` / `number.` / `select.` / `button.` / `text.` / `binary_sensor.`），只需填后段，带「📋 复制」按钮一键复制完整实体 ID。
+- 列表支持网络标记、动作 URL、`last_error`/不可用提示；支持新建与**编辑**（`PUT` 原地更新属性/配置，不重建实体、保留状态；编辑时锁定类型与实体 ID）。本地/网络的新建与编辑均走弹窗。
+
+**网络辅助元素（外部动作 POST + 状态同步）**：
+- **连接与请求设置**：动作地址 URL、请求头 JSON（可空；编辑时回显 `***`，保持 `***` 即沿用原值）、超时（1~120 秒，默认 10）、SSL 证书校验开关（默认校验）。
+- **请求体与响应成功判定**（每个动作/请求体独立配置，可折叠卡片）：
+  - 网络开关：`开（ON）`、`关（OFF）` 两套独立请求体；网络按钮：`按下（PRESS）` 请求体；
+  - 网络数值/下拉/文本：默认请求体 + 可选「特定值单独请求体」列表（按值精确匹配，命中时优先使用，未命中用默认；数值 20 与 20.0 归一匹配）；
+  - 请求体为发送给外部接口的 JSON，仅支持 `{{ value }}` 一个值占位符（字符串内自动 JSON 转义；不写占位符则原样发送），不支持 `{{ state }}` / `{{ entity_id }}` 等变量；
+  - 每个请求体必须配置自己的**响应成功判定**：响应节点路径（可空=根节点）+ 节点下字段 + 期望值（文本）；POST 返回 HTTP 2xx 且响应 JSON 该字段值（布尔转 `true/false`、整数去 `.0`）与期望值文本相等才算操作成功；
+  - 可选「响应状态回写路径」`state_path`（成功判定通过后从响应 JSON 取值更新实体状态；解析失败保留乐观值并写 `last_error`）；
+  - 每张卡片带「📡 测试此请求」按钮，可单独测试该动作的 HTTP 响应与成功判定结果（编辑时自动套用原请求头）。
+- **状态行为**：操作时先乐观更新实体状态并刷 HA；HTTP 非 2xx / 超时 / 连接失败 / 响应成功判定不满足均视为失败，回滚到上次确认值并写 `last_error` 属性；每实体序号保证旧请求/旧轮询结果不会覆盖或回滚新状态。
+- **定时 GET 同步（可选）**：轮询地址（留空=同动作地址）、间隔 ≥10 秒（默认 30）、状态 JSON 路径、连续失败阈值（默认 3，置 `unavailable`，成功恢复可用并同步状态）；所有网络实体共用 5 秒调度循环，不每实体单独起定时器。
+- **出站安全**：仅允许 `http/https`，公网与私网均可用，但始终拒绝环回/链路本地/组播/保留地址与 URL 内嵌凭据；每次请求前在 executor 做 DNS 校验，关闭自动重定向，响应体限制 64KB，日志/错误信息脱敏。
+- **导出/导入**：`GET /helper/export` 默认剔除网络实体请求头/Token（`?include_secrets=1` 才原样导出，导出前前端确认提示）；`/helper/import` 兼容导入，旧版单 `body_template` 配置读取时自动迁移为新版数据结构。
 - **汇总实体** `sensor.ha_data_store_helper`：状态 = 辅助元素个数，attributes `entities[]` = 每个实体明细（entity_id/name/icon/source_type/source_entity_id），30s 刷新；
-- **接口**：`GET /api/ha_data_store/helper/scan`、`/helper/export`、`POST /helper/import`、`GET/POST/DELETE /helper`。
+- **接口**：`GET/POST/PUT/DELETE /api/ha_data_store/helper`（列表/新建/编辑/删除，列表返回配置字段、网络请求头打码并附运行态状态）、`POST /api/ha_data_store/helper/test`（测试发送）、`GET /helper/scan`、`GET /helper/export?include_secrets=1`、`POST /helper/import`。
 
 ### 13. 用电计量
 
@@ -2024,7 +2039,7 @@ NotificationManager.send()
 手机通知栏：标题 = title，正文 = message
       │ 用户点击 → HA 打开 data.url
       ▼
-前端通知卡片：读到未读 → 自动弹出，显示 detail 全文
+前端通知卡片：手动打开抽屉/卡片（或点手机通知带 ?nc_open=1），显示 detail 全文
 ```
 
 设计要点：**不新建 WebSocket 事件通道**。前端靠 HA 对 `sensor` 的状态推送 + 自己的实体订阅感知新通知，
@@ -2036,14 +2051,14 @@ NotificationManager.send()
 
 | 项 | 说明 |
 |---|---|
-| `state` | **未读条数**（纯数字；前端据此判断是否自动弹窗） |
-| `attributes.unread` / `total` / `today` | 未读 / 总数 / 今日条数 |
+| `state` | **今日未读条数**（纯数字；前端用于拉手未读指示与计数） |
+| `attributes.unread` / `unread_total` / `total` / `total_all` / `today` | 今日未读 / 全部未读 / 今日条数 / 全部条数 / 今日条数 |
 | `attributes.by_level` | `{info: n, success: n, warning: n, error: n}` |
 | `attributes.by_category` | 未读按分类计数 |
-| `attributes.latest` | 最近 **20** 条：`id / ts / level / category / title / message / detail(超长截断) / detail_truncated / targets / status / url / source_name / read / read_at` |
+| `attributes.latest` | **今日**最近最多 **50** 条：`id / ts / level / category / title / message / detail(超长截断) / detail_truncated / targets / status / url / source_name / read / read_at`（超出 50 条的部分由前端通过列表 API 补全） |
 | `attributes.targets` | **可用收件人**：`[{service: "notify.mobile_app_xxx", name: "手机"}]`（排除 `send_message` / `notify` 两个通用项） |
 
-`latest` 与 `targets` 已加入 `_unrecorded_attributes`（不写 recorder 历史）；超过 20 条走 API 分页。
+`latest` 与 `targets` 已加入 `_unrecorded_attributes`（不写 recorder 历史）；超过 50 条或历史日期走 API 分页（单页上限 200）。
 
 #### 25.3 服务
 
@@ -2072,11 +2087,11 @@ data:
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/ha_data_store/notifications` | 列表：`limit / offset / unread_only / category / level / since` |
+| GET | `/api/ha_data_store/notifications` | 列表：`limit`（默认 20，最大 200）/ `offset` / `unread_only` / `category` / `level` / `since`（毫秒，含）/ `until`（毫秒，不含，可与 since 配合精确查询某一天） |
 | GET | `/api/ha_data_store/notifications/{id}` | 单条全文（`latest` 里 detail 被截断时用） |
 | GET | `/api/ha_data_store/notification_targets` | 可用收件人清单 |
 | GET | `/api/ha_data_store/notification_users` | **HA 用户 + 各自名下设备**：动作行「收件用户 / 通知设备」下拉的数据源 |
-| GET | `/api/ha_data_store/notification_asset?path=` | **附件代理**：config 目录内任意文件（`realpath` 防越界 + `.storage`/私钥/数据库黑名单），流式返回、支持 Range |
+| GET | `/api/ha_data_store/notification_asset?path=` | **附件代理**：内置临时目录 `www/pobaby_package/_notify_tmp` + 「系统配置 → 🔔 通知中心」配置的信任目录（可逐目录限定后缀）；`realpath` 防越界 + 敏感目录/后缀黑名单，流式返回、支持 Range |
 | POST | `/api/ha_data_store/notifications` | 发送一条（body 即 25.3 的字段；`?dry=1` 只预览） |
 | POST | `/api/ha_data_store/notifications_mark` | 批量已读：`{"ids":[1,2]}` / `{"all":true}` / `{"read":false}` 标未读 |
 | PUT | `/api/ha_data_store/notifications/{id}` | 单条已读状态：`{"read":true}` |
@@ -2119,7 +2134,7 @@ dark_light_theme: dark,light
 | 点击拉手 | 抽屉从视口顶部滑下（高度 `min(560px, 72vh)`） |
 | 在拉手上向下拖 | 跟手拉出，松手按位移吸附（超过 30% 展开，否则回弹） |
 | 抽屉内列表上滑 / 点遮罩 / 拖抽屉顶部把手 | 收起 |
-| 有未读 | 拉手变主题色 + 右侧红点 |
+| 有未读 | 拉手变主题色 + 呼吸提示（不显示红点） |
 
 - 抽屉是 `shadowRoot` 级 `fixed` 层，不占卡片布局、不进页面滚动链；
 - 拉手 `touch-action:none` + `touchmove` 主动 `preventDefault`，**不会触发系统下拉刷新**；
@@ -2130,11 +2145,10 @@ dark_light_theme: dark,light
 **② 独立卡片 / 弹窗**
 
 ```yaml
-# 独立卡片
+# 独立卡片（默认显示当日全部，不需要写 limit）
 - type: custom:room-elves-card
   buttons:
     - type: notice_center
-      limit: 20
 
 # 按钮点开弹窗（action: card）
 - type: custom:room-elves-card
@@ -2152,17 +2166,20 @@ dark_light_theme: dark,light
           type: notice_center
 ```
 
-**③ 自动弹出**（与 `auto_open_entity` 无关）：
+**③ 打开与已读**（与 `auto_open_entity` 无关）：
 
-- 所有 `room-elves-card` 实例无条件订阅 `sensor.ha_data_store_notifications`，页面不放通知卡片也能触发；
-- 触发：通知产生（sensor 状态推送）或页面首次拿到 hass；
-- 判定：未读数 > 0 且当前没有打开 → **优先展开页面上的抽屉**；页面没有 head 抽屉时回退到 `showPopup`；
-- 关闭 → 把本次展示的未读批量标记已读；
-- 没关闭就切走/杀进程 → 未读保留，下次启动再弹一次（符合"用户没看完"）；
+- 所有 `room-elves-card` 实例订阅 `sensor.ha_data_store_notifications`，未读数通过 hass 状态推送实时更新拉手；页面不放通知卡片也能显示拉手未读态；
+- 不再因为「有未读」自动弹出；打开方式：点拉手 / 通知中心卡片入口手动打开，或点手机系统通知进入 App 时 URL 带 `nc_open=1` 自动展开抽屉；
+- 关闭抽屉/弹窗 → 把本次展示的未读批量标记已读；
 - 多实例由模块级单例 `NC_ALERT` / `NC_DRAWERS` 防重叠，一个页面只会开一个。
 
 面板内支持：级别色条/图标、未读点、筛选（全部/未读/警告+错误）、点击展开详情（被截断时自动拉单条全文）、
 单条已读/未读、删除、全部已读。
+
+**列表条数与日期选择**：
+- 默认显示**当日全部**通知（不再默认截断 20 条）；仅当卡片显式配置正整数 `limit` 时才按该值截断。
+- 当日通知超过传感器 `latest` 的 50 条上限时，前端通过 `/notifications?limit=200&offset=...&since=&until=` 分页拉取完整当日数据，并与传感器最新数据/已读状态合并；抽屉、弹窗、独立卡片打开时自动补全。
+- 日期按钮打开日历（通用 `calendar-popup-container`）选择任意一天：按 `since + until` 精确查询当天并分页取完（修复后续日期通知较多时旧日期有数据但不显示的问题）；历史日期结果会话内缓存，切换不重复请求。
 
 **附件与关联配置**（v6.1.1）：
 
@@ -2183,8 +2200,8 @@ dark_light_theme: dark,light
 | 多目标结果 | `status = ok / partial / failed`，`results` 逐目标记录 `{target, ok, error}`；失败**不影响**调用方后续动作 |
 | 两套文本 | `message` 给手机通知栏（短），`detail` 给卡片（长，空则回退 `message`） |
 | 模板 | `title` / `message` / `detail` 含 `{{ }}` 才渲染（Jinja2，失败降级原文）；`targets` / `url` / `level` / `category` **不渲染** |
-| 保存策略 | 90 天 / 2000 条；每天 04:00 清理，只裁已读的老数据，未读一律保留 |
-| 长度上限 | 标题 120 字、推送正文 200 字、详情 4000 字（超出截断，`detail_truncated=true`） |
+| 保存策略 | 默认保留 **90 天**（可在「系统配置 → 🔔 通知中心 → ③ 历史保留天数」修改为 1~36500 天，或勾选「永久保存」= 0；保留天数输入框在永久保存时灰色锁定）；每天 04:00 按时间清理超过保留期的数据（不区分已读/未读）并清理不再被引用的 `_notify_tmp` 附件；永久保存时不注册清理定时任务、不清理；总条数无上限（2000 条限制已停用） |
+| 长度上限 | 标题 120 字、推送正文 500 字、详情 4000 字（超出截断，`detail_truncated=true`）；附件最多 5 个 |
 | 与 ClawBot 的区别 | 微信 `clawbot` 动作是单渠道直发、不留痕；通知中心是多目标 + 历史 + 已读，下一批自动化动作里会提供「HA推送」行 |
 | 与 `persistent_notification` 的区别 | 本模块**不**创建 HA 侧边栏持久通知；如需网页端也能看到，自行额外调用 `persistent_notification.create` |
 
@@ -3929,7 +3946,7 @@ curl ".../entity_groups/version?key=$KEY"
 
 | 接口 | 方法 | 说明 |
 |------|------|------|
-| `/api/ha_data_store/notifications` | GET | 列表：`limit` / `offset` / `unread_only` / `category` / `level` / `since`（毫秒） |
+| `/api/ha_data_store/notifications` | GET | 列表：`limit`（默认 20、最大 200）/ `offset` / `unread_only` / `category` / `level` / `since`（毫秒，含）/ `until`（毫秒，不含） |
 | `/api/ha_data_store/notifications` | POST | 发送：body 为 `title` / `message` / `detail` / `targets` / `level` / `category` / `url`；`?dry=1` 只预览 |
 | `/api/ha_data_store/notifications` | DELETE | 删除：`ids=1,2`，或 `mode=read` / `mode=all` |
 | `/api/ha_data_store/notifications/{id}` | GET | 单条全文 |
@@ -4106,10 +4123,11 @@ curl ".../entity_groups/version?key=$KEY"
 | `/api/ha_data_store/virtual_device` | GET/POST/DELETE | 虚拟设备管理 |
 | `/api/ha_data_store/virtual_device/export` | GET | 导出全部虚拟设备（配置 + 当前状态，跨机迁移用） |
 | `/api/ha_data_store/virtual_device/import` | POST | 导入虚拟设备并重建（body `{mode: skip\|overwrite, devices:[...]}`） |
-| `/api/ha_data_store/helper` | GET/POST/DELETE | 辅助元素列表/新建/删除 |
+| `/api/ha_data_store/helper` | GET/POST/PUT/DELETE | 辅助元素列表/新建/编辑/删除（网络实体列表字段请求头打码、附运行态状态） |
 | `/api/ha_data_store/helper/scan` | GET | 扫描原生 HA helper（可 `?include_binary_sensor=1`）生成可导出 item |
-| `/api/ha_data_store/helper/export` | GET | 导出已导入的辅助元素（配置 + 状态） |
-| `/api/ha_data_store/helper/import` | POST | 导入辅助元素并转为本集成实体（body `{mode: skip\|overwrite, items:[...]}`） |
+| `/api/ha_data_store/helper/export` | GET | 导出已导入的辅助元素（配置 + 状态；网络请求头/Token 默认剔除，`?include_secrets=1` 才包含） |
+| `/api/ha_data_store/helper/import` | POST | 导入辅助元素并转为本集成实体（body `{mode: skip\|overwrite, items:[...]}`；兼容旧版网络配置自动迁移） |
+| `/api/ha_data_store/helper/test` | POST | 测试发送网络辅助元素指定请求体（`source_type/entity_id/network/action_key/action_value`；不写实体状态，返回 HTTP 与成功判定结果） |
 | `/api/ha_data_store/power_energy` | GET | 用电量查询：`type=configs`（生效中）/ `type=archived`（回收站）/ `type=lookup&entity_id=`（单个含归档）/ `type=query&kind=daily\|monthly\|yearly\|range\|latest`（支持 entity_id/room/date/month/year/start/end 过滤） |
 | `/api/ha_data_store/power_energy` | POST | 登记管理（body `{action: create\|delete\|restore\|restore_all\|purge\|purge_all\|backfill_deid, entity_id, ...}`；delete 为软删除归档，日表数据保留；`daily_entity_id` 不接受传入，由 `id_slug` 派生） |
 | `/api/ha_data_store/query?type=power_energy_multi` | GET | **用电量多实体×多维度聚合**：`entities`（逗号分隔，空=全部）、`bucket=day\|month\|year`、`view=entity\|date`、`start/end/date/month/year`、`devices=0` 可省明细。`view=entity` → `entities[].series[]`；`view=date` → `dates[].devices[]`；均含 `totals.kwh`/`day_count` |
@@ -4371,7 +4389,7 @@ GET /api/ha_data_store/custom?q=SELECT...&key=xxx
 | `helper_entities` | 辅助元素持久化（原生 helper 导入为本集成自管实体，含 source_type/source_entity_id/extra_config） |
 | `power_meter_configs` | 功率→用电计量登记表（功率实体/设备名/房间/id_slug/日用电量实体/单位/启用；`enabled=0` 表示已取消登记并归档到回收站，行保留以便恢复与沿用） |
 | `power_energy_daily` | 用电计量日表（每功率实体每天一条 kwh，月/年由日表实时聚合） |
-| `notifications` | 通知中心（`ts` 毫秒时间戳 / `level` / `category` / `title` / `message` 推送正文 / `detail` 卡片详情 / `targets` JSON / `status` / `results` JSON / `url` / `payload` 原始入参 / `attachments` 附件 JSON（最多 5 个，只给前端渲染） / `from_config_id` 关联配置 / `user_ids` 涉及的用户 ID（供「只看我的」过滤） / `source_*` 来源 / `read` / `read_at`）；保留 90 天 2000 条 |
+| `notifications` | 通知中心（`ts` 毫秒时间戳 / `level` / `category` / `title` / `message` 推送正文 / `detail` 卡片详情 / `targets` JSON / `status` / `results` JSON / `url` / `payload` 原始入参 / `attachments` 附件 JSON（最多 5 个，只给前端渲染） / `from_config_id` 关联配置 / `user_ids` 涉及的用户 ID（供「只看我的」过滤） / `source_*` 来源 / `read` / `read_at`）；默认按时间保留 90 天（可配置 1~36500 天或 0=永久保存），无总条数上限 |
 
 ---
 
@@ -4458,5 +4476,3 @@ https://ha.你的域名.com/api/ha_data_store/query?type=xxx&key=你的Key
 ---
 
 > **注意**：本集成是一个综合性数据平台，功能丰富但配置复杂度较高。建议先配置设备类和传感器类采集核心数据，再逐步探索属性提取、桥接等高级功能。
-
----
