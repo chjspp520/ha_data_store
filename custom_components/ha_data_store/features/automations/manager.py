@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import json
 import logging
@@ -1458,7 +1459,9 @@ class AutomationManager:
             return "", f"当前 HA 没有 {domain}.snapshot 服务，请改用路径发送"
         tmp_dir = self.hass.config.path(*CLAWBOT_TMP_SUBDIR)
         try:
-            await self.hass.async_add_executor_job(os.makedirs, tmp_dir, True)
+            await self.hass.async_add_executor_job(
+                functools.partial(os.makedirs, tmp_dir, exist_ok=True)
+            )
         except OSError as exc:
             return "", f"无法创建临时目录：{_safe_error(exc)}"
         filename = os.path.join(tmp_dir, f"{uuid.uuid4().hex}.jpg")

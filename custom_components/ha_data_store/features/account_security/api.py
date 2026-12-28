@@ -316,6 +316,7 @@ class AdminSecurityView(_BaseDBView):
             from ...core.api_base import (
                 ALLOWED_FS_ROOTS, get_custom_fs_roots, get_notification_asset_dirs,
             )
+            from ..notifications.manager import get_retention_days
             return {
                 "two_factor_enabled": _ac.get_setting(self._db_path, _ac.TWO_FACTOR_KEY, "0") == "1",
                 "trusted_devices": len(_ac.get_trusted_tokens(self._db_path)),
@@ -325,6 +326,7 @@ class AdminSecurityView(_BaseDBView):
                 "builtin_fs_roots": list(ALLOWED_FS_ROOTS),
                 "allowed_fs_roots": get_custom_fs_roots(self._db_path),
                 "notification_asset_dirs": get_notification_asset_dirs(self._db_path),
+                "notification_retention_days": get_retention_days(self._db_path),
             }
         data = await self._exec_in_executor(hass, _load)
         if _ac.get_lockdown(self._db_path).get("active"):
@@ -443,6 +445,22 @@ class AdminSecurityView(_BaseDBView):
                 return self.json({"success": False, "error": _safe_error(exc)}, status_code=400)
             _audit_log("[auth] 通知附件信任目录已更新 dirs=%s ip=%s", saved, ip)
             return self.json({"success": True, "notification_asset_dirs": saved})
+
+        if action == "set_notification_retention_days":
+            from ..notifications.manager import set_retention_days
+            try:
+                days = await self._exec_in_executor(
+                    hass, set_retention_days, self._db_path, body.get("days"))
+            except ValueError as exc:
+                return self.json({"success": False, "error": _safe_error(exc)}, status_code=400)
+            mgr = hass.data.get(DOMAIN, {}).get("notification_manager")
+            if mgr is not None and hasattr(mgr, "refresh_cleanup_schedule"):
+                try:
+                    await mgr.refresh_cleanup_schedule()
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception("[notification] 刷新清理定时任务失败")
+            _audit_log("[auth] 通知历史保留天数已更新 days=%s ip=%s", days, ip)
+            return self.json({"success": True, "notification_retention_days": days})
 
         if action == "set_2fa":
             on = bool(body.get("enabled"))

@@ -398,11 +398,11 @@
     return key();
   }
 
-  // 注入与个人健康同一套行内展开样式（同一个 id，谁先注入都只留一份）
+  // 注入与个人健康同款行内展开基础样式（使用独立 id，避免与个人健康各自的扩展样式互相跳过）
   function injectSharedStyle() {
-    if (document.getElementById("phInlineStyle")) return;
+    if (document.getElementById("billhubInlineStyle")) return;
     const st = document.createElement("style");
-    st.id = "phInlineStyle";
+    st.id = "billhubInlineStyle";
     st.textContent = [
       ".ph-detail-row>td{background:rgba(127,127,127,.07);border-top:1px solid var(--border);max-width:none!important;overflow:visible!important;white-space:normal!important;vertical-align:top;padding:10px 12px 10px 40px!important;position:relative}",
       ".ph-detail-row .ph-inline-form label{font-size:11px}",

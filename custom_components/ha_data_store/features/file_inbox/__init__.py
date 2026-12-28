@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import json
@@ -320,7 +321,9 @@ class FileUploadView(_BaseDBView):
 
         root = _root(hass)
         try:
-            await hass.async_add_executor_job(os.makedirs, root, True)
+            await hass.async_add_executor_job(
+                functools.partial(os.makedirs, root, exist_ok=True)
+            )
         except OSError as exc:
             _log("error", "[file_inbox] 创建收件目录失败 %s: %s", root, exc)
             return _err(f"无法创建收件目录: {_safe_error(exc)}", 500)
