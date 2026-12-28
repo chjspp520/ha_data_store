@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import inspect
 import json
@@ -40,6 +41,7 @@ from ...const import (
     NOTIFICATION_LEVELS,
     NOTIFICATION_MESSAGE_MAX,
     NOTIFICATION_RETENTION_DAYS,
+    NOTIFICATION_RETENTION_KEY,
     NOTIFICATION_TITLE_MAX,
     NOTIFICATION_TMP_SUBDIR,
     NOTIFICATION_TODAY_LATEST_MAX,
@@ -66,6 +68,39 @@ _COLUMNS = (
     "url, payload, source_type, source_id, source_name, attachments, from_config_id, "
     "user_ids, read, read_at"
 )
+
+
+# =========================================================================== #
+#  历史保留天数设置（api_settings.notification_retention_days；0 = 永久保存）
+# =========================================================================== #
+def get_retention_days(db_path: str) -> int:
+    """读取通知历史保留天数：默认 90；0=永久保存不自动清理；非法值回退默认。"""
+    try:
+        from ...core.security import auth_code as _ac
+        raw = _ac.get_setting(db_path, NOTIFICATION_RETENTION_KEY, "") if db_path else ""
+        if raw is None or str(raw).strip() == "":
+            return int(NOTIFICATION_RETENTION_DAYS)
+        val = int(str(raw).strip())
+        if val < 0:
+            return int(NOTIFICATION_RETENTION_DAYS)
+        return min(val, 36500)
+    except Exception:  # noqa: BLE001
+        return int(NOTIFICATION_RETENTION_DAYS)
+
+
+def set_retention_days(db_path: str, days: Any) -> int:
+    """保存通知历史保留天数（0=永久），返回规范化后的天数；非法抛 ValueError。"""
+    if isinstance(days, bool):
+        raise ValueError("保留天数必须为整数")
+    try:
+        val = int(days)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("保留天数必须为整数") from exc
+    if val < 0 or val > 36500:
+        raise ValueError("保留天数范围为 1~36500，或 0 表示永久保存")
+    from ...core.security import auth_code as _ac
+    _ac.set_setting(db_path, NOTIFICATION_RETENTION_KEY, str(val))
+    return val
 
 # 附件扩展名 → MIME（只用于前端决定用 img/video/audio 渲染，不影响投递）
 _EXT_MIME = {
@@ -219,6 +254,7 @@ class NotificationManager:
     def __init__(self, hass: HomeAssistant, db_path: str) -> None:
         self._hass = hass
         self._db_path = db_path
+        self._started = False
         self._cleanup_unsub = None
         # 跨天重算（今日口径在 00:00 翻转，sensor 必须跟着重算）
         self._midnight_unsub = None
@@ -232,23 +268,20 @@ class NotificationManager:
     #  生命周期                                                            #
     # ------------------------------------------------------------------ #
     async def start(self) -> None:
-        """注册每日清理（不产生常驻任务，避免 HA 启动/关停被卡住）。"""
-        if self._cleanup_unsub is not None:
+        """注册每日清理（不产生常驻任务，避免 HA 启动/关停被卡住）。
+
+        历史保留天数可在「系统配置 → 通知中心」修改；设为 0（永久保存）时
+        启动不注册清理定时任务，清理函数也会直接跳过。
+        """
+        if self._started:
             return
+        self._started = True
         # 老库补列（attachments / from_config_id）：CREATE TABLE IF NOT EXISTS 不会加列
         try:
             await self._hass.async_add_executor_job(self._migrate_sync)
         except Exception:  # noqa: BLE001
             _LOGGER.exception("[notification] 表结构迁移失败（附件字段可能不可用）")
-        try:
-            from homeassistant.helpers.event import async_track_time_change
-
-            self._cleanup_unsub = async_track_time_change(
-                self._hass, self._daily_cleanup,
-                hour=NOTIFICATION_CLEANUP_HOUR, minute=0, second=0,
-            )
-        except Exception:  # pragma: no cover
-            _LOGGER.exception("[notification] 清理定时器注册失败")
+        await self._apply_cleanup_schedule()
         # 跨天重算：state / latest / by_* 全是「今日」口径，00:00 过后必须立刻重算，
         #   否则拉手会一直显示昨天的未读数（要等下一条通知或手动刷新才更新）。
         try:
@@ -261,6 +294,32 @@ class NotificationManager:
         except Exception:  # pragma: no cover
             _LOGGER.exception("[notification] 跨天重算定时器注册失败")
 
+    async def _apply_cleanup_schedule(self) -> None:
+        """按当前「保留天数」设置注册/取消每日 04:00 清理定时任务（0=永久不注册）。"""
+        if self._cleanup_unsub is not None:
+            try:
+                self._cleanup_unsub()
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("notifications.py 取消清理定时器异常: %s", exc)
+            self._cleanup_unsub = None
+        days = await self._hass.async_add_executor_job(get_retention_days, self._db_path)
+        if days <= 0:
+            _LOGGER.info("[notification] 历史保留设置为永久保存（不自动清理），不注册清理定时任务")
+            return
+        try:
+            from homeassistant.helpers.event import async_track_time_change
+
+            self._cleanup_unsub = async_track_time_change(
+                self._hass, self._daily_cleanup,
+                hour=NOTIFICATION_CLEANUP_HOUR, minute=0, second=0,
+            )
+        except Exception:  # pragma: no cover
+            _LOGGER.exception("[notification] 清理定时器注册失败")
+
+    async def refresh_cleanup_schedule(self) -> None:
+        """设置变更后刷新清理定时任务（永久保存时取消定时器）。"""
+        await self._apply_cleanup_schedule()
+
     async def stop(self) -> None:
         if self._cleanup_unsub is not None:
             try:
@@ -268,6 +327,7 @@ class NotificationManager:
             except Exception as exc:
                 _LOGGER.debug("notifications.py:267 忽略异常: %s", exc)
             self._cleanup_unsub = None
+        self._started = False
         if self._midnight_unsub is not None:
             try:
                 self._midnight_unsub()
@@ -444,9 +504,10 @@ class NotificationManager:
         level: str = "",
         since: int = 0,
         user_id: str = "",
+        until: int = 0,
     ) -> dict:
         return await self._hass.async_add_executor_job(
-            self._list_sync, limit, offset, unread_only, category, level, since, user_id
+            self._list_sync, limit, offset, unread_only, category, level, since, user_id, until
         )
 
     async def get(self, notification_id: int) -> dict | None:
@@ -462,7 +523,10 @@ class NotificationManager:
         return await self._hass.async_add_executor_job(self._remove_sync, ids, mode)
 
     async def cleanup(self) -> int:
-        return await self._hass.async_add_executor_job(self._cleanup_sync)
+        days = await self._hass.async_add_executor_job(get_retention_days, self._db_path)
+        if days <= 0:
+            return 0
+        return await self._hass.async_add_executor_job(self._cleanup_sync, days)
 
     def targets(self) -> list[dict]:
         """可用收件人：hass 里注册的 notify.* 平台服务（排除通用服务）。"""
@@ -777,7 +841,9 @@ class NotificationManager:
             return "", f"当前 HA 没有 {domain}.snapshot 服务"
         tmp_dir = self._hass.config.path(*NOTIFICATION_TMP_SUBDIR)
         try:
-            await self._hass.async_add_executor_job(os.makedirs, tmp_dir, True)
+            await self._hass.async_add_executor_job(
+                functools.partial(os.makedirs, tmp_dir, exist_ok=True)
+            )
         except OSError as exc:
             return "", f"无法创建临时目录：{_safe_error(exc)}"
         filename = os.path.join(tmp_dir, f"{uuid.uuid4().hex}.jpg")
@@ -993,7 +1059,7 @@ class NotificationManager:
 
     def _list_sync(
         self, limit: int, offset: int, unread_only: bool,
-        category: str, level: str, since: int, user_id: str = "",
+        category: str, level: str, since: int, user_id: str = "", until: int = 0,
     ) -> dict:
         limit = max(1, min(int(limit or 20), 200))
         offset = max(0, int(offset or 0))
@@ -1010,6 +1076,9 @@ class NotificationManager:
         if since:
             where.append("ts >= ?")
             args.append(int(since))
+        if until:
+            where.append("ts < ?")
+            args.append(int(until))
         if user_id:
             # user_ids 是 JSON 数组：'%"<uid>"%' 精确匹配元素（不会命中前缀相同的别的 id）
             where.append("user_ids LIKE ?")
@@ -1197,13 +1266,18 @@ class NotificationManager:
             self._purge_attachment_files(files)
         return removed
 
-    def _cleanup_sync(self) -> int:
-        cutoff = _now_ms() - int(NOTIFICATION_RETENTION_DAYS) * 86400 * 1000
+    def _cleanup_sync(self, days: int | None = None) -> int:
+        if days is None:
+            days = get_retention_days(self._db_path)
+        days = int(days or 0)
+        if days <= 0:
+            return 0
+        cutoff = _now_ms() - days * 86400 * 1000
         conn = open_db(self._db_path, timeout=5)
         files: list[str] = []
         try:
             conn.execute("PRAGMA busy_timeout=5000")
-            # 只按时间（90 天）保留 —— 条数闸门已取消（NOTIFICATION_RETENTION_MAX 停用）
+            # 只按时间保留（默认 90 天，可在「系统配置 → 通知中心」修改；0=永久不清理）—— 条数闸门已取消
             removed, files = self._delete_rows_sync(conn, "ts < ?", (cutoff,))
             conn.commit()
         finally:

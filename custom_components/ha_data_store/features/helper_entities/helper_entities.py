@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 from typing import Any
@@ -36,6 +37,15 @@ except Exception:  # pragma: no cover - 老版本可能无 text 组件
 
 from ...const import DOMAIN
 from ...core.api_base import _safe_error
+from .http_helper import (
+    NET_SOURCE_TYPES,
+    HelperNetMixin,
+    normalize_network_config,
+    parse_number_remote as _net_parse_number,
+    parse_select_remote as _net_parse_select,
+    parse_switch_remote as _net_parse_switch,
+    parse_text_remote as _net_parse_text,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -53,14 +63,15 @@ def _helper_device_info() -> DeviceInfo:
     )
 
 
-class HelperSwitch(SwitchEntity, RestoreEntity):
-    """由原生 input_boolean 转换而来（域 switch）。"""
+class HelperSwitch(HelperNetMixin, SwitchEntity, RestoreEntity):
+    """由原生 input_boolean 转换而来（域 switch）；网络类型可选绑定 HTTP 动作。"""
 
+    _net_domain = "switch"
     _attr_has_entity_name = True
     _attr_should_poll = False
 
     def __init__(self, entity_id: str, name: str, icon: str | None = None,
-                 initial_on: bool = False) -> None:
+                 initial_on: bool = False, network: dict | None = None) -> None:
         super().__init__()
         self._attr_unique_id = f"{DOMAIN}_helper_{entity_id}"
         self._attr_name = name
@@ -69,20 +80,38 @@ class HelperSwitch(SwitchEntity, RestoreEntity):
             self._attr_icon = icon
         self._attr_is_on = bool(initial_on)
         self.entity_id = entity_id
+        self._net_setup(network)
+        self._net_confirmed = bool(self._attr_is_on)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
         if last and last.state is not None:
             self._attr_is_on = last.state == "on"
+        self._net_sync_confirmed()
 
     async def async_turn_on(self, **kwargs) -> None:
+        if self._net_cfg is not None:
+            await self._net_do_action(True, True)
+            return
         self._attr_is_on = True
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs) -> None:
+        if self._net_cfg is not None:
+            await self._net_do_action(False, True)
+            return
         self._attr_is_on = False
         self.async_write_ha_state()
+
+    def _net_get_state_value(self):
+        return bool(self._attr_is_on)
+
+    def _net_set_state_value(self, value) -> None:
+        self._attr_is_on = bool(value)
+
+    def _net_parse_remote(self, raw):
+        return _net_parse_switch(raw)
 
 
 class HelperBinarySensor(BinarySensorEntity, RestoreEntity):
@@ -109,16 +138,17 @@ class HelperBinarySensor(BinarySensorEntity, RestoreEntity):
             self._attr_is_on = last.state == "on"
 
 
-class HelperNumber(NumberEntity, RestoreEntity):
-    """原生 input_number / counter 转换而来（域 number）。"""
+class HelperNumber(HelperNetMixin, NumberEntity, RestoreEntity):
+    """原生 input_number / counter 转换而来（域 number）；网络类型可选绑定 HTTP 动作。"""
 
+    _net_domain = "number"
     _attr_has_entity_name = True
     _attr_should_poll = False
 
     def __init__(self, entity_id: str, name: str, icon: str | None = None,
                  min_val: float | None = None, max_val: float | None = None,
                  step: float | None = None, unit: str | None = None,
-                 value: float | None = None) -> None:
+                 value: float | None = None, network: dict | None = None) -> None:
         super().__init__()
         self._attr_unique_id = f"{DOMAIN}_helper_{entity_id}"
         self._attr_name = name
@@ -127,7 +157,10 @@ class HelperNumber(NumberEntity, RestoreEntity):
             self._attr_icon = icon
         self._attr_native_min_value = float(min_val) if min_val is not None else 0.0
         self._attr_native_max_value = float(max_val) if max_val is not None else 100.0
-        self._attr_native_step = float(step) if step is not None else 1.0
+        if self._attr_native_max_value < self._attr_native_min_value:
+            self._attr_native_max_value = self._attr_native_min_value
+        step_val = float(step) if step is not None else 1.0
+        self._attr_native_step = step_val if step_val > 0 else 1.0
         if unit:
             self._attr_native_unit_of_measurement = unit
         raw_value = float(value) if value is not None else self._attr_native_min_value
@@ -137,6 +170,8 @@ class HelperNumber(NumberEntity, RestoreEntity):
             min(self._attr_native_max_value, raw_value),
         )
         self.entity_id = entity_id
+        self._net_setup(network)
+        self._net_confirmed = float(self._attr_native_value)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -146,25 +181,47 @@ class HelperNumber(NumberEntity, RestoreEntity):
                 self._attr_native_value = float(last.state)
             except (TypeError, ValueError) as exc:
                 _LOGGER.debug("helper_entities.py:147 忽略异常: %s", exc)
+        self._net_sync_confirmed()
 
     async def async_set_native_value(self, value: float) -> None:
-        self._attr_native_value = value
+        val = float(value)
+        if self._net_cfg is not None:
+            await self._net_do_action(val, True)
+            return
+        self._attr_native_value = val
         self.async_write_ha_state()
+
+    def _net_get_state_value(self):
+        return self._attr_native_value
+
+    def _net_set_state_value(self, value) -> None:
+        try:
+            val = float(value)
+        except (TypeError, ValueError):
+            return
+        self._attr_native_value = max(
+            self._attr_native_min_value,
+            min(self._attr_native_max_value, val),
+        )
+
+    def _net_parse_remote(self, raw):
+        return _net_parse_number(raw)
 
     @property
     def native_value(self) -> float:
         return self._attr_native_value
 
 
-class HelperSelect(SelectEntity, RestoreEntity):
-    """原生 input_select 转换而来（域 select）。"""
+class HelperSelect(HelperNetMixin, SelectEntity, RestoreEntity):
+    """原生 input_select 转换而来（域 select）；网络类型可选绑定 HTTP 动作。"""
 
+    _net_domain = "select"
     _attr_has_entity_name = True
     _attr_should_poll = False
 
     def __init__(self, entity_id: str, name: str, icon: str | None = None,
                  options: list[str] | None = None,
-                 current: str | None = None) -> None:
+                 current: str | None = None, network: dict | None = None) -> None:
         super().__init__()
         self._attr_unique_id = f"{DOMAIN}_helper_{entity_id}"
         self._attr_name = name
@@ -179,29 +236,47 @@ class HelperSelect(SelectEntity, RestoreEntity):
         self._attr_options = opts
         self._attr_current_option = current if current in opts else opts[0]
         self.entity_id = entity_id
+        self._net_setup(network)
+        self._net_confirmed = self._attr_current_option
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
         if last and last.state is not None and last.state in self._attr_options:
             self._attr_current_option = last.state
+        self._net_sync_confirmed()
 
     async def async_select_option(self, option: str) -> None:
+        if self._net_cfg is not None:
+            await self._net_do_action(option, True)
+            return
         self._attr_current_option = option
         self.async_write_ha_state()
+
+    def _net_get_state_value(self):
+        return self._attr_current_option
+
+    def _net_set_state_value(self, value) -> None:
+        if value in (self._attr_options or []):
+            self._attr_current_option = value
+
+    def _net_parse_remote(self, raw):
+        return _net_parse_select(raw, list(self._attr_options or []))
 
     @property
     def current_option(self) -> str | None:
         return self._attr_current_option
 
 
-class HelperButton(ButtonEntity):
-    """原生 input_button 转换而来（域 button，无状态仅配置）。"""
+class HelperButton(HelperNetMixin, ButtonEntity):
+    """原生 input_button 转换而来（域 button，无状态仅配置）；网络类型可选绑定 HTTP 动作。"""
 
+    _net_domain = "button"
     _attr_has_entity_name = True
     _attr_should_poll = False
 
-    def __init__(self, entity_id: str, name: str, icon: str | None = None) -> None:
+    def __init__(self, entity_id: str, name: str, icon: str | None = None,
+                 network: dict | None = None) -> None:
         super().__init__()
         self._attr_unique_id = f"{DOMAIN}_helper_{entity_id}"
         self._attr_name = name
@@ -209,21 +284,26 @@ class HelperButton(ButtonEntity):
         if icon:
             self._attr_icon = icon
         self.entity_id = entity_id
+        self._net_setup(network)
 
     async def async_press(self) -> None:
+        if self._net_cfg is not None:
+            await self._net_do_action(None, False)
+            return
         _LOGGER.info("[helper] 按钮 %s 被按下（无绑定动作）", self.entity_id)
 
 
 if _TextEntity is not None:
 
-    class HelperText(_TextEntity, RestoreEntity):
-        """原生 input_text 转换而来（域 text）。"""
+    class HelperText(HelperNetMixin, _TextEntity, RestoreEntity):
+        """原生 input_text 转换而来（域 text）；网络类型可选绑定 HTTP 动作。"""
 
+        _net_domain = "text"
         _attr_has_entity_name = True
         _attr_should_poll = False
 
         def __init__(self, entity_id: str, name: str, icon: str | None = None,
-                     value: str | None = None) -> None:
+                     value: str | None = None, network: dict | None = None) -> None:
             super().__init__()
             self._attr_unique_id = f"{DOMAIN}_helper_{entity_id}"
             self._attr_name = name
@@ -232,16 +312,32 @@ if _TextEntity is not None:
                 self._attr_icon = icon
             self._attr_native_value = value if value is not None else ""
             self.entity_id = entity_id
+            self._net_setup(network)
+            self._net_confirmed = self._attr_native_value
 
         async def async_added_to_hass(self) -> None:
             await super().async_added_to_hass()
             last = await self.async_get_last_state()
             if last and last.state not in (None, "unavailable", "unknown"):
                 self._attr_native_value = last.state
+            self._net_sync_confirmed()
 
         async def async_set_value(self, value: str) -> None:
-            self._attr_native_value = value
+            val = str(value)
+            if self._net_cfg is not None:
+                await self._net_do_action(val, True)
+                return
+            self._attr_native_value = val
             self.async_write_ha_state()
+
+        def _net_get_state_value(self):
+            return self._attr_native_value
+
+        def _net_set_state_value(self, value) -> None:
+            self._attr_native_value = "" if value is None else str(value)
+
+        def _net_parse_remote(self, raw):
+            return _net_parse_text(raw)
 
         @property
         def native_value(self) -> str:
@@ -262,6 +358,11 @@ HELPER_DOMAIN_MAP: dict[str, str] = {
     "input_button": "button",
     "input_text": "text",
     "binary_sensor": "binary_sensor",
+    "net_switch": "switch",
+    "net_number": "number",
+    "net_select": "select",
+    "net_button": "button",
+    "net_text": "text",
 }
 
 # 扫描候选域（不含 binary_sensor —— 避免把真实二进制传感器当辅助元素误导出）
@@ -302,36 +403,53 @@ class HelperManager:
         icon = config.get("icon")
         source_type = config.get("source_type", "")
         domain = HELPER_DOMAIN_MAP.get(source_type)
-        if source_type in ("input_boolean",):
+        network = config.get("network") if source_type in NET_SOURCE_TYPES else None
+        if source_type in ("input_boolean", "net_switch"):
             return domain, HelperSwitch(eid, name, icon,
-                                        initial_on=bool(config.get("initial_on", False)))
+                                        initial_on=bool(config.get("initial_on", False)),
+                                        network=network)
         if source_type == "binary_sensor":
             return domain, HelperBinarySensor(eid, name, icon,
                                               initial_on=bool(config.get("initial_on", False)))
-        if source_type in ("input_number", "counter"):
+        if source_type in ("input_number", "counter", "net_number"):
             value = config.get("value")
             return domain, HelperNumber(
                 eid, name, icon,
                 min_val=config.get("min"), max_val=config.get("max"),
                 step=config.get("step"), unit=config.get("unit"),
-                value=value,
+                value=value, network=network,
             )
-        if source_type == "input_select":
+        if source_type in ("input_select", "net_select"):
             return domain, HelperSelect(
                 eid, name, icon,
                 options=config.get("options"),
-                current=config.get("current_option"),
+                current=config.get("current_option", config.get("value")),
+                network=network,
             )
-        if source_type == "input_button":
-            return domain, HelperButton(eid, name, icon)
-        if source_type == "input_text":
+        if source_type in ("input_button", "net_button"):
+            return domain, HelperButton(eid, name, icon, network=network)
+        if source_type in ("input_text", "net_text"):
             if HelperText is None:
-                raise ValueError("当前 HA 版本不支持 text 组件，无法导入 input_text")
-            return domain, HelperText(eid, name, icon, config.get("value"))
+                raise ValueError("当前 HA 版本不支持 text 组件，无法创建文本辅助元素")
+            return domain, HelperText(eid, name, icon, config.get("value"),
+                                      network=network)
         raise ValueError(f"不支持的辅助元素源类型: {source_type}")
+
+    def _normalize_config(self, config: dict) -> dict:
+        """规范化（网络类型会校验并补全 network 配置）。"""
+        cfg = dict(config)
+        src = str(cfg.get("source_type") or "").strip()
+        domain = HELPER_DOMAIN_MAP.get(src)
+        if not domain:
+            raise ValueError(f"不支持的源类型: {src}")
+        if src in NET_SOURCE_TYPES:
+            cfg["network"] = normalize_network_config(cfg.get("network"), src, domain,
+                                                       require_success=False)
+        return cfg
 
     # ---------- 创建（注册实体 + 落库 + 追踪） ---------- #
     def create_helper(self, config: dict) -> dict:
+        config = self._normalize_config(config)
         domain, ent = self._build_entity(config)
         add_cb = self._hass.data.get(DOMAIN, {}).get(f"async_add_{domain}")
         if not add_cb:
@@ -343,12 +461,93 @@ class HelperManager:
             "source_type": config.get("source_type", ""),
             "source_entity_id": config.get("source_entity_id", ""),
             "device_name": config.get("device_name", ""),
+            "icon": config.get("icon") or "",
             "entity_count": 1,
             "entities": [ent],
+            "config": dict(config),
         })
         _LOGGER.info("[helper] 创建辅助元素 %s (%s→%s)",
                      config["entity_id"], config.get("source_type", ""), domain)
         return {"entity_id": config["entity_id"], "entity": ent}
+
+    # ---------- 编辑（原地更新实体属性 + 落库，不重建实体/保留状态） ---------- #
+    def update_helper(self, entity_id: str, config: dict) -> dict:
+        item = self._find_inmem_item(entity_id)
+        if not item:
+            raise ValueError(f"辅助元素 {entity_id} 未找到")
+        old_cfg = dict(item.get("config") or {})
+        source_type = old_cfg.get("source_type") or item.get("source_type") or ""
+        domain = HELPER_DOMAIN_MAP.get(source_type)
+        if not domain:
+            raise ValueError(f"不支持的源类型: {source_type}")
+        cfg = dict(old_cfg)
+        cfg.update(dict(config))
+        cfg["entity_id"] = entity_id
+        cfg["source_type"] = source_type
+        cfg["source_entity_id"] = (str(cfg.get("source_entity_id") or "").strip()
+                                   or old_cfg.get("source_entity_id") or entity_id)
+        cfg = self._normalize_config(cfg)
+        if source_type not in NET_SOURCE_TYPES:
+            cfg.pop("network", None)
+
+        target = item.get("entities") or []
+        ent = target[0] if target else None
+        if ent is not None:
+            if hasattr(ent, "_attr_name"):
+                ent._attr_name = cfg.get("device_name") or entity_id
+            try:
+                ent._attr_icon = cfg.get("icon") or None
+            except Exception:  # noqa: BLE001
+                pass
+            if isinstance(ent, HelperNumber):
+                min_v = cfg.get("min")
+                max_v = cfg.get("max")
+                step_v = cfg.get("step")
+                try:
+                    ent._attr_native_min_value = float(min_v) if min_v is not None else 0.0
+                    ent._attr_native_max_value = float(max_v) if max_v is not None else 100.0
+                    if ent._attr_native_max_value < ent._attr_native_min_value:
+                        ent._attr_native_max_value = ent._attr_native_min_value
+                    if step_v is not None:
+                        st = float(step_v)
+                        ent._attr_native_step = st if st > 0 else 1.0
+                    unit_v = cfg.get("unit")
+                    ent._attr_native_unit_of_measurement = unit_v or None
+                    cur = float(ent._attr_native_value)
+                    ent._attr_native_value = max(
+                        ent._attr_native_min_value,
+                        min(ent._attr_native_max_value, cur),
+                    )
+                except (TypeError, ValueError):
+                    pass
+            elif isinstance(ent, HelperSelect):
+                opts = cfg.get("options")
+                if isinstance(opts, str):
+                    opts = [s.strip() for s in opts.split(",") if s.strip()]
+                if isinstance(opts, list):
+                    clean_opts = [str(o) for o in opts if str(o).strip()]
+                    if clean_opts:
+                        ent._attr_options = clean_opts
+                        if ent._attr_current_option not in clean_opts:
+                            ent._attr_current_option = clean_opts[0]
+            if hasattr(ent, "apply_network_config"):
+                ent.apply_network_config(cfg.get("network") if source_type in NET_SOURCE_TYPES else None)
+
+        self._save_to_db(cfg)
+        item.update({
+            "source_type": source_type,
+            "source_entity_id": cfg.get("source_entity_id", ""),
+            "device_name": cfg.get("device_name", ""),
+            "icon": cfg.get("icon") or "",
+            "config": cfg,
+        })
+        if ent is not None:
+            try:
+                ent.async_write_ha_state()
+            except Exception:  # noqa: BLE001
+                pass
+        _LOGGER.info("[helper] 更新辅助元素 %s (%s)", entity_id, source_type)
+        return {"entity_id": entity_id, "entity": ent}
 
     # ---------- 落库 ---------- #
     def _save_to_db(self, config: dict) -> None:
@@ -359,14 +558,21 @@ class HelperManager:
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         store_keys = ("source_type", "source_entity_id", "device_name", "icon",
                       "min", "max", "step", "unit", "value",
-                      "options", "current_option", "initial_on")
+                      "options", "current_option", "initial_on", "network")
         extra = {k: config.get(k) for k in store_keys if config.get(k) is not None}
         conn = sqlite3.connect(self._db_path)
         try:
+            # upsert：保留 created_at（旧实现 INSERT OR REPLACE 在编辑时会重置创建时间）
             conn.execute(
-                "INSERT OR REPLACE INTO helper_entities "
+                "INSERT INTO helper_entities "
                 "(entity_id, source_type, source_entity_id, device_name, icon, extra_config, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(entity_id) DO UPDATE SET "
+                "source_type = excluded.source_type, "
+                "source_entity_id = excluded.source_entity_id, "
+                "device_name = excluded.device_name, "
+                "icon = excluded.icon, "
+                "extra_config = excluded.extra_config",
                 (config["entity_id"], config.get("source_type", ""),
                  config.get("source_entity_id", ""),
                  config.get("device_name", ""), config.get("icon", ""),
@@ -446,11 +652,17 @@ class HelperManager:
         return True
 
     # ---------- 导出（已创建项，配置 + 状态快照） ---------- #
-    async def async_export_items(self) -> dict:
+    async def async_export_items(self, include_secrets: bool = False) -> dict:
         saved = await self._hass.async_add_executor_job(self.load_from_db)
         items = []
         for cfg in saved:
             eid = cfg["entity_id"]
+            export_cfg = copy.deepcopy(cfg)
+            if str(export_cfg.get("source_type") or "") in NET_SOURCE_TYPES and not include_secrets:
+                net = export_cfg.get("network")
+                if isinstance(net, dict) and net.get("headers"):
+                    net["headers"] = {}
+                    net["secrets_omitted"] = True
             item = self._find_inmem_item(eid)
             snapshot: dict = {}
             for ent in (item or {}).get("entities") or []:
@@ -461,7 +673,7 @@ class HelperManager:
                 if st is None:
                     continue
                 snapshot[ent_id] = {"state": st.state, "attributes": dict(st.attributes)}
-            items.append({"config": cfg, "state_snapshot": snapshot})
+            items.append({"config": export_cfg, "state_snapshot": snapshot})
         return {"schema_version": 1, "items": items}
 
     # ---------- 导入 ---------- #
@@ -657,3 +869,8 @@ def _apply_helper_snapshot(entity: Any, snapshot: dict) -> None:
             entity._attr_native_value = state
     elif isinstance(entity, HelperButton):
         pass  # 无状态
+    if getattr(entity, "_net_cfg", None) is not None:
+        try:
+            entity._net_sync_confirmed()
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("helper_entities.py:659 同步确认值忽略异常: %s", exc)

@@ -54,7 +54,7 @@ class NotificationsView(_BaseDBView):
     """通知列表 / 发送 / 批量删除。
 
     GET    /api/ha_data_store/notifications?key=..&limit=20&offset=0
-             &unread_only=1&category=..&level=..&since=<毫秒>
+             &unread_only=1&category=..&level=..&since=<毫秒>&until=<毫秒>
     POST   /api/ha_data_store/notifications?key=..[&dry=1]   Body 即载荷契约
     DELETE /api/ha_data_store/notifications?key=..&ids=1,2  或  &mode=read|all
     """
@@ -76,6 +76,7 @@ class NotificationsView(_BaseDBView):
             limit = int(q.get("limit", 20))
             offset = int(q.get("offset", 0))
             since = int(q.get("since", 0) or 0)
+            until = int(q.get("until", 0) or 0)
         except (TypeError, ValueError):
             return self.json({"success": False, "error": "分页参数非法"}, status_code=400)
         result = await manager.list_notifications(
@@ -85,6 +86,7 @@ class NotificationsView(_BaseDBView):
             category=str(q.get("category", "") or ""),
             level=str(q.get("level", "") or ""),
             since=since,
+            until=until,
             user_id=str(q.get("user", "") or ""),
         )
         return self.json(result)

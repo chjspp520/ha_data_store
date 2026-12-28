@@ -161,37 +161,46 @@
         </div>
         <div class="hint">点「编辑」可改标题、单位、聚合方式、阈值矩阵；有样本的指标删除时只会停用。</div>
         <div id="phMetricList" style="margin-top:8px"></div>
-        <div id="phMetricForm" style="display:none;margin-top:10px;border-top:1px solid var(--border);padding-top:10px">
-          <div class="form-row" style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
-            <div><label>key</label><input id="phMKey" style="width:140px" placeholder="custom_metric"></div>
-            <div><label>标题</label><input id="phMTitle" style="width:130px"></div>
-            <div><label>单位</label><input id="phMUnit" style="width:80px"></div>
-            <div><label>分类</label><select id="phMCategory">
-              <option value="activity">活动</option><option value="vitals">体征</option>
-              <option value="sleep">睡眠</option><option value="body">身体</option>
-              <option value="lifestyle">生活</option><option value="custom">其它</option>
-            </select></div>
-            <div><label>agg</label><select id="phMAgg">
-              <option value="avg">avg</option><option value="sum">sum</option><option value="last">last</option>
-              <option value="min">min</option><option value="max">max</option><option value="count">count</option>
-              <option value="duration">duration</option><option value="bool_sum">bool_sum</option>
-            </select></div>
-            <div><label>decimals</label><input id="phMDecimals" type="number" min="0" max="4" style="width:60px" value="0"></div>
-            <div><label>图标</label><input id="phMIcon" style="width:150px" placeholder="mdi:chart-line"></div>
-            <div><label>颜色</label><input id="phMColor" type="color" value="#4CAF50" style="width:52px;height:32px"></div>
-            <label style="display:flex;gap:4px;align-items:center;font-size:12px"><input type="checkbox" id="phMCard"> 首页</label>
-            <label style="display:flex;gap:4px;align-items:center;font-size:12px"><input type="checkbox" id="phMDerived"> 派生</label>
+        <div id="phMetricForm" style="display:none">
+          <div class="ph-msec">
+            <div class="ph-msec-title">基础信息</div>
+            <div class="ph-mgrid ph-mgrid-basic">
+              <div class="ph-mfield"><label>key</label><input id="phMKey" placeholder="custom_metric"></div>
+              <div class="ph-mfield"><label>标题</label><input id="phMTitle" placeholder="如：体重"></div>
+              <div class="ph-mfield"><label>单位</label><input id="phMUnit" placeholder="kg / 次"></div>
+              <div class="ph-mfield"><label>分类</label><select id="phMCategory">
+                <option value="activity">活动</option><option value="vitals">体征</option>
+                <option value="sleep">睡眠</option><option value="body">身体</option>
+                <option value="lifestyle">生活</option><option value="custom">其它</option>
+              </select></div>
+            </div>
+            <div class="ph-mgrid ph-mgrid-opts">
+              <div class="ph-mfield"><label>聚合方式（agg）</label><select id="phMAgg">
+                <option value="avg">avg · 平均</option><option value="sum">sum · 求和</option><option value="last">last · 最后一条</option>
+                <option value="min">min · 最小值</option><option value="max">max · 最大值</option><option value="count">count · 计数</option>
+                <option value="duration">duration · 时长</option><option value="bool_sum">bool_sum · 布尔累计</option>
+              </select></div>
+              <div class="ph-mfield"><label>小数位</label><input id="phMDecimals" type="number" min="0" max="4" value="0"></div>
+              <div class="ph-mfield"><label>图标</label><input id="phMIcon" placeholder="mdi:chart-line"></div>
+              <div class="ph-mfield"><label>颜色</label><input id="phMColor" type="color" value="#4CAF50"></div>
+              <div class="ph-mchecks">
+                <label><input type="checkbox" id="phMCard"> 首页</label>
+                <label><input type="checkbox" id="phMDerived"> 派生</label>
+              </div>
+            </div>
           </div>
-          <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <b style="font-size:12px">阈值矩阵</b>
-            <button class="btn-accent" style="font-size:11px;padding:2px 8px" onclick="HealthUI.addRefRow({})">＋ 阈值行</button>
-            <span class="hint" style="margin:0">年龄段按「年龄≥ / 年龄<（岁）」匹配；0–121 表示全年龄。gender=* 通用，阶段仅给无生日老用户兜底</span>
+          <div class="ph-msec">
+            <div class="ph-matrix-head">
+              <b>阈值矩阵</b>
+              <button class="btn-accent ph-maddref" onclick="HealthUI.addRefRow({})">＋ 阈值行</button>
+            </div>
+            <div class="ph-matrix-hint">年龄段按「年龄≥ / 年龄&lt;（岁）」匹配；0–121 表示全年龄。gender=* 通用，阶段仅给无生日老用户兜底。</div>
+            <div id="phRefRows"></div>
           </div>
-          <div id="phRefRows" style="margin-top:6px"></div>
-          <div style="margin-top:8px">
-            <button class="btn-green" onclick="HealthUI.saveMetric()">保存指标</button>
-            <button class="btn-accent" onclick="HealthUI.saveMetricRefs()">保存阈值</button>
+          <div class="ph-mfoot">
             <button class="btn-accent" onclick="HealthUI.closeMetricForm()">关闭</button>
+            <button class="btn-accent" onclick="HealthUI.saveMetricRefs()">保存阈值</button>
+            <button class="btn-green" onclick="HealthUI.saveMetric()">保存指标</button>
           </div>
         </div>
         <div style="margin-top:8px">
@@ -735,7 +744,25 @@
   // ---------------------------------------------------------------- 指标
   function metricFormShow(show) {
     const box = document.getElementById("phMetricForm");
-    if (box) box.style.display = show ? "block" : "none";
+    if (!box) return;
+    if (typeof HdsModal !== "undefined" && HdsModal) {
+      if (!show) {
+        if (HdsModal.hasNode(box)) { HdsModal.close(); return; }
+        box.style.display = "none";
+        return;
+      }
+      const myKey = state.metricEditKey;
+      const title = myKey ? ("编辑指标：" + myKey) : "新增指标";
+      box.style.display = "block";
+      HdsModal.open({
+        title: title, width: 920, nodes: [box],
+        onClose: function () {
+          if (state.metricEditKey === myKey) state.metricEditKey = "";
+        },
+      });
+      return;
+    }
+    box.style.display = show ? "block" : "none";
   }
 
   function startMetricCreate() {
@@ -785,28 +812,27 @@
     const box = document.getElementById("phRefRows");
     if (!box) return;
     const row = document.createElement("div");
-    row.className = "form-row";
-    row.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;align-items:flex-end;margin-bottom:6px";
+    row.className = "ph-mref-row";
     const sel = (name, opts, val) => {
-      let h = `<select data-r="${name}" style="width:86px">`;
+      let h = `<select data-r="${name}">`;
       opts.forEach(([v, t]) => { h += `<option value="${v}"${String(v) === String(val) ? " selected" : ""}>${t}</option>`; });
       return h + "</select>";
     };
     const num = (name, val, ph) =>
-      `<input data-r="${name}" type="number" step="0.01" style="width:88px" value="${val == null ? "" : esc(val)}" placeholder="${esc(ph || "")}">`;
+      `<input data-r="${name}" type="number" step="0.01" value="${val == null ? "" : esc(val)}" placeholder="${esc(ph || "")}">`;
     row.innerHTML =
-      "<div><label>性别</label>" + sel("gender", [["*", "* 通用"], ["boy", "男"], ["girl", "女"]], r.gender || "*") + "</div>"
-      + "<div><label>阶段(无生日兜底)</label>" + sel("lifestage", [["*", "* 通用"], ["child", "儿童"], ["adult", "成人"], ["elder", "老人"]], r.lifestage || "*") + "</div>"
-      + "<div><label>年龄≥</label>" + num("age_min", r.age_min == null ? 0 : r.age_min, "岁") + "</div>"
-      + "<div><label>年龄&lt;</label>" + num("age_max", (r.age_max == null || Number(r.age_max) >= 999) ? 121 : r.age_max, "岁") + "</div>"
-      + "<div><label>类型</label>" + sel("ref_kind", [["", "不判定"], ["range", "范围"], ["min", "下限"], ["max", "上限"], ["bmi", "BMI"]], r.ref_kind == null ? "range" : r.ref_kind) + "</div>"
-      + "<div><label>正常低</label>" + num("ref_low", r.ref_low, "低") + "</div>"
-      + "<div><label>正常高</label>" + num("ref_high", r.ref_high, "高") + "</div>"
-      + "<div><label>异常低</label>" + num("warn_low", r.warn_low, "warn") + "</div>"
-      + "<div><label>异常高</label>" + num("warn_high", r.warn_high, "warn") + "</div>"
-      + "<div><label>口径</label>" + sel("ref_scope", [["sample", "单值"], ["per_day", "按天"]], r.ref_scope || "sample") + "</div>"
-      + `<div><label>备注</label><input data-r="ref_note" style="width:180px" value="${esc(r.ref_note || "")}"></div>`
-      + '<button class="btn-del" style="font-size:11px;padding:3px 8px" onclick="this.parentNode.remove()">删除行</button>';
+      '<div class="ph-mfield ph-c2"><label>性别</label>' + sel("gender", [["*", "* 通用"], ["boy", "男"], ["girl", "女"]], r.gender || "*") + "</div>"
+      + '<div class="ph-mfield ph-c2"><label>阶段(无生日兜底)</label>' + sel("lifestage", [["*", "* 通用"], ["child", "儿童"], ["adult", "成人"], ["elder", "老人"]], r.lifestage || "*") + "</div>"
+      + '<div class="ph-mfield ph-c2"><label>年龄 ≥</label>' + num("age_min", r.age_min == null ? 0 : r.age_min, "岁") + "</div>"
+      + '<div class="ph-mfield ph-c2"><label>年龄 &lt;</label>' + num("age_max", (r.age_max == null || Number(r.age_max) >= 999) ? 121 : r.age_max, "岁") + "</div>"
+      + '<div class="ph-mfield ph-c2"><label>类型</label>' + sel("ref_kind", [["", "不判定"], ["range", "范围"], ["min", "下限"], ["max", "上限"], ["bmi", "BMI"]], r.ref_kind == null ? "range" : r.ref_kind) + "</div>"
+      + '<div class="ph-mfield ph-c2"><label>口径</label>' + sel("ref_scope", [["sample", "单值"], ["per_day", "按天"]], r.ref_scope || "sample") + "</div>"
+      + '<div class="ph-mfield ph-c2"><label>正常低</label>' + num("ref_low", r.ref_low, "低") + "</div>"
+      + '<div class="ph-mfield ph-c2"><label>正常高</label>' + num("ref_high", r.ref_high, "高") + "</div>"
+      + '<div class="ph-mfield ph-c2"><label>异常低</label>' + num("warn_low", r.warn_low, "warn") + "</div>"
+      + '<div class="ph-mfield ph-c2"><label>异常高</label>' + num("warn_high", r.warn_high, "warn") + "</div>"
+      + '<div class="ph-mfield ph-c3"><label>备注</label><input data-r="ref_note" value="' + esc(r.ref_note || "") + '" placeholder="可选"></div>'
+      + '<button type="button" class="btn-del ph-mref-del ph-c1" title="删除本行" onclick="this.closest(\'.ph-mref-row\').remove()">删除</button>';
     box.appendChild(row);
   }
 
@@ -1426,9 +1452,9 @@
   }
 
   function injectHealthStyle() {
-    if (document.getElementById("phInlineStyle")) return;
+    if (document.getElementById("phHealthInlineStyle")) return;
     const st = document.createElement("style");
-    st.id = "phInlineStyle";
+    st.id = "phHealthInlineStyle";
     st.textContent = [
       ".ph-detail-row>td{background:rgba(127,127,127,.07);border-top:1px solid var(--border);max-width:none!important;overflow:visible!important;white-space:normal!important;vertical-align:top;padding:10px 12px 10px 40px!important;position:relative}",
       ".ph-detail-row .ph-inline-form label{font-size:11px}",
@@ -1437,6 +1463,34 @@
       ".ph-detail-row .form-row>div,.ph-detail-row .form-row>label{display:flex;flex-direction:column;gap:3px;min-width:0;flex:0 1 auto}",
       ".ph-detail-row input:not([type=checkbox]):not([type=color]),.ph-detail-row select,.ph-detail-row textarea{min-width:0!important;max-width:100%;box-sizing:border-box;background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:12px}",
       ".ph-detail-row input[type=color]{min-width:0;padding:0}",
+      "#phMetricForm .ph-msec{margin-bottom:14px}",
+      "#phMetricForm .ph-msec-title{display:flex;align-items:center;gap:8px;margin:0 0 8px;font-size:13px;font-weight:600;color:var(--accent)}",
+      "#phMetricForm .ph-mgrid{display:grid;gap:10px 12px;align-items:end}",
+      "#phMetricForm .ph-mgrid-basic{grid-template-columns:1.15fr 1.15fr .75fr .9fr}",
+      "#phMetricForm .ph-mgrid-opts{grid-template-columns:1fr .55fr 1.2fr 72px auto;margin-top:10px}",
+      "#phMetricForm .ph-mfield{min-width:0;display:flex;flex-direction:column;gap:4px}",
+      "#phMetricForm .ph-mfield>label{font-size:12px;color:var(--text2);margin:0;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+      "#phMetricForm .ph-mfield input:not([type=checkbox]):not([type=color]),#phMetricForm .ph-mfield select{width:100%;min-width:0!important;min-height:34px;box-sizing:border-box;background:var(--input-bg,#0d1117);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 9px;font-size:13px;line-height:1.2}",
+      "#phMetricForm .ph-mfield input:not([type=checkbox]):not([type=color]):focus,#phMetricForm .ph-mfield select:focus{outline:2px solid var(--accent);border-color:var(--accent)}",
+      "#phMetricForm .ph-mfield input:disabled{opacity:.65;cursor:not-allowed}",
+      "#phMetricForm .ph-mfield input[type=color]{width:100%;min-width:0;height:34px;box-sizing:border-box;padding:2px 3px;background:var(--input-bg,#0d1117);border:1px solid var(--border);border-radius:6px;cursor:pointer}",
+      "#phMetricForm .ph-mchecks{display:flex;align-items:center;gap:12px;min-height:34px;white-space:nowrap;padding-bottom:1px}",
+      "#phMetricForm .ph-mchecks label{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text);cursor:pointer;margin:0}",
+      "#phMetricForm .ph-mchecks input[type=checkbox]{width:14px;height:14px;margin:0;accent-color:var(--accent);flex:none}",
+      "#phMetricForm .ph-matrix-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px}",
+      "#phMetricForm .ph-matrix-head b{font-size:13px;font-weight:600;color:var(--accent)}",
+      "#phMetricForm .ph-maddref{font-size:11px!important;padding:3px 9px!important}",
+      "#phMetricForm .ph-matrix-hint{font-size:11px;color:var(--text2);line-height:1.55;margin:0 0 8px}",
+      "#phMetricForm #phRefRows{display:flex;flex-direction:column;gap:8px;max-height:38vh;overflow:auto;padding-right:2px}",
+      "#phMetricForm .ph-mref-row{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:8px;align-items:end;padding:10px;border:1px solid var(--border);border-radius:8px;background:rgba(127,127,127,.05)}",
+      "#phMetricForm .ph-mref-row .ph-mfield>label{font-size:11px}",
+      "#phMetricForm .ph-mref-row .ph-mfield input:not([type=color]),#phMetricForm .ph-mref-row .ph-mfield select{min-height:30px;padding:4px 7px;font-size:12px}",
+      "#phMetricForm .ph-mref-row .ph-c2{grid-column:span 2}",
+      "#phMetricForm .ph-mref-row .ph-c3{grid-column:span 3}",
+      "#phMetricForm .ph-mref-row .ph-c1{grid-column:span 1}",
+      "#phMetricForm .ph-mref-del{height:30px;padding:0 4px!important;display:inline-flex;align-items:center;justify-content:center;font-size:11px!important;white-space:nowrap}",
+      "#phMetricForm .ph-mfoot{display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:4px;padding-top:12px;border-top:1px solid var(--border)}",
+      "@media (max-width:760px){#phMetricForm .ph-mgrid-basic{grid-template-columns:1fr 1fr}#phMetricForm .ph-mgrid-opts{grid-template-columns:1fr 1fr}#phMetricForm .ph-mref-row{grid-template-columns:repeat(6,minmax(0,1fr))}#phMetricForm .ph-mref-row .ph-c2{grid-column:span 2}#phMetricForm .ph-mref-row .ph-c3{grid-column:span 3}#phMetricForm .ph-mref-row .ph-c1{grid-column:span 1}}",
       ".ph-report-url{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px;padding:0 0 9px;border-bottom:1px solid var(--border);font-size:11px}",
       ".ph-report-url code{max-width:100%;overflow-wrap:anywhere;white-space:normal}",
       ".ph-report-label{color:var(--text2)}",
