@@ -300,7 +300,9 @@ def get_custom_fs_roots(db_path: str) -> list[str]:
     try:
         import json
         item = json.loads(_ac.get_setting(db_path, ALLOWED_FS_ROOTS_KEY, "") or "[]")
-        return [str(x) for x in item if isinstance(item, list) and str(x or "").strip()][:MAX_CUSTOM_FS_ROOTS]
+        if not isinstance(item, list):
+            return []
+        return [str(x) for x in item if isinstance(x, str) and str(x).strip()][:MAX_CUSTOM_FS_ROOTS]
     except Exception:  # noqa: BLE001
         return []
 
@@ -934,8 +936,11 @@ class _BaseDBView(HomeAssistantView):
             return web.json_response(
                 result, status=status_code, dumps=json_dumps, headers=_JSON_HEADERS)
 
-    async def _exec_in_executor(self, hass: HomeAssistant, func, *args):
-        """将阻塞函数提交到 HA 线程池执行。"""
+    async def _exec_in_executor(self, hass: HomeAssistant, func, *args, **kwargs):
+        """将阻塞函数提交到 HA 线程池执行（支持关键字参数：HA 的 async_add_executor_job 仅收位置参数）。"""
+        if kwargs:
+            func = functools.partial(func, *args, **kwargs)
+            return await hass.async_add_executor_job(func)
         return await hass.async_add_executor_job(func, *args)
 
     def _check_api_enabled(self, request: web.Request) -> web.Response | None:
@@ -1176,9 +1181,23 @@ def _to_float_or_none(val) -> float | None:
         return None
 
 
+def _is_safe_column_name(name: str) -> bool:
+    """用户自定义列名是否安全：支持中文/英文字母/数字/下划线，不能以数字开头。
+
+    仅允许 Unicode 字母/数字与下划线（拒绝引号、空白、点号及 SQL 符号），
+    保证双引号包裹后可安全用于 SQLite 标识符。
+    """
+    s = str(name or "").strip()
+    if not s:
+        return False
+    if not (s[0].isalpha() or s[0] == "_"):
+        return False
+    return all(ch.isalnum() or ch == "_" for ch in s)
+
+
 def _safe_sql_column(name: str) -> str:
-    """校验并双引号包裹用户自定义列名，拒绝引号与 SQL 片段。"""
+    """校验并双引号包裹用户自定义列名（支持中文；拒绝引号/空白/SQL 片段）。"""
     s = str(name or "").strip().replace(".", "_")
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", s):
+    if not _is_safe_column_name(s):
         raise ValueError(f"非法列名: {s[:40]}")
-    return '"' + s + '"'
+    return '"' + s.replace('"', '""') + '"'

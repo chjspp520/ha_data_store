@@ -16,6 +16,10 @@ import sqlite3
 # 命名约定：*_configs / *_type_defs 也由 is_internal_table() 统一拦截。
 INTERNAL_TABLES = frozenset({
     "entity_configs",
+    "entity_groups",
+    "entity_group_members",
+    "entity_groups_meta",
+    "device_types",
     "custom_routes",
     "api_endpoints",
     "attr_type_defs",
@@ -49,6 +53,8 @@ INTERNAL_TABLES = frozenset({
     "helper_entities",
     "virtual_devices",
     "metrics_catalog",
+    "db_viewer_calc_backups",
+    "db_viewer_calc_backup_rows",
 })
 
 # 动态 SQL 里连 schema 元数据也不开放（由网关提供目录/元数据接口）

@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import functools
 import logging
 import re
 import sqlite3
@@ -950,8 +951,9 @@ class HaDataStoreOptionsFlow(OptionsFlow):
                 errors["access_token"] = "访问令牌不能为空"
             else:
                 from .core.api_base import _safe_outbound_url
+                # allow_lan 为关键字参数，async_add_executor_job 仅接收位置参数，需用 partial 传参
                 ok_url, err_url = await self.hass.async_add_executor_job(
-                    _safe_outbound_url, remote_url, True)
+                    functools.partial(_safe_outbound_url, remote_url, allow_lan=True))
                 if not ok_url:
                     errors["remote_url"] = err_url
                 else:
@@ -980,7 +982,8 @@ class HaDataStoreOptionsFlow(OptionsFlow):
             errors=errors,
             description_placeholders={"hint": (
                 "添加一个远程 Home Assistant 连接。\n\n"
-                "远程 HA 地址示例：http://192.168.1.100:8123\n"
+                "远程 HA 地址示例：http://192.168.1.100:8123 或 http://192.168.1.100\n"
+                "（端口可省略，http 默认 80，https 默认 443）\n"
                 "访问令牌：在远程 HA「用户资料」中创建长期访问令牌。\n"
                 "双方实体 ID 保持一致，例如生产 HA 的 switch.fan 桥接后，测试机也会创建 switch.fan。"
             )},

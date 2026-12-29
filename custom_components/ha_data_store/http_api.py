@@ -17,7 +17,8 @@
 from __future__ import annotations
 
 from .features.db_viewer.api import (
-    ClearTableView, CreateTableView, DBViewerDataView, DBViewerSQLView, DBViewerUpdateView,
+    ClearTableView, CreateTableView, DBViewerBatchUpdateView, DBViewerCalcBackupView,
+    DBViewerCalcLogSqlView, DBViewerDataView, DBViewerSQLView, DBViewerUpdateView,
     DBViewerView, DbAlterTableView, DbMaintainView, TableColumnsView,
 )
 
@@ -39,6 +40,10 @@ from .features.entity_config.api import (
 )
 
 from .features.device_clean.api import DeviceCleanView
+
+from .features.device.device_types_api import (
+    DeviceTypesBackfillView, DeviceTypesView,
+)
 
 from .features.attribute.api import (
     AttrConfigView, AttrEntityMappingView, AttrManualTriggerView, AttrSwitchView, AttrTypesView,

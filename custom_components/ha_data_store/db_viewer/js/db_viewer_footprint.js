@@ -45,6 +45,7 @@ function fpShowEditor(cfg) {
   document.getElementById('fpFileMode').value = cfg ? (cfg.file_mode || 'delete') : 'delete';
   document.getElementById('fpEnabled').value = cfg ? String(cfg.enabled ? 1 : 0) : '1';
   document.getElementById('fpSubwayFile').value = cfg ? (cfg.subway_file || '') : '';
+  if (typeof fpRenderSubwayFiles === 'function') fpRenderSubwayFiles();
   document.getElementById('fpTransportMode').value = cfg ? (cfg.transport_mode || 'segment') : 'segment';
   // 三种来源可同时启用：按已有字段回显勾选状态
   const src = cfg ? (cfg.source_type || 'file') : 'file';
@@ -147,6 +148,9 @@ async function fpLoadConfigs() {
     fpLoadUserStats();
     fpLoadBackfillPersons();
     fpLoadBackfillJobs();
+    fpLoadMaintSetting();
+    fpLoadRegionStatus();
+    fpSwitchMaintTab('repair');
   } catch (e) {
     if (wrap) wrap.innerHTML = '<div class="hint">加载失败：' + escHtml(String(e)) + '</div>';
   }
@@ -393,6 +397,16 @@ async function fpScan(id) {
 
 function fpScanAll() { return fpScan(null); }
 
+function fpToggleFiles(force) {
+  const sec = document.getElementById('fpFilesSection');
+  if (!sec) return;
+  const willOpen = (force === undefined)
+    ? !(typeof HdsModal !== 'undefined' && HdsModal && HdsModal.hasNode(sec))
+    : !!force;
+  toggleCreateSection('fpFilesSection', 'fpFilesToggle', '📜 导入记录', '✕ 收起记录', '', force);
+  if (willOpen) fpLoadFiles();
+}
+
 async function fpLoadFiles() {
   const wrap = document.getElementById('fpFilesWrap');
   if (wrap) wrap.innerHTML = '<div class="hint">加载中...</div>';
@@ -496,6 +510,51 @@ async function fpImportOverpass() {
       + '在该配置的「地铁补全数据文件」填 <code>' + escHtml(json.path) + '</code> 即可使用';
   } catch (e) {
     hint.textContent = '导入失败：' + e;
+  }
+}
+
+// 地铁补全数据文件列表（隐藏输入 #fpSubwayFile 存换行分隔路径，界面展示为列表）
+function fpSubwayFilesList() {
+  const el = document.getElementById('fpSubwayFile');
+  const raw = el ? String(el.value || '') : '';
+  return raw.split(/[\n,]+/).map(function(s) { return s.trim(); }).filter(Boolean);
+}
+
+function fpRenderSubwayFiles() {
+  const box = document.getElementById('fpSubwayFileList');
+  if (!box) return;
+  const list = fpSubwayFilesList();
+  if (!list.length) {
+    box.innerHTML = '<div class="hint" style="margin:0">留空 = 内置 data/西安地铁.geojson</div>';
+    return;
+  }
+  box.innerHTML = list.map(function(p) {
+    const name = p.split(/[\\/]/).pop() || p;
+    return '<div class="fp-file-item">'
+      + '<span class="fp-file-name" title="' + escAttr(p) + '">📄 ' + escHtml(name) + '</span>'
+      + '<span class="fp-file-path" title="' + escAttr(p) + '">' + escHtml(p) + '</span>'
+      + '<button type="button" class="fp-file-rm" title="移除" onclick="fpRemoveSubwayFile(\'' + escJsAttr(p) + '\')">✕</button>'
+      + '</div>';
+  }).join('');
+}
+
+function fpRemoveSubwayFile(path) {
+  const el = document.getElementById('fpSubwayFile');
+  if (!el) return;
+  const left = fpSubwayFilesList().filter(function(x) { return x !== path; });
+  el.value = left.join('\n');
+  fpRenderSubwayFiles();
+}
+
+// 浏览选择地铁补全文件（可多选，追加到列表，隐藏输入用换行分隔）
+function fpPickSubwayFiles() {
+  if (typeof pickPath === 'function') {
+    pickPath('fpSubwayFile', {
+      mode: 'file', multi: true, exts: ['geojson', 'json'],
+      onChange: fpRenderSubwayFiles,
+    });
+  } else {
+    showToast('当前页面不支持文件浏览选择', false);
   }
 }
 
@@ -1125,6 +1184,204 @@ async function fpRenamePlace(id, oldName, oldType) {
   }
 }
 
+const FP_AUTO_FIELDS = {
+  region: 'fpAutoRegion',
+  speed: 'fpAutoSpeed',
+  transport: 'fpAutoTransport',
+  daily: 'fpAutoDaily',
+  city_daily: 'fpAutoCityDaily',
+};
+const FP_AUTO_LABELS = {
+  region: '行政区', speed: '速度', transport: '交通工具', daily: '日汇总', city_daily: '城市日表',
+};
+
+function _fpApplyAutoFlags(flags) {
+  Object.keys(FP_AUTO_FIELDS).forEach(function (k) {
+    const el = document.getElementById(FP_AUTO_FIELDS[k]);
+    if (el) el.checked = !flags || flags[k] !== false;
+  });
+}
+
+function _fpApplyAutoBackfill(ab) {
+  const enEl = document.getElementById('fpAutoBackfill');
+  const delayEl = document.getElementById('fpAutoBackfillDelay');
+  if (enEl) enEl.checked = !ab || ab.enabled !== false;
+  if (delayEl) {
+    let v = (ab && ab.delay_min) ? parseInt(ab.delay_min, 10) : 5;
+    if (!v || v < 1) v = 5;
+    if (v > 120) v = 120;
+    delayEl.value = String(v);
+  }
+}
+
+function _fpAutoSummary(flags, ab) {
+  const on = [];
+  const off = [];
+  Object.keys(FP_AUTO_FIELDS).forEach(function (k) {
+    if (flags && flags[k] === false) off.push(FP_AUTO_LABELS[k]);
+    else on.push(FP_AUTO_LABELS[k]);
+  });
+  let text = '开启：' + (on.length ? on.join('、') : '无')
+    + (off.length ? '；关闭：' + off.join('、') : '');
+  if (ab) {
+    text += (ab.enabled === false)
+      ? '；新足迹自动回填：关'
+      : ('；新足迹自动回填：开（延迟 ' + (ab.delay_min || 5) + ' 分钟）');
+  }
+  return text + '（自动计算会输出日志摘要）';
+}
+
+function fpSwitchMaintTab(name) {
+  const section = document.getElementById('fpMaintSection');
+  if (!section) return;
+  const tabs = section.querySelectorAll('.fp-mtab-btn');
+  let found = false;
+  Array.prototype.forEach.call(tabs, function (btn) {
+    const active = btn.getAttribute('data-fp-mtab-btn') === name;
+    if (active) found = true;
+    btn.classList.toggle('active', active);
+  });
+  if (!found) name = 'repair';
+  Array.prototype.forEach.call(section.querySelectorAll('.fp-mcard[data-fp-mtab]'), function (card) {
+    card.classList.toggle('fp-tab-active', card.getAttribute('data-fp-mtab') === name);
+  });
+}
+
+async function fpLoadMaintSetting() {
+  const hint = document.getElementById('fpMaintSettingHint');
+  try {
+    const resp = await fetch(FP_API + '/maintain_setting');
+    const json = await resp.json();
+    if (!json.success) {
+      if (hint) hint.textContent = '读取失败：' + (json.error || resp.status);
+      return;
+    }
+    const flags = json.flags || {};
+    const ab = json.auto_backfill || null;
+    _fpApplyAutoFlags(flags);
+    _fpApplyAutoBackfill(ab);
+    if (hint) hint.textContent = _fpAutoSummary(flags, ab);
+  } catch (e) {
+    if (hint) hint.textContent = '读取失败：' + e;
+  }
+}
+
+async function fpSaveMaintSetting() {
+  const hint = document.getElementById('fpMaintSettingHint');
+  const flags = {};
+  Object.keys(FP_AUTO_FIELDS).forEach(function (k) {
+    const el = document.getElementById(FP_AUTO_FIELDS[k]);
+    flags[k] = !!(el && el.checked);
+  });
+  const bfEnEl = document.getElementById('fpAutoBackfill');
+  const bfDelayEl = document.getElementById('fpAutoBackfillDelay');
+  let bfDelay = parseInt((bfDelayEl && bfDelayEl.value) || '5', 10);
+  if (!bfDelay || bfDelay < 1) bfDelay = 5;
+  if (bfDelay > 120) bfDelay = 120;
+  const autoBackfill = {
+    enabled: !!(bfEnEl && bfEnEl.checked),
+    delay_min: bfDelay,
+  };
+  try {
+    const resp = await fetch(FP_API + '/maintain_setting', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ flags: flags, auto_backfill: autoBackfill }),
+    });
+    const json = await resp.json();
+    if (json.success) {
+      const saved = json.flags || flags;
+      const savedAb = json.auto_backfill || autoBackfill;
+      _fpApplyAutoFlags(saved);
+      _fpApplyAutoBackfill(savedAb);
+      if (hint) hint.textContent = json.message || _fpAutoSummary(saved, savedAb);
+      if (typeof showToast === 'function') showToast('自动计算设置已保存', true);
+    } else if (hint) {
+      hint.textContent = '保存失败：' + (json.error || resp.status);
+    }
+  } catch (e) {
+    if (hint) hint.textContent = '保存失败：' + e;
+  }
+}
+
+async function fpLoadRegionStatus() {
+  const hint = document.getElementById('fpRegionHint');
+  if (hint && !hint.textContent) hint.textContent = '查询行政区状态中…';
+  try {
+    const resp = await fetch(FP_API + '/regions/status');
+    const json = await resp.json();
+    if (!json.success) {
+      if (hint) hint.textContent = '状态读取失败：' + (json.error || resp.status);
+      return;
+    }
+    const parts = [];
+    parts.push(json.available ? ('行政区数据：可用' + (json.loaded ? '（已加载 ' + (json.regions || 0) + ' 个区县，'
+      + (json.cost || 0) + 's）' : '（未加载）')) : '行政区数据：缺失 regions.csv');
+    if (json.has_shapely === false) parts.push('shapely 未安装');
+    parts.push('总点 ' + (json.total_points || 0));
+    parts.push('待补行政区 ' + (json.pending_points || 0) + ' 点 / ' + (json.pending_days || 0) + ' 天');
+    parts.push('省市县为空 ' + (json.empty_region_points || 0) + ' 点');
+    if (json.source) parts.push('文件：' + json.source);
+    if (hint) hint.textContent = parts.join(' · ');
+  } catch (e) {
+    if (hint) hint.textContent = '状态读取失败：' + e;
+  }
+}
+
+async function fpFillRegions() {
+  const hint = document.getElementById('fpRegionHint');
+  const body = {
+    user: (document.getElementById('fpRegionUser') || {}).value || '',
+    start: (document.getElementById('fpRegionStart') || {}).value || '',
+    end: (document.getElementById('fpRegionEnd') || {}).value || '',
+    recheck_empty: !!((document.getElementById('fpRegionRecheckEmpty') || {}).checked),
+  };
+  if (hint) hint.textContent = body.recheck_empty
+    ? '补全行政区中（含重置省市县为空的点，可能较慢）…'
+    : '补全待查行政区中…';
+  try {
+    const resp = await fetch(FP_API + '/regions/fill', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const json = await resp.json();
+    if (!json.success) {
+      if (hint) hint.textContent = '补全失败：' + (json.error || resp.status);
+      return;
+    }
+    if (hint) {
+      hint.textContent = '补全完成：' + (json.days || 0) + ' 天，行政区补全 '
+        + (json.regions_filled || 0) + '/' + (json.regions_checked || 0) + ' 点'
+        + '，剩余待补 ' + (json.pending_left || 0) + ' 点 / ' + (json.pending_days_left || 0) + ' 天';
+    }
+    if (typeof showToast === 'function') showToast('行政区补全完成', true);
+    fpLoadRegionStatus();
+  } catch (e) {
+    if (hint) hint.textContent = '补全失败：' + e;
+  }
+}
+
+async function fpRebuildRegionsCache() {
+  const hint = document.getElementById('fpRegionHint');
+  const ok = (typeof HdsDialog !== 'undefined' && HdsDialog.confirm)
+    ? await HdsDialog.confirm('重建行政区缓存？会删除缓存并重新解析 regions.csv（首次可能约 20~60 秒），随后自动补全待查/为空的点。')
+    : true;
+  if (!ok) return;
+  if (hint) hint.textContent = '重建行政区缓存中…';
+  try {
+    const resp = await fetch(FP_API + '/regions/rebuild', { method: 'POST' });
+    const json = await resp.json();
+    if (!json.success) {
+      if (hint) hint.textContent = '重建失败：' + (json.error || resp.status);
+      return;
+    }
+    if (hint) hint.textContent = '缓存已重建（区县 ' + (json.regions || 0) + ' 个，'
+      + (json.cost || 0) + 's），开始补全…';
+    await fpFillRegions();
+  } catch (e) {
+    if (hint) hint.textContent = '重建失败：' + e;
+  }
+}
+
 async function fpRecalc() {
   const hint = document.getElementById('fpRecalcHint');
   const body = {
@@ -1142,8 +1399,13 @@ async function fpRecalc() {
     });
     const json = await resp.json();
     if (hint) {
+      const st = [];
+      if (json.regions_filled) st.push('行政区 ' + json.regions_filled + ' 点');
+      if (json.speed_filled) st.push('速度 ' + json.speed_filled + ' 点');
+      if (json.transport_filled) st.push('交通 ' + json.transport_filled + ' 点');
       hint.textContent = json.success
-        ? ('重算完成：' + (json.recalc || 0) + ' 天')
+        ? ('重算完成：' + (json.recalc || 0) + ' 天'
+           + (st.length ? '（' + st.join('，') + '）' : ''))
         : ('重算失败：' + (json.error || resp.status));
     }
     fpLoadConfigs();
@@ -1204,8 +1466,13 @@ async function fpFillMissing() {
     });
     const json = await resp.json();
     if (hint) {
+      const st = [];
+      if (json.regions_filled) st.push('行政区 ' + json.regions_filled + ' 点');
+      if (json.speed_filled) st.push('速度 ' + json.speed_filled + ' 点');
+      if (json.transport_filled) st.push('交通 ' + json.transport_filled + ' 点');
       hint.textContent = json.success
-        ? ('补全完成：处理 ' + (json.recalc || 0) + ' 天')
+        ? ('补全完成：处理 ' + (json.recalc || 0) + ' 天'
+           + (st.length ? '（' + st.join('，') + '）' : ''))
         : ('补全失败：' + (json.error || resp.status));
     }
     fpLoadConfigs();

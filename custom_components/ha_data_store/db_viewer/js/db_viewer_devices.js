@@ -150,14 +150,19 @@ async function bkCreate() {
 async function pickPath(inputId, opts) {
   const o = opts || {};
   const isFileMode = o.mode === 'file';
+  const multi = !!o.multi && isFileMode;
   const box = document.getElementById(inputId);
   if (!box) return;
-  const cur = (box.value || '').trim();
+  const curRaw = (box.value || '').trim();
+  const cur = multi
+    ? (curRaw.split(/[\n,]+/).map(function(s) { return s.trim(); }).filter(Boolean)[0] || '')
+    : curRaw;
+  const picked = new Set();
   ensurePwDialogStyle();
   const mask = document.createElement('div');
   mask.className = 'hds-pw-mask';
   mask.innerHTML = '<div class="hds-pw-dialog hds-dir-dialog" role="dialog" aria-modal="true">'
-    + '<h4>' + (isFileMode ? '📄 选择文件' : '📂 选择目录') + '</h4>'
+    + '<h4>' + (multi ? '📄 选择文件（可多选）' : (isFileMode ? '📄 选择文件' : '📂 选择目录')) + '</h4>'
     + (o.check ? '' : '<div class="hds-dir-tip">如需访问其他目录，请到 <a href="javascript:void(0)" data-act="goto-security">【账户安全 → 安全设置】</a> 中添加</div>')
     + '<div data-role="roots" class="hds-dir-roots"></div>'
     + '<div class="hds-dir-bar">'
@@ -168,7 +173,7 @@ async function pickPath(inputId, opts) {
     + '<div class="hds-pw-err"></div>'
     + '<div class="hds-dir-actions"><button class="btn-accent" type="button" data-act="cancel">取消</button>'
     + '<button class="btn-green" type="button" data-act="ok">'
-    + (isFileMode ? '选择此路径' : '选择此目录') + '</button></div></div>';
+    + (multi ? '添加所选文件' : (isFileMode ? '选择此路径' : '选择此目录')) + '</button></div></div>';
   document.body.appendChild(mask);
   const gotoSec = mask.querySelector('[data-act="goto-security"]');
   if (gotoSec) gotoSec.addEventListener('click', function () {
@@ -201,9 +206,17 @@ async function pickPath(inputId, opts) {
       const dirRows = (j.dirs || []).map(d => '<div class="hds-dir-item" data-p="' + escAttr(d.path)
         + '" title="' + escAttr(d.path) + '"><span class="ic">📁</span><span>'
         + escHtml(d.name) + '</span></div>').join('');
-      const fileRows = (j.files || []).map(f => '<div class="hds-dir-item" data-p="' + escAttr(f.path)
-        + '" data-kind="file" title="' + escAttr(f.path) + '"><span class="ic">📄</span><span>'
-        + escHtml(f.name) + '</span></div>').join('');
+      const fileRows = (j.files || []).map(f => {
+        if (multi) {
+          return '<div class="hds-dir-item' + (picked.has(f.path) ? ' is-picked' : '')
+            + '" data-p="' + escAttr(f.path) + '" data-kind="file" style="cursor:pointer" title="' + escAttr(f.path) + '">'
+            + '<input type="checkbox" style="width:auto;margin:0"' + (picked.has(f.path) ? ' checked' : '') + '>'
+            + '<span class="ic">📄</span><span>' + escHtml(f.name) + '</span></div>';
+        }
+        return '<div class="hds-dir-item" data-p="' + escAttr(f.path)
+          + '" data-kind="file" title="' + escAttr(f.path) + '"><span class="ic">📄</span><span>'
+          + escHtml(f.name) + '</span></div>';
+      }).join('');
       listEl.innerHTML = (dirRows + fileRows)
         || '<div class="hint" style="padding:10px">（无子目录或匹配文件）</div>';
     } catch (e) {
@@ -215,8 +228,21 @@ async function pickPath(inputId, opts) {
     const row = e.target.closest('[data-p]');
     if (!row) return;
     if (row.getAttribute('data-kind') === 'file') {
+      if (multi) {
+        const p = row.getAttribute('data-p');
+        const cb = row.querySelector('input[type="checkbox"]');
+        if (e.target === cb) {
+          if (cb.checked) picked.add(p); else picked.delete(p);
+        } else {
+          if (picked.has(p)) picked.delete(p); else picked.add(p);
+          if (cb) cb.checked = picked.has(p);
+        }
+        row.classList.toggle('is-picked', picked.has(p));
+        return;
+      }
       box.value = row.getAttribute('data-p');
       close();
+      if (typeof o.onChange === 'function') { try { o.onChange(); } catch (e) { /* ignore */ } }
       return;
     }
     load(row.getAttribute('data-p'));
@@ -233,6 +259,20 @@ async function pickPath(inputId, opts) {
   });
   mask.querySelector('[data-act="cancel"]').addEventListener('click', close);
   mask.querySelector('[data-act="ok"]').addEventListener('click', function () {
+    if (multi) {
+      let extra = Array.from(picked);
+      if (!extra.length) {
+        const manual = (pathInput.value.trim() || '');
+        if (manual) extra = [manual];
+      }
+      if (!extra.length) { errEl.textContent = '请先勾选要添加的文件'; return; }
+      const existing = String(box.value || '').split(/[\n,]+/).map(function(s) { return s.trim(); }).filter(Boolean);
+      extra.forEach(function(p) { if (existing.indexOf(p) < 0) existing.push(p); });
+      box.value = existing.join('\n');
+      close();
+      if (typeof o.onChange === 'function') { try { o.onChange(); } catch (e) { /* ignore */ } }
+      return;
+    }
     let val = pathInput.value.trim() || state.path;
     if (o.relative && state.configDir) {
       const base = state.configDir.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -241,6 +281,7 @@ async function pickPath(inputId, opts) {
     }
     box.value = val;
     close();
+    if (typeof o.onChange === 'function') { try { o.onChange(); } catch (e) { /* ignore */ } }
     if (o.check && typeof secCheckFsRoot === 'function') secCheckFsRoot();
   });
   mask.addEventListener('click', function (e) { if (e.target === mask) close(); });
@@ -248,12 +289,17 @@ async function pickPath(inputId, opts) {
     // 候选根测试浏览：直接打开输入路径（空则默认 /media 或 config 目录）
     await load(cur || '');
   } else {
-    await load('');
-    if (cur) {
-      const start = (o.relative && cur.charAt(0) !== '/' && state.configDir)
+    let start = '';
+    if (multi && cur) {
+      const c0 = cur.replace(/\\/g, '/');
+      if (c0.charAt(0) === '/') start = c0.replace(/\/[^/]*$/, '') || '/';
+    }
+    await load(start);
+    if (!multi && cur) {
+      const start2 = (o.relative && cur.charAt(0) !== '/' && state.configDir)
         ? state.configDir.replace(/\\/g, '/').replace(/\/+$/, '') + '/' + cur
         : cur;
-      await load(start);
+      await load(start2);
     }
   }
 }
@@ -442,7 +488,7 @@ async function loadPushTargets() {
       html += '<td style="font-size:12px;color:var(--text2)">' + fmtTime(t.updated_at) + '</td>';
       html += '<td style="white-space:nowrap">';
       html += '<button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="editPushTarget(' + t.id + ')">编辑</button> ';
-      if (t.control_enabled) html += '<button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="openPushTest(' + t.id + ')">测试</button> ';
+      if (t.control_enabled) html += '<button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="openPushTest(' + t.id + ', event)">测试</button> ';
       html += '<button class="btn-del" style="font-size:11px;padding:2px 7px" onclick="delPushTarget(' + t.id + ')">🗑 删除</button>';
       html += '</td></tr>';
     });
@@ -994,27 +1040,63 @@ async function delPushTarget(id) {
   } catch(e) { showToast('请求失败', false); }
 }
 
-// ── 控制测试 ────────────────────────────────────────────────
-async function openPushTest(id) {
+// ── 控制测试（悬浮窗，仿 vd-light-float）────────────────────
+let _pushTestEvt = null;
+
+function _pushTestPosition(evt) {
+  const box = document.getElementById('pushTestSection');
+  if (!box || box.style.display === 'none') return;
+  const w = box.offsetWidth || Math.min(560, window.innerWidth * 0.94);
+  const h = box.offsetHeight || 280;
+  let x = 8, y = 8;
+  if (evt && evt.clientX != null) {
+    x = Math.min(Math.max(8, evt.clientX + 8), Math.max(8, window.innerWidth - w - 8));
+    y = Math.min(Math.max(8, evt.clientY + 8), Math.max(8, window.innerHeight - h - 8));
+  }
+  box.style.left = x + 'px';
+  box.style.top = y + 'px';
+}
+
+function _pushTestBindOutside() {
+  if (window._pushTestOutsideBound) return;
+  window._pushTestOutsideBound = true;
+  document.addEventListener('mousedown', function(e) {
+    var box = document.getElementById('pushTestSection');
+    if (!box || box.style.display === 'none') return;
+    if (box.contains(e.target)) return;
+    var t = e.target;
+    if (t && t.closest && t.closest('[onclick*="openPushTest"]')) return;
+    closePushTest();
+  });
+}
+
+async function openPushTest(id, evt) {
   const t = pushTargetsCache.find(function(x) { return x.id === id; });
   if (!t) { showToast('未找到该配置，请先刷新列表', false); return; }
   ptTestTarget = t;
   ptTestCaps = null;
   ptTestActions = [];
-  document.getElementById('pushTestSection').style.display = 'block';
+  _pushTestEvt = evt || null;
+  _pushTestBindOutside();
+  const box = document.getElementById('pushTestSection');
+  box.style.display = 'block';
+  _pushTestPosition(_pushTestEvt);
   document.getElementById('pushTestTarget').textContent = t.entity_id + ' （#' + id + '）';
   document.getElementById('pushTestBody').innerHTML = '<div class="hint">正在加载可用动作…</div>';
+  _pushTestPosition(_pushTestEvt);
   try {
     const resp = await fetch(PUSH_CAP_API + '?entity_id=' + encodeURIComponent(t.entity_id));
     const json = await resp.json();
     if (!json.success) {
       document.getElementById('pushTestBody').innerHTML = '<div class="hint">加载失败: ' + escHtml(json.error) + '</div>';
+      _pushTestPosition(_pushTestEvt);
       return;
     }
     ptTestCaps = json.data;
     renderPushTest();
   } catch(e) {
     document.getElementById('pushTestBody').innerHTML = '<div class="hint">加载失败: ' + escHtml(String(e)) + '</div>';
+    _pushTestPosition(_pushTestEvt);
   }
 }
 
@@ -1022,6 +1104,7 @@ function closePushTest() {
   ptTestTarget = null;
   ptTestCaps = null;
   ptTestActions = [];
+  _pushTestEvt = null;
   document.getElementById('pushTestSection').style.display = 'none';
   document.getElementById('pushTestBody').innerHTML = '';
 }
@@ -1036,25 +1119,26 @@ function renderPushTest() {
   });
   if (!acts.length) {
     document.getElementById('pushTestBody').innerHTML =
-      '<div class="hint">该控制地址未授权任何动作（或实体当前无可用动作）。</div>' +
-      '<button class="btn-accent" style="margin-top:6px;padding:3px 10px" onclick="closePushTest()">关闭</button>';
+      '<div class="hint">该控制地址未授权任何动作（或实体当前无可用动作）。</div>';
+    _pushTestPosition(_pushTestEvt);
     return;
   }
   ptTestActions = acts;
-  let html = '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">';
-  html += '<label style="width:auto">动作:</label>';
-  html += '<select id="pushTestAction" onchange="renderPushTestParams()" style="width:280px">';
+  let html = '<div class="push-test-field"><label>动作</label>';
+  html += '<select id="pushTestAction" onchange="renderPushTestParams()">';
   acts.forEach(function(a) {
     html += '<option value="' + escAttr(a.action) + '">' + escHtml((a.label || a.action) + ' · ' + a.action) + '</option>';
   });
-  html += '</select>';
-  html += '<label style="display:flex;align-items:center;gap:4px;width:auto"><input type="checkbox" id="pushTestWait" style="width:auto">等待状态刷新</label>';
-  html += '<button class="btn-green" style="padding:4px 12px" onclick="sendPushTest()">发送</button>';
-  html += '<button class="btn-accent" style="padding:4px 12px" onclick="closePushTest()">关闭</button>';
-  html += '</div><div id="pushTestParams" style="margin-top:8px"></div>';
-  html += '<div id="pushTestResult" class="hint" style="margin-top:8px"></div>';
+  html += '</select></div>';
+  html += '<div id="pushTestParams" class="push-test-params"></div>';
+  html += '<div class="push-test-foot">';
+  html += '<label class="push-check"><input type="checkbox" id="pushTestWait">等待状态刷新</label>';
+  html += '<button class="btn-green" onclick="sendPushTest()">发送</button>';
+  html += '</div>';
+  html += '<div id="pushTestResult" class="push-test-result hint"></div>';
   document.getElementById('pushTestBody').innerHTML = html;
   renderPushTestParams();
+  _pushTestPosition(_pushTestEvt);
 }
 
 function renderPushTestParams() {
@@ -1063,7 +1147,7 @@ function renderPushTestParams() {
   const box = document.getElementById('pushTestParams');
   const params = (def && def.params) || {};
   const keys = Object.keys(params);
-  if (!keys.length) { box.innerHTML = '<div class="hint" style="margin:0">该动作无需参数</div>'; return; }
+  if (!keys.length) { box.innerHTML = '<div class="push-test-noparam">该动作无需参数</div>'; return; }
   const constraints = (ptTestTarget && ptTestTarget.param_constraints) || {};
   const actRules = constraints[action] || {};
   let html = '';
@@ -1074,10 +1158,11 @@ function renderPushTestParams() {
     if (rule.lock === 'value') note = '已锁定为固定值 ' + JSON.stringify(rule.value) + '（传参会被忽略）';
     else if (rule.lock === 'range') note = '已限幅 ' + (rule.min === undefined ? '' : rule.min) + ' ~ ' + (rule.max === undefined ? '' : rule.max);
     else if (spec.required) note = '必填';
-    html += '<div style="display:flex;align-items:center;gap:8px;margin:4px 0;flex-wrap:wrap">';
-    html += '<span style="min-width:130px;font-size:12px">' + escHtml(spec.label || pk) + '</span>';
+    const desc = note || ptParamDesc(spec);
+    html += '<div class="push-test-param">';
+    html += '<span class="pt-name" title="' + escAttr(spec.label || pk) + '">' + escHtml(spec.label || pk) + '</span>';
     html += ptValueInputHtml('pt-test-val', spec, '', pk);
-    html += '<span class="hint" style="margin:0">' + escHtml(note || ptParamDesc(spec)) + '</span>';
+    if (desc) html += '<span class="hint pt-note">' + escHtml(desc) + '</span>';
     html += '</div>';
   });
   box.innerHTML = html;
@@ -1183,6 +1268,12 @@ let vacuumEntityAttrs = null;
 
 async function loadVacuumData() {
   await loadVacuumConfigs();
+}
+
+// 添加扫地机器人采集：以弹窗打开（与传感器类一致）
+function toggleVacuumCreate(force) {
+  toggleCreateSection('vacuumCreateSection', 'vacuumCreateToggle',
+    '➕ 添加扫地机器人采集', '✕ 收起添加', 'vtTriggerEntity', force);
 }
 
 async function loadVacuumConfigs() {
@@ -1384,6 +1475,7 @@ async function saveVacuumConfig() {
       document.getElementById('vtSaveStep').style.display = 'none';
       document.getElementById('vtTypeName').value = '';
       document.getElementById('vtVacuumId').value = '';
+      if (typeof hdsCloseModalFor === 'function') hdsCloseModalFor('vacuumCreateSection');
       loadVacuumData();
     } else {
       showToast('保存实例失败: ' + cfgJson.error, false);
@@ -1398,80 +1490,197 @@ const BRIDGE_CONN_API = '/api/ha_data_store/bridge/connections';
 const BRIDGE_ENT_API = '/api/ha_data_store/bridge/entities';
 const BRIDGE_RELOAD_API = '/api/ha_data_store/bridge/reload';
 
+let _bridgeConnsCache = [];
+let _bridgeEntitiesCache = [];
+
+let _bridgeEditId = null;
+
 async function loadBridgeData() {
   const connDiv = document.getElementById('bridgeConnectionList');
   const sel = document.getElementById('bridgeEntityConnId');
-  sel.innerHTML = '<option value="">加载中…</option>';
-
+  if (connDiv) connDiv.innerHTML = '<div class="hint" style="padding:10px">加载中…</div>';
+  if (sel) sel.innerHTML = '<option value="">加载中…</option>';
   try {
-    const resp = await fetch(BRIDGE_CONN_API);
-    const json = await resp.json();
-    const conns = json.data || [];
+    const results = await Promise.all([fetch(BRIDGE_CONN_API), fetch(BRIDGE_ENT_API)]);
+    const cJson = await results[0].json();
+    const eJson = await results[1].json();
+    const conns = (cJson && cJson.success && Array.isArray(cJson.data)) ? cJson.data : [];
+    const entities = (eJson && eJson.success && Array.isArray(eJson.data)) ? eJson.data : [];
+    _bridgeConnsCache = conns;
+    _bridgeEntitiesCache = entities;
     const hintEl = document.getElementById('bridgeConnHint');
-    if (hintEl) hintEl.textContent = '共 ' + conns.length + ' 个连接';
-
-    // 渲染连接列表
-    if (!conns.length) {
-      connDiv.innerHTML = '<div class="empty" style="padding:14px">暂无桥接连接，点右上角「➕ 添加连接」创建。</div>';
-    } else {
-      let html = '<div class="table-wrap"><table class="auto-fit"><thead><tr>' +
-        '<th>ID</th><th>名称</th><th>远程地址</th><th>SSL</th><th>状态</th><th style="width:70px">操作</th>' +
-        '</tr></thead><tbody>';
-      conns.forEach(c => {
-        html += '<tr>' +
-          '<td>' + c.id + '</td>' +
-          '<td>' + escHtml(c.name || c.remote_url) + '</td>' +
-          '<td>' + escHtml(c.remote_url) + '</td>' +
-          '<td>' + (c.verify_ssl ? '✅' : '❌') + '</td>' +
-          '<td>' + (c.enabled ? '<span style="color:var(--green)">已启用</span>' : '已禁用') + '</td>' +
-          '<td><button class="btn-del" style="font-size:11px;padding:2px 7px" onclick="delBridgeConnection(' + c.id + ')">🗑 删除</button></td>' +
-          '</tr>';
-      });
-      html += '</tbody></table></div>';
-      connDiv.innerHTML = html;
+    if (hintEl) hintEl.textContent = '共 ' + conns.length + ' 个连接 · ' + entities.length + ' 个桥接实体';
+    if (sel) {
+      if (!conns.length) {
+        sel.innerHTML = '<option value="">请先添加连接…</option>';
+      } else {
+        sel.innerHTML = '<option value="">选择连接…</option>' + conns.map(function(c) {
+          return '<option value="' + c.id + '">[' + c.id + '] ' + escHtml(c.name || c.remote_url) + '</option>';
+        }).join('');
+      }
     }
-
-    // 更新实体选择下拉
-    sel.innerHTML = '<option value="">选择连接…</option>';
-    conns.forEach(c => {
-      sel.innerHTML += '<option value="' + c.id + '">[' + c.id + '] ' + escHtml(c.name || c.remote_url) + '</option>';
-    });
-
-    // 加载实体列表
-    await loadBridgeEntities();
-
+    const hint2 = document.getElementById('bridgeEntityConnHint');
+    if (hint2) {
+      hint2.textContent = conns.length
+        ? ('将实体添加到所选连接；当前共 ' + conns.length + ' 个连接')
+        : '还没有桥接连接，请先点右上角「➕ 添加连接」创建。';
+    }
+    renderBridgeConnections(conns, entities);
+    renderBridgeEntities(entities, conns);
   } catch(e) {
-    connDiv.innerHTML = '<div class="hint" style="color:var(--accent)">加载失败</div>';
+    if (connDiv) connDiv.innerHTML = '<div class="hint" style="color:var(--accent);padding:10px">加载失败</div>';
   }
 }
 
-async function loadBridgeEntities() {
-  try {
-    const resp = await fetch(BRIDGE_ENT_API);
-    const json = await resp.json();
-    const entities = json.data || [];
+function renderBridgeConnections(conns, entities) {
+  const connDiv = document.getElementById('bridgeConnectionList');
+  if (!connDiv) return;
+  if (!conns.length) {
+    connDiv.innerHTML = '<div class="empty" style="padding:14px">暂无桥接连接，点右上角「➕ 添加连接」创建。</div>';
+    return;
+  }
+  const counts = {};
+  (entities || []).forEach(function(e) { counts[e.connection_id] = (counts[e.connection_id] || 0) + 1; });
+  let html = '<div class="bridge-list-head"><span class="bridge-list-title">🔗 桥接连接</span><span class="hint">' + conns.length + ' 个</span></div>';
+  html += '<div class="table-wrap"><table class="auto-fit bridge-table"><thead><tr>' +
+    '<th>连接</th><th>远程地址</th><th>SSL</th><th>状态</th><th>桥接实体</th><th style="width:150px">操作</th>' +
+    '</tr></thead><tbody>';
+  conns.forEach(function(c) {
+    const n = counts[c.id] || 0;
+    html += '<tr>' +
+      '<td><strong>' + escHtml(c.name || '未命名连接') + '</strong><div class="hint" style="margin:0">#' + c.id + '</div></td>' +
+      '<td><code class="bridge-addr" title="' + escAttr(c.remote_url || '') + '">' + escHtml(c.remote_url || '-') + '</code></td>' +
+      '<td>' + (c.verify_ssl ? '<span class="bridge-badge ok">已校验</span>' : '<span class="bridge-badge off">不校验</span>') + '</td>' +
+      '<td>' + (c.enabled ? '<span class="bridge-badge on">已启用</span>' : '<span class="bridge-badge off">已禁用</span>') + '</td>' +
+      '<td><span class="bridge-badge">' + n + ' 个</span></td>' +
+      '<td style="white-space:nowrap">' +
+        '<button class="btn-accent" style="font-size:11px;padding:2px 7px;margin-right:3px" onclick="editBridgeConnection(' + c.id + ')">编辑</button>' +
+        '<button class="btn-accent" style="font-size:11px;padding:2px 7px;margin-right:3px" onclick="toggleBridgeConnectionEnabled(' + c.id + ',' + (c.enabled ? 'false' : 'true') + ')">' + (c.enabled ? '停用' : '启用') + '</button>' +
+        '<button class="btn-del" style="font-size:11px;padding:2px 7px" onclick="delBridgeConnection(' + c.id + ')">🗑 删除</button>' +
+      '</td>' +
+      '</tr>';
+  });
+  html += '</tbody></table></div>';
+  connDiv.innerHTML = html;
+}
 
-    // 追加到连接列表下方
-    const connDiv = document.getElementById('bridgeConnectionList');
-    if (entities.length > 0) {
-      const hintEl = document.getElementById('bridgeConnHint');
-      if (hintEl) hintEl.textContent += ' · ' + entities.length + ' 个桥接实体';
-      let html = '<h4 class="sep-title" style="margin-top:14px">已桥接实体 (' + entities.length + '个)</h4>' +
-        '<div class="table-wrap"><table class="auto-fit"><thead><tr>' +
-        '<th>ID</th><th>连接ID</th><th>实体ID</th><th style="width:70px">操作</th>' +
-        '</tr></thead><tbody>';
-      entities.forEach(e => {
-        html += '<tr>' +
-          '<td>' + e.id + '</td>' +
-          '<td>' + e.connection_id + '</td>' +
-          '<td>' + escHtml(e.entity_id) + '</td>' +
-          '<td><button class="btn-del" style="font-size:11px;padding:2px 7px" onclick="delBridgeEntity(' + e.id + ')">🗑 删除</button></td>' +
-          '</tr>';
-      });
-      html += '</tbody></table></div>';
-      connDiv.innerHTML += html;
-    }
-  } catch(e) { /* ignore */ }
+function renderBridgeEntities(entities, conns) {
+  const sel = document.getElementById('bridgeEntityFilterConn');
+  if (sel) {
+    const cur = sel.value || '';
+    sel.innerHTML = '<option value="">全部连接</option>' + (conns || []).map(function(c) {
+      return '<option value="' + c.id + '">[' + c.id + '] ' + escHtml(c.name || c.remote_url) + '</option>';
+    }).join('');
+    sel.value = (conns || []).some(function(c) { return String(c.id) === cur; }) ? cur : '';
+  }
+  renderBridgeEntityTable();
+}
+
+function renderBridgeEntityTable() {
+  const wrap = document.getElementById('bridgeEntityTableWrap');
+  const cntEl = document.getElementById('bridgeEntityCount');
+  if (!wrap) return;
+  const entities = _bridgeEntitiesCache || [];
+  const conns = _bridgeConnsCache || [];
+  const fConn = ((document.getElementById('bridgeEntityFilterConn') || {}).value || '');
+  const kw = ((document.getElementById('bridgeEntitySearch') || {}).value || '').trim().toLowerCase();
+  const list = entities.filter(function(e) {
+    if (fConn && String(e.connection_id) !== String(fConn)) return false;
+    if (kw && String(e.entity_id || '').toLowerCase().indexOf(kw) < 0) return false;
+    return true;
+  });
+  if (cntEl) cntEl.textContent = (list.length === entities.length)
+    ? (entities.length + ' 个') : (list.length + ' / ' + entities.length + ' 个');
+  if (!entities.length) {
+    wrap.innerHTML = '<div class="empty" style="padding:14px">暂无桥接实体，点右上角「➕ 添加桥接实体」批量添加。</div>';
+    return;
+  }
+  if (!list.length) {
+    wrap.innerHTML = '<div class="empty" style="padding:14px">没有匹配的桥接实体</div>';
+    return;
+  }
+  const cmap = {};
+  conns.forEach(function(c) { cmap[c.id] = c; });
+  let html = '<div class="table-wrap"><table class="auto-fit bridge-table"><thead><tr>' +
+    '<th>实体 ID</th><th>所属连接</th><th>添加时间</th><th style="width:80px">操作</th>' +
+    '</tr></thead><tbody>';
+  list.forEach(function(e) {
+    const c = cmap[e.connection_id];
+    const conTxt = c ? ((c.name || c.remote_url) + ' #' + c.id) : ('连接 #' + e.connection_id + '（已删除）');
+    html += '<tr>' +
+      '<td><code>' + escHtml(e.entity_id) + '</code></td>' +
+      '<td><span class="hint" style="margin:0">' + escHtml(conTxt) + '</span></td>' +
+      '<td style="font-size:12px;color:var(--text2)">' + escHtml(e.created_at || '-') + '</td>' +
+      '<td><button class="btn-del" style="font-size:11px;padding:2px 7px" onclick="delBridgeEntity(' + e.id + ')">🗑 删除</button></td>' +
+      '</tr>';
+  });
+  html += '</tbody></table></div>';
+  wrap.innerHTML = html;
+}
+
+async function loadBridgeEntities() { await loadBridgeData(); }
+
+function resetBridgeConnForm() {
+  _bridgeEditId = null;
+  ['bridgeConnName', 'bridgeConnUrl', 'bridgeConnToken'].forEach(function(id) {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  const ssl = document.getElementById('bridgeConnSsl');
+  if (ssl) ssl.checked = true;
+  const en = document.getElementById('bridgeConnEnabled');
+  if (en) en.checked = true;
+  const tok = document.getElementById('bridgeConnToken');
+  if (tok) tok.placeholder = '在远程 HA「用户资料 → 安全 → 长期访问令牌」中创建';
+  const title = document.getElementById('bridgeConnFormTitle');
+  if (title) title.textContent = '🌉 添加远程 HA 连接';
+  const btn = document.getElementById('bridgeConnSubmitBtn');
+  if (btn) btn.textContent = '添加连接';
+}
+
+function openBridgeConnCreate() {
+  const sec = document.getElementById('bridgeConnCreateSection');
+  if (!sec) return;
+  if (typeof HdsModal !== 'undefined' && HdsModal.hasNode(sec)) { HdsModal.close(); return; }
+  resetBridgeConnForm();
+  toggleCreateSection('bridgeConnCreateSection', 'bridgeConnCreateToggle',
+    '➕ 添加连接', '✕ 收起添加', 'bridgeConnName', true);
+}
+
+function editBridgeConnection(id) {
+  const c = _bridgeConnsCache.find(function(x) { return String(x.id) === String(id); });
+  if (!c) { showToast('未找到该连接，请刷新后重试', false); return; }
+  resetBridgeConnForm();
+  _bridgeEditId = c.id;
+  const set = function(i, v) { const el = document.getElementById(i); if (el) el.value = v; };
+  set('bridgeConnName', c.name || '');
+  set('bridgeConnUrl', c.remote_url || '');
+  set('bridgeConnToken', '');
+  const tok = document.getElementById('bridgeConnToken');
+  if (tok) tok.placeholder = '留空则保持原令牌不变（重新填写可替换）';
+  const ssl = document.getElementById('bridgeConnSsl');
+  if (ssl) ssl.checked = !!c.verify_ssl;
+  const en = document.getElementById('bridgeConnEnabled');
+  if (en) en.checked = !!c.enabled;
+  const title = document.getElementById('bridgeConnFormTitle');
+  if (title) title.textContent = '✏️ 编辑远程 HA 连接';
+  const btn = document.getElementById('bridgeConnSubmitBtn');
+  if (btn) btn.textContent = '保存修改';
+  toggleCreateSection('bridgeConnCreateSection', 'bridgeConnCreateToggle',
+    '➕ 添加连接', '✕ 收起添加', 'bridgeConnName', true);
+}
+
+function cancelBridgeConnForm() {
+  resetBridgeConnForm();
+  hdsCloseModalFor('bridgeConnCreateSection');
+}
+
+function cancelBridgeEntityForm() {
+  const ta = document.getElementById('bridgeEntityIds');
+  if (ta) ta.value = '';
+  const sel = document.getElementById('bridgeEntityConnId');
+  if (sel) sel.value = '';
+  hdsCloseModalFor('bridgeEntityCreateSection');
 }
 
 async function addBridgeConnection() {
@@ -1479,34 +1688,64 @@ async function addBridgeConnection() {
   const remoteUrl = document.getElementById('bridgeConnUrl').value.trim().replace(/\/+$/, '');
   const accessToken = document.getElementById('bridgeConnToken').value.trim();
   const verifySsl = document.getElementById('bridgeConnSsl').checked;
+  const enabledEl = document.getElementById('bridgeConnEnabled');
+  const enabled = enabledEl ? enabledEl.checked : true;
+  const editing = _bridgeEditId !== null && _bridgeEditId !== undefined;
 
   if (!remoteUrl) { showToast('请输入远程 HA 地址', false); return; }
-  if (!accessToken) { showToast('请输入长期访问令牌', false); return; }
+  if (!editing && !accessToken) { showToast('请输入长期访问令牌', false); return; }
+
+  const payload = { name: name, remote_url: remoteUrl, access_token: accessToken, verify_ssl: verifySsl, enabled: enabled };
+  if (editing) payload.id = _bridgeEditId;
 
   try {
     const resp = await fetch(BRIDGE_CONN_API, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, remote_url: remoteUrl, access_token: accessToken, verify_ssl: verifySsl }),
+      body: JSON.stringify(payload),
     });
     const json = await resp.json();
     if (json.success) {
-      showToast('连接已添加 ✓', true);
-      document.getElementById('bridgeConnName').value = '';
-      document.getElementById('bridgeConnUrl').value = '';
-      document.getElementById('bridgeConnToken').value = '';
+      const msg = editing ? '连接已更新 ✓' : '连接已添加 ✓';
+      showToast(msg, true);
+      resetBridgeConnForm();
       loadBridgeData();
       hdsCloseModalFor('bridgeConnCreateSection');
     } else {
-      showToast('添加失败: ' + (json.error || '未知错误'), false);
+      showToast((editing ? '保存失败: ' : '添加失败: ') + (json.error || '未知错误'), false);
     }
   } catch(e) {
     showToast('请求失败', false);
   }
 }
 
+async function toggleBridgeConnectionEnabled(id, enabled) {
+  try {
+    const resp = await fetch(BRIDGE_CONN_API, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id, enabled: !!enabled }),
+    });
+    const json = await resp.json();
+    if (json.success) {
+      showToast(enabled ? '连接已启用' : '连接已停用', true);
+      loadBridgeData();
+    } else {
+      showToast('操作失败: ' + (json.error || '未知错误'), false);
+    }
+  } catch(e) { showToast('请求失败', false); }
+}
+
 async function delBridgeConnection(cid) {
-  if (!await HdsDialog.confirm('确定删除连接 [' + cid + '] ？将同时删除其下所有桥接实体。')) return;
+  const conn = _bridgeConnsCache.find(function(c) { return String(c.id) === String(cid); });
+  const label = conn ? ((conn.name || conn.remote_url) + ' #' + cid) : ('#' + cid);
+  const entCount = (_bridgeEntitiesCache || []).filter(function(e) {
+    return String(e.connection_id) === String(cid);
+  }).length;
+  const msg = '确定删除连接「' + label + '」？'
+    + (entCount ? ('\n将同时删除其下 ' + entCount + ' 个桥接实体。') : '')
+    + '\n删除后不可恢复。';
+  if (!await HdsDialog.confirm(msg)) return;
   try {
     const resp = await fetch(BRIDGE_CONN_API + '?id=' + cid, { method: 'DELETE' });
     const json = await resp.json();
@@ -1534,7 +1773,9 @@ async function addBridgeEntities() {
     });
     const json = await resp.json();
     if (json.success) {
-      showToast('已添加 ' + json.added + ' 个桥接实体 ✓', true);
+      const created = Array.isArray(json.created) ? json.created.length : 0;
+      showToast('已添加 ' + json.added + ' 个桥接实体'
+        + (created ? '，已立即创建 ' + created + ' 个并同步状态' : '') + ' ✓', true);
       document.getElementById('bridgeEntityIds').value = '';
       loadBridgeData();
       hdsCloseModalFor('bridgeEntityCreateSection');
@@ -1571,6 +1812,25 @@ async function reloadBridge() {
 //  虚拟设备管理
 // ==============================
 const VD_API = '/api/ha_data_store/virtual_device';
+let VD_DEVICES_CACHE = [];
+let VD_EDITING_ID = '';
+const VD_TYPE_ICON = {
+  switch: 'mdi:toggle-switch', light: 'mdi:lightbulb', climate: 'mdi:air-conditioner',
+  cover: 'mdi:curtains', fan: 'mdi:fan', lock: 'mdi:lock', sensor: 'mdi:eye',
+  binary_sensor: 'mdi:check-circle', number: 'mdi:counter',
+  select: 'mdi:playlist-check', vacuum: 'mdi:robot-vacuum',
+  media: 'mdi:television', speaker: 'mdi:speaker',
+};
+function vdIconHtml(iconName, size) {
+  if (!iconName) return '<span style="color:var(--text2)">-</span>';
+  try {
+    if (typeof window !== 'undefined' && window.HdsIconPicker && window.HdsIconPicker.svg) {
+      return '<span title="' + escAttr(iconName) + '" style="display:inline-flex;vertical-align:-4px">'
+        + window.HdsIconPicker.svg(iconName, size || 18) + '</span>';
+    }
+  } catch (e) { /* ignore */ }
+  return '<code style="font-size:11px">' + escHtml(iconName) + '</code>';
+}
 
 // 虚拟设备的实体域：media / speaker 两个类型都映射到 media_player
 function vdDomainOf(t) {
@@ -1626,10 +1886,95 @@ function onVdTypeChange() {
   }
 }
 
-// 创建虚拟设备表单：默认隐藏，点标题栏按钮展开/收起
+// 重置创建/编辑表单（回到「创建」状态）
+function vdResetForm() {
+  VD_EDITING_ID = '';
+  var set = function(id, v) { var el = document.getElementById(id); if (el) el.value = v; };
+  var ty = document.getElementById('vdType');
+  if (ty) { ty.disabled = false; ty.value = 'switch'; }
+  var eid = document.getElementById('vdEntityId');
+  if (eid) { eid.readOnly = false; }
+  set('vdEntityId', '');
+  set('vdDeviceName', '');
+  set('vdEntityName', '');
+  set('vdIcon', '');
+  var title = document.getElementById('vdFormTitle'); if (title) title.textContent = '✨ 创建虚拟设备';
+  var btn = document.getElementById('vdSubmitBtn'); if (btn) btn.textContent = '✨ 立即创建';
+  var hint = document.getElementById('vdHint'); if (hint) hint.textContent = '创建后无需重启 HA，立即可用';
+  onVdTypeChange();
+  var ic = document.getElementById('vdIcon');
+  if (ic && typeof window !== 'undefined' && window.HdsIconPicker && window.HdsIconPicker.syncPreview) {
+    try { window.HdsIconPicker.syncPreview(ic); } catch (e) { /* ignore */ }
+  }
+}
+
+// 创建虚拟设备表单：默认隐藏，点标题栏按钮以弹窗打开/关闭
 function toggleVdCreate(force) {
+  var sec = document.getElementById('vdCreateSection');
+  var willOpen = (force === undefined)
+    ? !(typeof HdsModal !== 'undefined' && HdsModal && HdsModal.hasNode(sec))
+    : !!force;
+  if (willOpen) vdResetForm();
   _sectionModalToggle('vdCreateSection', 'vdCreateToggle',
     '➕ 创建虚拟设备', '✕ 收起创建', 'vdEntityId', force, 760);
+}
+
+// 编辑虚拟设备：复用创建弹窗，类型/实体 ID 只读，保存后重建并保留状态
+function vdEditDevice(entityId) {
+  var dev = (VD_DEVICES_CACHE || []).find(function(x) { return x.entity_id === entityId; });
+  if (!dev) { showToast('未找到虚拟设备，请先点「🔄 刷新」', false); return; }
+  var cfg = dev.config || {};
+  VD_EDITING_ID = entityId;
+  onVdTypeChange();
+  _sectionModalToggle('vdCreateSection', 'vdCreateToggle',
+    '➕ 创建虚拟设备', '✕ 收起创建', 'vdDeviceName', true, 760);
+  var ty = document.getElementById('vdType');
+  if (ty) { ty.value = dev.device_type; ty.disabled = true; }
+  onVdTypeChange();
+  var eid = document.getElementById('vdEntityId');
+  if (eid) {
+    var fullEid = String(cfg.entity_id || entityId || '');
+    var suffix = fullEid.indexOf('.') >= 0 ? fullEid.split('.').slice(1).join('.') : fullEid;
+    eid.value = suffix;
+    eid.readOnly = true;
+  }
+  var set = function(id, v) { var el = document.getElementById(id); if (el && v !== undefined && v !== null) el.value = v; };
+  set('vdDeviceName', dev.device_name || cfg.device_name || '');
+  set('vdEntityName', cfg.entity_name || '');
+  set('vdIcon', cfg.icon || dev.icon || '');
+  if (cfg.init_value !== undefined && cfg.init_value !== null) {
+    var iv = document.getElementById('vdInitVal');
+    if (iv) iv.value = (dev.device_type === 'binary_sensor') ? (cfg.init_value ? '1' : '') : cfg.init_value;
+  }
+  set('vdUnit', cfg.unit);
+  set('vdMin', cfg.min);
+  set('vdMax', cfg.max);
+  set('vdStep', cfg.step);
+  if (cfg.options !== undefined && cfg.options !== null) {
+    var optEl = document.getElementById('vdOptions');
+    if (optEl) optEl.value = Array.isArray(cfg.options) ? cfg.options.join(',') : String(cfg.options);
+  }
+  if (dev.device_type === 'light') {
+    var cm = document.getElementById('vdColorModes');
+    if (cm && Array.isArray(cfg.supported_color_modes) && cfg.supported_color_modes.length) {
+      var cmVal = cfg.supported_color_modes.join(',');
+      if (!Array.prototype.some.call(cm.options, function(o) { return o.value === cmVal; })) {
+        var o = document.createElement('option'); o.value = cmVal; o.textContent = cmVal; cm.appendChild(o);
+      }
+      cm.value = cmVal;
+    }
+    set('vdMinKelvin', cfg.min_color_temp_kelvin);
+    set('vdMaxKelvin', cfg.max_color_temp_kelvin);
+    set('vdBrightness', cfg.default_brightness);
+    set('vdKelvin', cfg.default_color_temp_kelvin);
+  }
+  var title = document.getElementById('vdFormTitle'); if (title) title.textContent = '✏️ 编辑虚拟设备';
+  var btn = document.getElementById('vdSubmitBtn'); if (btn) btn.textContent = '💾 保存修改';
+  var hint = document.getElementById('vdHint'); if (hint) hint.textContent = '类型与实体 ID 不可修改；保存后重建实体并保留当前状态';
+  var ic = document.getElementById('vdIcon');
+  if (ic && typeof window !== 'undefined' && window.HdsIconPicker && window.HdsIconPicker.syncPreview) {
+    try { window.HdsIconPicker.syncPreview(ic); } catch (e) { /* ignore */ }
+  }
 }
 
 async function loadVirtualDevices() {
@@ -1638,6 +1983,7 @@ async function loadVirtualDevices() {
     var resp = await fetch(VD_API);
     var json = await resp.json();
     var devices = json.data || [];
+    VD_DEVICES_CACHE = devices;
     var hintEl = document.getElementById('vdListHint');
     if (hintEl) hintEl.textContent = '共 ' + devices.length + ' 个';
     if (!devices.length) {
@@ -1645,7 +1991,7 @@ async function loadVirtualDevices() {
       return;
     }
     var html = '<div class="table-wrap"><table class="auto-fit"><thead><tr>' +
-      '<th>实体 ID</th><th>类型</th><th>设备名</th><th>状态</th><th>实体数</th><th style="width:150px">操作</th>' +
+      '<th style="width:56px">图标</th><th>实体 ID</th><th>类型</th><th>设备名</th><th>状态</th><th>实体数</th><th style="width:220px">操作</th>' +
       '</tr></thead><tbody>';
     devices.forEach(function(d) {
       var a = d.attributes || {};
@@ -1659,7 +2005,9 @@ async function loadVirtualDevices() {
       var badge = (d.state === 'on' || d.state === 'unlocked' || d.state === 'home')
         ? 'badge-online' : (d.state === 'off' || d.state === 'locked' || d.state === 'not_home')
           ? 'badge-offline' : '';
+      var iconName = d.icon || (d.config && d.config.icon) || VD_TYPE_ICON[d.device_type] || '';
       html += '<tr>' +
+        '<td>' + vdIconHtml(iconName, 18) + '</td>' +
         '<td><code>' + escHtml(d.entity_id) + '</code></td>' +
         '<td style="font-size:12px">' + escHtml(d.device_type) + '</td>' +
         '<td>' + escHtml(d.device_name) + '</td>' +
@@ -1670,6 +2018,7 @@ async function loadVirtualDevices() {
             ? '<button class="btn-accent" style="font-size:11px;padding:2px 7px;margin-right:4px" onclick="vdLightPanel(\'' + escJsAttr(d.entity_id)
               + '\',\'' + escJsAttr(d.device_name || '') + '\',event)">🎛 调光</button>'
             : '') +
+          '<button class="btn-accent" style="font-size:11px;padding:2px 7px;margin-right:4px" onclick="vdEditDevice(\'' + escJsAttr(d.entity_id) + '\')">✏️ 编辑</button>' +
           '<button class="btn-del" style="font-size:11px;padding:2px 7px" onclick="delVirtualDevice(\'' + escJsAttr(d.entity_id) + '\')">🗑 删除</button>' +
         '</td>' +
         '</tr>';
@@ -1876,9 +2225,13 @@ async function createVirtualDevice() {
     return;
   }
 
-  var body = { device_type: devType, entity_id: entityId };
+  var isEdit = !!VD_EDITING_ID;
+  var body = isEdit
+    ? { action: 'update', device_type: devType, entity_id: VD_EDITING_ID }
+    : { device_type: devType, entity_id: entityId };
   if (devName) body.device_name = devName;
   if (entName) body.entity_name = entName;
+  body.icon = String((document.getElementById('vdIcon') || {}).value || '').trim();
 
   if (devType === 'sensor' || devType === 'binary_sensor') {
     var iv = document.getElementById('vdInitVal');
@@ -1920,15 +2273,13 @@ async function createVirtualDevice() {
     });
     var json = await resp.json();
     if (json.success) {
-      var d = json.data;
-      showToast('✅ 已创建 ' + d.device_name + '（' + d.entity_count + ' 个实体）', true);
-      document.getElementById('vdEntityId').value = '';
-      document.getElementById('vdDeviceName').value = '';
-      document.getElementById('vdEntityName').value = '';
+      var d = json.data || {};
+      showToast(isEdit ? ('✅ 已保存修改：' + (d.device_name || '')) : ('✅ 已创建 ' + (d.device_name || '') + '（' + (d.entity_count || 0) + ' 个实体）'), true);
+      vdResetForm();
       loadVirtualDevices();
       hdsCloseModalFor('vdCreateSection');
     } else {
-      showToast('创建失败: ' + (json.error || '未知错误'), false);
+      showToast((isEdit ? '保存失败: ' : '创建失败: ') + (json.error || '未知错误'), false);
     }
   } catch(e) {
     showToast('请求失败', false);
@@ -2022,16 +2373,25 @@ const HELPER_NET_TYPES = {
 };
 const HELPER_NET_ACTION_BODIES = {
   net_switch: { on: '{"state": "on"}', off: '{"state": "off"}' },
-  net_number: { default: '{"value": {{ value }}}' },
-  net_select: { default: '{"value": "{{ value }}"}' },
+  net_number: { default: '{"value": {{ value_json }}}' },
+  net_select: { default: '{"value": {{ value_json }}}' },
   net_button: { press: '{"action": "press"}' },
-  net_text: { default: '{"value": "{{ value }}"}' }
+  net_text: { default: '{"value": {{ value_json }}}' }
 };
 const HELPER_TYPE_LABELS = {
   input_boolean: '开关', binary_sensor: '二元状态', input_number: '数值',
   counter: '计数器', input_select: '下拉', input_button: '按钮', input_text: '文本',
   net_switch: '网络开关', net_number: '网络数值', net_select: '网络下拉',
   net_button: '网络按钮', net_text: '网络文本'
+};
+const HELPER_TYPE_ICON = {
+  input_boolean: 'mdi:toggle-switch', binary_sensor: 'mdi:check-circle',
+  input_number: 'mdi:counter', counter: 'mdi:counter',
+  input_select: 'mdi:playlist-check', input_button: 'mdi:mouse-left-click',
+  input_text: 'mdi:clipboard-text',
+  net_switch: 'mdi:toggle-switch', net_number: 'mdi:counter',
+  net_select: 'mdi:playlist-check', net_button: 'mdi:mouse-left-click',
+  net_text: 'mdi:clipboard-text',
 };
 let helperEditingId = '';
 let helperEditingSourceType = '';
@@ -2171,10 +2531,21 @@ function _netActionDefaults(type) {
   var raw = HELPER_NET_ACTION_BODIES[type] || {};
   var out = {};
   Object.keys(raw).forEach(function (k) {
-    out[k] = { body: raw[k], success: { node: '', field: '', equals: '' }, state_path: '' };
+    out[k] = {
+      body: raw[k], send_body: true, content_type: '',
+      success: { mode: 'json', node: '', field: '', equals: '' },
+      state_path: '', state_source: 'json'
+    };
   });
   if (type !== 'net_switch' && type !== 'net_button') out.values = {};
   return out;
+}
+
+function _netStateUiOf(entry) {
+  entry = entry || {};
+  var src = entry.state_source || 'json';
+  if (src === 'json' && !String(entry.state_path || '').trim()) return 'none';
+  return src;
 }
 
 function _netActionCardHtml(title, entry, opts) {
@@ -2182,37 +2553,114 @@ function _netActionCardHtml(title, entry, opts) {
   entry = entry || {};
   var s = entry.success || {};
   var body = entry.body != null ? entry.body : '';
+  var sendBody = entry.send_body !== false;
+  var ct = String(entry.content_type || '');
+  var ctPresets = ['', 'application/json', 'application/x-www-form-urlencoded', 'text/plain'];
+  var ctIsCustom = !!(ct && ctPresets.indexOf(ct) < 0);
+  var ctSel = ctIsCustom ? '__custom__' : ct;
+  var successMode = s.mode || 'json';
+  var successCode = (s.code != null && Number(s.code) > 0) ? String(s.code) : '';
+  var successOp = s.op || 'contains';
+  var successValue = s.value != null ? String(s.value) : '';
   var eq = s.equals != null ? s.equals : '';
+  var stateUi = _netStateUiOf(entry);
+  var statePath = entry.state_path || '';
   var testMode = opts.testMode || 'default';
   var testKey = opts.testKey || '';
-  return '<details class="hds-neta-card' + (opts.cls ? ' ' + opts.cls : '') + '"' + (opts.keyAttr || '') + ' open>' +
+  function selOption(val, label, cur) {
+    return '<option value="' + escAttr(val) + '"' + (val === cur ? ' selected' : '') + '>' + label + '</option>';
+  }
+  var valueHtml = '';
+  if (opts.showValue) {
+    valueHtml = '<div class="hds-neta-value-head"><div class="hds-neta-value-field"><label>当值（精确匹配，如选项名 / 数值 / 文本）</label>' +
+      '<input type="text" class="neta-value" value="' + escAttr(opts.value != null ? String(opts.value) : '') +
+      '" placeholder="输入匹配值"></div></div>';
+  } else if (opts.fixedValue != null) {
+    valueHtml = '<input type="hidden" class="neta-value" value="' + escAttr(String(opts.fixedValue)) + '">';
+  }
+  return '<details class="hds-neta-card' + (opts.cls ? ' ' + opts.cls : '') + '"' + (opts.keyAttr || '') + (opts.autoOption ? ' data-auto-option="1"' : '') + ' open>' +
     '<summary class="hds-neta-card-summary">' +
       '<span class="hds-neta-action-name">' + escHtml(title) + '</span>' +
       (opts.badge ? '<span class="hds-neta-badge">' + escHtml(opts.badge) + '</span>' : '') +
     '</summary>' +
     '<div class="hds-neta-card-body">' +
-      (opts.showValue ? '<div class="hds-neta-value-head"><div class="hds-neta-value-field"><label>当值（精确匹配，如选项名 / 数值 / 文本）</label>' +
-        '<input type="text" class="neta-value" value="' + escAttr(opts.value != null ? String(opts.value) : '') +
-        '" placeholder="输入匹配值"></div></div>' : '') +
-      '<div class="hds-neta-part">' +
-        '<div class="hds-neta-part-title">① 请求体（POST 发送的 JSON）</div>' +
-        '<textarea class="neta-body" rows="2" placeholder=\'{"value": "{{ value }}"}\'>' + escHtml(body) + '</textarea>' +
-      '</div>' +
-      '<div class="hds-neta-part">' +
-        '<div class="hds-neta-part-title">② 响应成功判定（用返回 JSON 判断本次是否成功）</div>' +
-        '<div class="hds-neta-success-grid">' +
-          '<div><label>响应节点路径（可空=根节点）</label>' +
-            '<input type="text" class="neta-node" value="' + escAttr(s.node || '') + '" placeholder="如 data"></div>' +
-          '<div><label>节点下的字段</label>' +
-            '<input type="text" class="neta-field" value="' + escAttr(s.field || '') + '" placeholder="如 code / ok"></div>' +
-          '<div><label>字段值等于（文本）</label>' +
-            '<input type="text" class="neta-equals" value="' + escAttr(eq) + '" placeholder="如 0 / true / ok"></div>' +
+      valueHtml +
+      '<div class="hds-neta-proto-row">' +
+        '<div class="hds-neta-proto-field"><label>Content-Type（POST 请求体类型）</label>' +
+          '<select class="neta-content-type" onchange="onNetActionFieldChange(this)">' +
+            selOption('', '自动（默认 JSON；全局请求头优先）', ctSel) +
+            selOption('application/json', 'JSON (application/json)', ctSel) +
+            selOption('application/x-www-form-urlencoded', '表单 (x-www-form-urlencoded)', ctSel) +
+            selOption('text/plain', '纯文本 (text/plain)', ctSel) +
+            selOption('__custom__', '自定义 MIME…', ctSel) +
+          '</select></div>' +
+        '<div class="hds-neta-proto-field neta-ct-custom-field" style="' + (ctIsCustom ? '' : 'display:none') + '">' +
+          '<label>自定义 Content-Type</label>' +
+          '<input type="text" class="neta-content-type-custom" value="' + escAttr(ctIsCustom ? ct : '') + '" placeholder="application/xml">' +
         '</div>' +
-        '<div class="hds-neta-success-example">示例：响应 <code>{"data":{"ok":true}}</code> → 节点路径 <code>data</code>、字段 <code>ok</code>、期望值 <code>true</code></div>' +
+        '<label class="hds-neta-send-body-label"><input type="checkbox" class="neta-send-body"' + (sendBody ? ' checked' : '') + ' onchange="onNetActionFieldChange(this)"> 发送请求体</label>' +
+      '</div>' +
+      '<div class="hds-neta-part neta-body-wrap" style="' + (sendBody ? '' : 'display:none') + '">' +
+        '<div class="hds-neta-part-title">① 请求体（POST 发送内容，支持 HA Jinja2 表达式）</div>' +
+        '<textarea class="neta-body" rows="2" placeholder=\'{"value": {{ value_json }}}\'>' + escHtml(body) + '</textarea>' +
+        '<div class="hint" style="margin:4px 0 0">可用 <code>{{ value }}</code> / <code>{{ value_json }}</code> / <code>{{ is_on }}</code> / <code>{{ now() }}</code> 与 <code>{% if %}</code> 等 Jinja2 语法；取消勾选「发送请求体」则不发送且不加 Content-Type。</div>' +
       '</div>' +
       '<div class="hds-neta-part">' +
-        '<div class="hds-neta-part-title">③ 响应状态回写路径（可选）</div>' +
-        '<input type="text" class="neta-state-path" value="' + escAttr(entry.state_path || '') + '" placeholder="如 data.state；留空则保持操作后的状态">' +
+        '<div class="hds-neta-part-title">② 响应成功判定（用返回结果判断本次是否成功）</div>' +
+        '<div class="hds-neta-success-mode-row"><div><label>判定方式</label>' +
+          '<select class="neta-success-mode" onchange="onNetActionFieldChange(this)">' +
+            selOption('json', 'JSON 字段（节点路径 + 字段 + 期望值）', successMode) +
+            selOption('http', 'HTTP 状态码（2xx / 指定状态码）', successMode) +
+            selOption('text', '响应文本（等于 / 包含 / 正则）', successMode) +
+          '</select></div></div>' +
+        '<div class="neta-success-json" style="' + (successMode === 'json' ? '' : 'display:none') + '">' +
+          '<div class="hds-neta-success-grid">' +
+            '<div><label>响应节点路径（可空=根节点）</label>' +
+              '<input type="text" class="neta-node" value="' + escAttr(s.node || '') + '" placeholder="如 data"></div>' +
+            '<div><label>节点下的字段</label>' +
+              '<input type="text" class="neta-field" value="' + escAttr(s.field || '') + '" placeholder="如 code / ok"></div>' +
+            '<div><label>字段值等于（文本）</label>' +
+              '<input type="text" class="neta-equals" value="' + escAttr(eq) + '" placeholder="如 0 / true / ok"></div>' +
+          '</div>' +
+          '<div class="hds-neta-success-example">示例：响应 <code>{"data":{"ok":true}}</code> → 节点路径 <code>data</code>、字段 <code>ok</code>、期望值 <code>true</code></div>' +
+        '</div>' +
+        '<div class="neta-success-http" style="' + (successMode === 'http' ? '' : 'display:none') + '">' +
+          '<div class="hds-neta-success-grid hds-neta-success-grid-1">' +
+            '<div><label>期望状态码（留空=任意 2xx）</label>' +
+              '<input type="number" class="neta-success-code" min="100" max="599" value="' + escAttr(successCode) + '" placeholder="如 204"></div>' +
+          '</div>' +
+          '<div class="hds-neta-success-example">HTTP 2xx 且（若填写）状态码精确等于期望值才算成功（如 200、204）。</div>' +
+        '</div>' +
+        '<div class="neta-success-text" style="' + (successMode === 'text' ? '' : 'display:none') + '">' +
+          '<div class="hds-neta-success-grid">' +
+            '<div><label>文本判定方式</label>' +
+              '<select class="neta-success-op">' +
+                selOption('equals', '等于（忽略首尾空白）', successOp) +
+                selOption('contains', '包含', successOp) +
+                selOption('regex', '正则匹配（多行）', successOp) +
+              '</select></div>' +
+            '<div class="hds-neta-span2"><label>期望文本 / 正则</label>' +
+              '<input type="text" class="neta-success-value" value="' + escAttr(successValue) + '" placeholder="如 OK、success、code=0"></div>' +
+          '</div>' +
+          '<div class="hds-neta-success-example">响应是纯文本（如 <code>OK</code>、<code>1</code>）或返回内容不是 JSON 时使用；正则可含 <code>(...)</code> 捕获组。</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="hds-neta-part">' +
+        '<div class="hds-neta-part-title">③ 操作成功后回写状态（可选）</div>' +
+        '<div class="hds-neta-success-grid hds-neta-success-grid-2">' +
+          '<div><label>解析方式</label>' +
+            '<select class="neta-state-source" onchange="onNetActionFieldChange(this)">' +
+              selOption('none', '不启用回写', stateUi) +
+              selOption('json', 'JSON 路径', stateUi) +
+              selOption('text', '整段响应文本（去首尾空白）', stateUi) +
+              selOption('regex', '正则（第一个捕获组）', stateUi) +
+            '</select></div>' +
+          '<div class="neta-state-path-wrap" style="' + ((stateUi === 'json' || stateUi === 'regex') ? '' : 'display:none') + '">' +
+            '<label>JSON 路径 / 正则表达式</label>' +
+            '<input type="text" class="neta-state-path" value="' + escAttr(statePath) + '" placeholder="' + (stateUi === 'regex' ? '如 state=(\\w+)' : '如 data.state') + '">' +
+          '</div>' +
+        '</div>' +
+        '<div class="hds-neta-success-example">成功判定通过后按此解析响应并更新实体状态；解析失败保留操作后的状态并记录警告。</div>' +
       '</div>' +
       '<div class="hds-neta-card-foot">' +
         '<button type="button" class="btn-accent hds-neta-test-btn" data-test-mode="' + escAttr(testMode) +
@@ -2224,6 +2672,33 @@ function _netActionCardHtml(title, entry, opts) {
   '</details>';
 }
 
+function _netSyncCardUi(card) {
+  if (!card || !card.querySelector) return;
+  var ctSel = card.querySelector('.neta-content-type');
+  var ctVal = ctSel ? String(ctSel.value || '') : '';
+  var customField = card.querySelector('.neta-ct-custom-field');
+  if (customField) customField.style.display = ctVal === '__custom__' ? '' : 'none';
+  var sendEl = card.querySelector('.neta-send-body');
+  var bodyWrap = card.querySelector('.neta-body-wrap');
+  if (bodyWrap) bodyWrap.style.display = (!sendEl || sendEl.checked) ? '' : 'none';
+  var modeSel = card.querySelector('.neta-success-mode');
+  var mode = modeSel ? String(modeSel.value || 'json') : 'json';
+  var j = card.querySelector('.neta-success-json'); if (j) j.style.display = mode === 'json' ? '' : 'none';
+  var h = card.querySelector('.neta-success-http'); if (h) h.style.display = mode === 'http' ? '' : 'none';
+  var t = card.querySelector('.neta-success-text'); if (t) t.style.display = mode === 'text' ? '' : 'none';
+  var stSel = card.querySelector('.neta-state-source');
+  var stUi = stSel ? String(stSel.value || 'none') : 'none';
+  var stWrap = card.querySelector('.neta-state-path-wrap');
+  if (stWrap) stWrap.style.display = (stUi === 'json' || stUi === 'regex') ? '' : 'none';
+  var stInput = card.querySelector('.neta-state-path');
+  if (stInput) stInput.placeholder = stUi === 'regex' ? '如 state=(\\w+)' : '如 data.state';
+}
+
+function onNetActionFieldChange(el) {
+  var card = el && el.closest ? el.closest('.hds-neta-card') : null;
+  if (card) _netSyncCardUi(card);
+}
+
 function addHelperNetValueEntry(value, entry) {
   var wrap = document.getElementById('helperNetValueEntries');
   if (!wrap) return;
@@ -2232,7 +2707,63 @@ function addHelperNetValueEntry(value, entry) {
     showValue: true, removable: true, value: value || '',
     badge: '命中当值时优先使用此请求体', testMode: 'value'
   });
-  if (tmp.firstChild) wrap.appendChild(tmp.firstChild);
+  if (tmp.firstChild) {
+    wrap.appendChild(tmp.firstChild);
+    _netSyncCardUi(wrap.lastChild);
+  }
+}
+
+function _parseNetSelectOptions() {
+  var raw = String((document.getElementById('helperNetOptions') || {}).value || '');
+  return raw.replace(/，/g, ',').split(',').map(function (s) { return s.trim(); })
+    .filter(function (s) { return s; });
+}
+
+function _renderNetSelectOptionCards(vals) {
+  var valuesWrap = document.getElementById('helperNetValueEntries');
+  if (!valuesWrap) return;
+  vals = vals || {};
+  var options = _parseNetSelectOptions();
+  var seen = {};
+  var html = '';
+  options.forEach(function (opt) {
+    seen[opt] = true;
+    var has = Object.prototype.hasOwnProperty.call(vals, opt);
+    html += _netActionCardHtml('选项「' + opt + '」', has ? vals[opt] : {}, {
+      fixedValue: opt, autoOption: true,
+      badge: has ? '已配置专属请求/响应' : '留空则使用默认请求体',
+      testMode: 'value'
+    });
+  });
+  Object.keys(vals).forEach(function (k) {
+    if (seen[k]) return;
+    html += _netActionCardHtml('选项「' + k + '」（已不在当前选项列表，保留）', vals[k] || {}, {
+      fixedValue: k, autoOption: true, badge: '保留已保存配置',
+      testMode: 'value', cls: 'is-off'
+    });
+  });
+  valuesWrap.innerHTML = html;
+  Array.prototype.forEach.call(valuesWrap.querySelectorAll('.hds-neta-card'), function (c) {
+    _netSyncCardUi(c);
+  });
+}
+
+function syncHelperNetSelectOptions() {
+  var type = (document.getElementById('helperNetType') || {}).value;
+  if (type !== 'net_select') return;
+  var map = {};
+  var vwrap = document.getElementById('helperNetValueEntries');
+  if (vwrap) {
+    Array.prototype.forEach.call(vwrap.querySelectorAll('.hds-neta-card'), function (card) {
+      try {
+        var ve = _readNetCard(card, '选项配置', {
+          valueRequired: true, autoOption: true, strict: false, lenient: true
+        });
+        if (ve && ve._value) map[ve._value] = _cleanNetEntry(ve);
+      } catch (e) { /* 改选项列表时忽略填写不完整的卡片 */ }
+    });
+  }
+  _renderNetSelectOptionCards(map);
 }
 
 function renderHelperNetActionCards(type, actions) {
@@ -2241,6 +2772,8 @@ function renderHelperNetActionCards(type, actions) {
   actions = actions || _netActionDefaults(type);
   var valuesSection = document.getElementById('helperNetValueSection');
   var valuesWrap = document.getElementById('helperNetValueEntries');
+  var titleEl = document.getElementById('helperNetValueTitle');
+  var addBtn = document.getElementById('helperNetValueAddBtn');
   var html = '';
   if (type === 'net_switch') {
     var onEntry = actions.on || _netActionDefaults(type).on;
@@ -2271,77 +2804,157 @@ function renderHelperNetActionCards(type, actions) {
       badge: '未命中特定值时使用', testMode: 'default'
     });
     if (valuesSection) valuesSection.style.display = '';
-    if (valuesWrap) {
-      valuesWrap.innerHTML = '';
-      var vals = actions.values || {};
-      Object.keys(vals).forEach(function (k) { addHelperNetValueEntry(k, vals[k]); });
+    if (type === 'net_select') {
+      if (titleEl) titleEl.textContent = '每个选项的独立请求体与响应（可选；留空的选项使用默认请求体）';
+      if (addBtn) addBtn.style.display = 'none';
+      _renderNetSelectOptionCards(actions.values || {});
+    } else {
+      if (titleEl) titleEl.textContent = '特定值单独请求体（可选，命中当值时优先使用）';
+      if (addBtn) addBtn.style.display = '';
+      if (valuesWrap) {
+        valuesWrap.innerHTML = '';
+        var vals = actions.values || {};
+        Object.keys(vals).forEach(function (k) { addHelperNetValueEntry(k, vals[k]); });
+      }
     }
   }
   wrap.innerHTML = html;
+  Array.prototype.forEach.call(wrap.querySelectorAll('.hds-neta-card'), function (c) {
+    _netSyncCardUi(c);
+  });
+}
+
+function _readNetCard(card, label, opts) {
+  opts = opts || {};
+  var strict = !!opts.strict;
+  var body = String((card.querySelector('.neta-body') || {}).value || '').trim();
+  var sendEl = card.querySelector('.neta-send-body');
+  var sendBody = sendEl ? !!sendEl.checked : true;
+  var ctSel = card.querySelector('.neta-content-type');
+  var ctRaw = ctSel ? String(ctSel.value || '') : '';
+  var contentType = ctRaw;
+  if (ctRaw === '__custom__') {
+    contentType = String((card.querySelector('.neta-content-type-custom') || {}).value || '').trim();
+    if (!contentType && strict) throw new Error(label + '：请填写自定义 Content-Type');
+    if (!contentType) contentType = '';
+  }
+  var mode = String((card.querySelector('.neta-success-mode') || {}).value || 'json');
+  var node = String((card.querySelector('.neta-node') || {}).value || '').trim();
+  var field = String((card.querySelector('.neta-field') || {}).value || '').trim();
+  var equals = String((card.querySelector('.neta-equals') || {}).value || '').trim();
+  var codeRaw = String((card.querySelector('.neta-success-code') || {}).value || '').trim();
+  var textOp = String((card.querySelector('.neta-success-op') || {}).value || 'contains');
+  var textValue = String((card.querySelector('.neta-success-value') || {}).value || '').trim();
+  var stateSel = card.querySelector('.neta-state-source');
+  var stateUi = stateSel ? String(stateSel.value || 'none') : 'none';
+  var statePath = String((card.querySelector('.neta-state-path') || {}).value || '').trim();
+  var value = '';
+  if (opts.valueRequired) {
+    value = String((card.querySelector('.neta-value') || {}).value || '').trim();
+    if (!strict && !value) return null;
+    if (!value) throw new Error('特定值请求体需填写「当值」');
+  }
+  var successConfigured = (mode === 'http')
+    ? !!codeRaw
+    : (mode === 'text' ? !!textValue : (!!node || !!field || !!equals));
+  if (opts.autoOption && !body && !successConfigured && stateUi === 'none' && !ctRaw && sendBody) {
+    return null;
+  }
+  if (sendBody && !body && !opts.lenient) {
+    throw new Error(label + '请求体不能为空（不发送请取消勾选「发送请求体」）');
+  }
+  var success = null;
+  if (mode === 'json') {
+    if (field || equals) {
+      if (!field) throw new Error(label + '的成功判定缺少字段');
+      if (equals === '') throw new Error(label + '的成功判定缺少期望值');
+      success = { node: node, field: field, equals: equals };
+    } else if (strict) {
+      throw new Error(label + '需填写响应成功判定（JSON 节点 / 字段 / 期望值）');
+    }
+  } else if (mode === 'http') {
+    var code = 0;
+    if (codeRaw !== '' && codeRaw !== '0') {
+      if (!/^[0-9]+$/.test(codeRaw)) throw new Error(label + '：HTTP 状态码需为整数');
+      code = parseInt(codeRaw, 10);
+      if (code < 100 || code > 599) throw new Error(label + '：HTTP 状态码需在 100~599 之间');
+    }
+    success = { mode: 'http', code: code };
+  } else if (mode === 'text') {
+    if (!textValue) {
+      if (strict) throw new Error(label + '：文本成功判定需填写期望文本');
+    } else {
+      if (textOp === 'regex') {
+        try { new RegExp(textValue); } catch (e) { throw new Error(label + '：成功判定正则表达式非法'); }
+      }
+      success = { mode: 'text', op: textOp, value: textValue };
+    }
+  }
+  if (strict && !success) throw new Error(label + '需填写响应成功判定');
+  var stateSource = 'json';
+  var statePathOut = '';
+  if (stateUi === 'json') {
+    stateSource = 'json'; statePathOut = statePath;
+  } else if (stateUi === 'text') {
+    stateSource = 'text'; statePathOut = '';
+  } else if (stateUi === 'regex') {
+    if (!statePath) {
+      if (strict) throw new Error(label + '：状态回写为正则时请填写正则表达式');
+    } else {
+      try { new RegExp(statePath); } catch (e) { throw new Error(label + '：状态回写正则表达式非法'); }
+    }
+    stateSource = 'regex'; statePathOut = statePath;
+  }
+  return {
+    body: body, send_body: sendBody, content_type: contentType,
+    success: success, state_path: statePathOut, state_source: stateSource,
+    _value: value
+  };
+}
+
+function _cleanNetEntry(entry) {
+  return {
+    body: entry.body,
+    send_body: entry.send_body,
+    content_type: entry.content_type,
+    success: entry.success,
+    state_path: entry.state_path,
+    state_source: entry.state_source
+  };
 }
 
 function _readHelperNetActionCards(strict) {
   var type = document.getElementById('helperNetType').value;
   var wrap = document.getElementById('helperNetActionCards');
   if (!wrap) throw new Error('未找到请求体配置区域');
-  function readCard(card, label, valueRequired) {
-    var body = String((card.querySelector('.neta-body') || {}).value || '').trim();
-    var node = String((card.querySelector('.neta-node') || {}).value || '').trim();
-    var field = String((card.querySelector('.neta-field') || {}).value || '').trim();
-    var equals = String((card.querySelector('.neta-equals') || {}).value || '').trim();
-    var statePath = String((card.querySelector('.neta-state-path') || {}).value || '').trim();
-    var value = '';
-    if (valueRequired) {
-      value = String((card.querySelector('.neta-value') || {}).value || '').trim();
-      if (!strict && !value) return null;
-      if (!value) throw new Error('特定值请求体需填写「当值」');
-    }
-    if (!body) throw new Error(label + '请求体不能为空');
-    var success = null;
-    if (field || equals) {
-      if (!field) throw new Error(label + '的成功判定缺少字段');
-      if (equals === '') throw new Error(label + '的成功判定缺少期望值');
-      success = { node: node, field: field, equals: equals };
-    } else if (strict) {
-      throw new Error(label + '需填写响应成功判定（节点路径 / 字段 / 期望值）');
-    }
-    return {
-      body: body,
-      success: success,
-      state_path: statePath,
-      _value: value
-    };
-  }
-  function clean(entry) {
-    return { body: entry.body, success: entry.success, state_path: entry.state_path };
-  }
   var result = {};
   if (type === 'net_switch') {
     ['on', 'off'].forEach(function (k) {
       var card = wrap.querySelector('.hds-neta-card[data-action-key="' + k + '"]');
       var label = k === 'on' ? '开（on）' : '关（off）';
       if (!card) throw new Error('缺少' + label + '请求体配置');
-      result[k] = clean(readCard(card, label, false));
+      result[k] = _cleanNetEntry(_readNetCard(card, label, { strict: !!strict }));
     });
     return result;
   }
   if (type === 'net_button') {
     var pcard = wrap.querySelector('.hds-neta-card[data-action-key="press"]');
     if (!pcard) throw new Error('缺少按下（press）请求体配置');
-    result.press = clean(readCard(pcard, '按下（press）', false));
+    result.press = _cleanNetEntry(_readNetCard(pcard, '按下（press）', { strict: !!strict }));
     return result;
   }
   var dcard = wrap.querySelector('.hds-neta-card[data-action-key="default"]');
   if (!dcard) throw new Error('缺少默认请求体配置');
-  result.default = clean(readCard(dcard, '默认请求体', false));
+  result.default = _cleanNetEntry(_readNetCard(dcard, '默认请求体', { strict: !!strict }));
   var values = {};
   var vwrap = document.getElementById('helperNetValueEntries');
   if (vwrap) {
     Array.prototype.forEach.call(vwrap.querySelectorAll('.hds-neta-card'), function (card) {
-      var label = '特定值请求体';
-      var ve = readCard(card, label, true);
+      var autoOption = card.getAttribute('data-auto-option') === '1';
+      var label = autoOption ? '选项配置' : '特定值请求体';
+      var ve = _readNetCard(card, label, { valueRequired: true, autoOption: autoOption, strict: !!strict });
       if (!ve) return;
-      values[ve._value] = clean(ve);
+      values[ve._value] = _cleanNetEntry(ve);
     });
   }
   result.values = values;
@@ -2367,7 +2980,7 @@ function onHelperNetTypeChange() {
       '</div>';
   } else if (t === 'net_select') {
     div.innerHTML = '<div class="form-grid">' +
-      '<div class="full"><label>选项（逗号分隔）</label><input type="text" id="helperNetOptions" value="选项1,选项2,选项3" style="width:100%"></div>' +
+      '<div class="full"><label>选项（逗号分隔；下方会为每个选项生成独立请求/响应卡片）</label><input type="text" id="helperNetOptions" value="选项1,选项2,选项3" onchange="syncHelperNetSelectOptions()" style="width:100%"></div>' +
       '<div><label>默认选项</label><input type="text" id="helperNetOptionDef" style="width:100%"></div>' +
       '</div>';
   } else if (t === 'net_text') {
@@ -2380,6 +2993,16 @@ function onHelperNetTypeChange() {
     div.innerHTML = '';
   }
   renderHelperNetActionCards(t, _netActionDefaults(t));
+}
+
+function onHelperNetPollSourceChange() {
+  var src = (document.getElementById('helperNetPollSource') || {}).value || 'json';
+  var wrap = document.getElementById('helperNetPollPathWrap');
+  var inp = document.getElementById('helperNetPollPath');
+  var label = document.getElementById('helperNetPollPathLabel');
+  if (wrap) wrap.style.display = src === 'text' ? 'none' : '';
+  if (label) label.textContent = src === 'regex' ? '状态正则表达式（取第一个捕获组）' : '状态 JSON 路径';
+  if (inp) inp.placeholder = src === 'regex' ? '如 >([^<]+)< 或 state=(\\w+)' : 'data.state';
 }
 
 function resetHelperModalForCreate() {
@@ -2414,6 +3037,8 @@ function resetHelperModalForCreate() {
   var pollChk = document.getElementById('helperNetPollEnabled'); if (pollChk) pollChk.checked = false;
   var pollInt = document.getElementById('helperNetPollInterval'); if (pollInt) pollInt.value = '30';
   var pollTh = document.getElementById('helperNetPollThreshold'); if (pollTh) pollTh.value = '3';
+  var pollSrc = document.getElementById('helperNetPollSource'); if (pollSrc) pollSrc.value = 'json';
+  onHelperNetPollSourceChange();
   onHelperNetTypeChange();
 }
 
@@ -2487,6 +3112,7 @@ function _collectHelperNetConfig(strict) {
       url: (document.getElementById('helperNetPollUrl').value || '').trim(),
       interval: pollInterval,
       state_path: (document.getElementById('helperNetPollPath').value || '').trim(),
+      state_source: (document.getElementById('helperNetPollSource') || {}).value || 'json',
       fail_threshold: pollThreshold,
     },
   };
@@ -2593,6 +3219,9 @@ async function testHelperNetAction(btn) {
       if (!actionValue) throw new Error('请先填写「当值」再测试');
     }
     var network = _collectHelperNetConfig(false);
+    if (actionKey === 'value' && !(network.actions && network.actions.values && network.actions.values[actionValue])) {
+      throw new Error('请先填写该选项/特定值的请求体配置再测试');
+    }
     var testValue = '';
     if (t === 'net_switch') {
       testValue = key || 'on';
@@ -2694,6 +3323,8 @@ function editHelper(entityId) {
     setV('helperNetPollUrl', (poll.url && poll.url !== net.url) ? poll.url : '');
     setV('helperNetPollInterval', poll.interval != null ? poll.interval : 30);
     setV('helperNetPollPath', poll.state_path || '');
+    setV('helperNetPollSource', poll.state_source || 'json');
+    onHelperNetPollSourceChange();
     setV('helperNetPollThreshold', poll.fail_threshold != null ? poll.fail_threshold : 3);
     } else {
     var localType = document.getElementById('helperNewType');
@@ -2733,10 +3364,14 @@ function cancelHelperEdit() {
 
 // 需要改为弹窗打开的新增/编辑表单 section 及宽度
 const _MODAL_SECTION_WIDTHS = {
-  devCreateSection: 860, envCreateSection: 880, esCreateSection: 820,
+  devCreateSection: 860, devTypeSection: 920, envCreateSection: 880, esCreateSection: 820,
   exportCreateSection: 820, fileSrcCreateSection: 820, apiSrcCreateSection: 820,
-  pushCreateSection: 820, bridgeConnCreateSection: 760, bridgeEntityCreateSection: 760,
-  pmCreateSection: 760, xiaoaiCreateSection: 760, printerCreateSection: 760,
+  pushCreateSection: 820, bridgeConnCreateSection: 820, bridgeEntityCreateSection: 820,
+  pmCreateSection: 760, pmQuerySection: 920, xiaoaiCreateSection: 760, printerCreateSection: 760,
+  helperBackupSection: 820, vdBackupSection: 820,
+  commDataMaint: 900, fpMaintSection: 900,
+  vacuumCreateSection: 900, fpFilesSection: 900,
+  pmTrashSection: 1080,
 };
 function _sectionModalToggle(secId, btnId, openText, closeText, focusId, force, width) {
   const sec = document.getElementById(secId);
@@ -2802,7 +3437,7 @@ async function loadHelpers() {
     var hintEl = document.getElementById('helperListHint');
     if (hintEl) hintEl.textContent = '共 ' + items.length + ' 个';
     if (!items.length) {
-      div.innerHTML = '<div class="empty" style="padding:14px">暂无辅助元素，可在「📦 备份迁移」中扫描导入原生 HA 辅助元素，或点右上角新建（支持本地 / 网络辅助元素）。</div>';
+      div.innerHTML = '<div class="empty" style="padding:14px">暂无辅助元素，可点右上角「📦 备份迁移」扫描导入原生 HA 辅助元素，或点「➕ 新建辅助元素」（支持本地 / 网络辅助元素）。</div>';
       return;
     }
     var html = '<div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">' +
@@ -2810,7 +3445,7 @@ async function loadHelpers() {
       '<button class="btn-del" style="font-size:11px;padding:2px 8px" onclick="batchDelHelpers()">🗑 删除选中</button>' +
       '<span class="hint" id="batchCnt-helperTable">共 ' + items.length + ' 条</span></div>' +
       '<div class="table-wrap"><table id="helperTable" class="auto-fit"><thead><tr>' +
-      '<th style="width:30px"></th><th>实体 ID</th><th>类型</th><th>名称</th><th>动作地址 / 源实体</th><th style="width:120px">操作</th>' +
+      '<th style="width:30px"></th><th style="width:56px">图标</th><th>实体 ID</th><th>类型</th><th>名称</th><th>动作地址 / 源实体</th><th style="width:120px">操作</th>' +
       '</tr></thead><tbody>';
     items.forEach(function(d) {
       var isNet = !!d.is_network;
@@ -2834,6 +3469,7 @@ async function loadHelpers() {
       }
       html += '<tr>' +
         '<td><input type="checkbox" class="row-check" value="' + escAttr(d.entity_id) + '" onchange="updateBatchCnt(\'helperTable\')"></td>' +
+        '<td>' + vdIconHtml(d.icon || HELPER_TYPE_ICON[d.source_type] || '', 18) + '</td>' +
         '<td><code>' + escHtml(d.entity_id) + '</code></td>' +
         '<td style="font-size:12px">' + typeCell + '</td>' +
         '<td>' + escHtml(d.device_name || '') + '</td>' +
@@ -3000,6 +3636,7 @@ async function loadPowerMeters() {
     var resp = await fetch(POWER_API + '?type=configs');
     var json = await resp.json();
     var items = json.data || [];
+    window.__powerMetersCache = items;
     setSubTabBadge('power', items.length);
     var hintEl = document.getElementById('powerListHint');
     if (hintEl) hintEl.textContent = '共 ' + items.length + ' 条登记';
@@ -3080,6 +3717,17 @@ async function editPowerMeter(entityId) {
 }
 
 // 回收站：已取消登记（enabled=0）的配置，可恢复或彻底删除
+// 回收站弹窗（已取消登记 / 孤儿电表）
+function pmToggleTrash(force) {
+  var sec = document.getElementById('pmTrashSection');
+  if (!sec) return;
+  var willOpen = (force === undefined)
+    ? !(typeof HdsModal !== 'undefined' && HdsModal && HdsModal.hasNode(sec))
+    : !!force;
+  toggleCreateSection('pmTrashSection', 'pmTrashToggle', '♻️ 回收站', '✕ 收起回收站', '', force);
+  if (willOpen) loadPowerArchived();
+}
+
 async function loadPowerArchived() {
   var div = document.getElementById('powerArchivedList');
   if (!div) return;
@@ -3223,11 +3871,18 @@ async function purgeAllPowerMeters() {
   } catch(e) { showToast('请求失败', false); }
 }
 
-// 由 ID 段实时派生"日用电量实体"预览（只读，不可手填）
+// 由 ID 段实时派生日/月/年用电量实体 ID 预览（只读，不可手填）
 function syncPmDailyEntityId() {
   var slug = (document.getElementById('pmIdSlug').value || '').trim();
-  document.getElementById('pmDailyEntityId').value =
-    slug ? ('sensor.ha_data_store_' + slug + '_daily_ele') : '';
+  var daily = slug ? ('sensor.ha_data_store_' + slug + '_daily_ele') : '';
+  var monthly = slug ? ('sensor.ha_data_store_' + slug + '_monthly_ele') : '';
+  var yearly = slug ? ('sensor.ha_data_store_' + slug + '_yearly_ele') : '';
+  var hidden = document.getElementById('pmDailyEntityId');
+  if (hidden) hidden.value = daily;
+  var setTxt = function(id, text) { var el = document.getElementById(id); if (el) el.textContent = text; };
+  setTxt('pmPreviewDaily', daily || '填写 ID 段后显示');
+  setTxt('pmPreviewMonthly', monthly || '填写 ID 段后显示');
+  setTxt('pmPreviewYearly', yearly || '填写 ID 段后显示');
 }
 
 async function createPowerMeter() {
@@ -3314,65 +3969,362 @@ async function batchDeletePowerMeters() {
   loadMonitorPower();
 }
 
+var _pmQueryRows = [];
+var _pmQueryKind = 'daily';
+var _pmQueryView = 'detail';
+var _pmQueryMeta = {};
+
+function _pmPad2(n) { return String(n).padStart(2, '0'); }
+function _pmDateStr(d) {
+  return d.getFullYear() + '-' + _pmPad2(d.getMonth() + 1) + '-' + _pmPad2(d.getDate());
+}
+function _pmToday() { return _pmDateStr(new Date()); }
+function _pmThisMonth() { var d = new Date(); return d.getFullYear() + '-' + _pmPad2(d.getMonth() + 1); }
+function _pmThisYear() { return String(new Date().getFullYear()); }
+function _pmAddDays(base, days) { var d = new Date(base + 'T00:00:00'); d.setDate(d.getDate() + days); return _pmDateStr(d); }
+
+function pmRefreshQueryOptions() {
+  var items = window.__powerMetersCache || [];
+  var sel = document.getElementById('pmQEntity');
+  if (sel) {
+    var cur = sel.value || '';
+    var html = '<option value="">全部设备</option>';
+    items.forEach(function(d) {
+      var label = (d.device_name || d.entity_id) + '（' + d.entity_id + '）'
+        + (d.room ? ' · ' + d.room : '');
+      html += '<option value="' + escAttr(d.entity_id) + '">' + escHtml(label) + '</option>';
+    });
+    sel.innerHTML = html;
+    if (cur && Array.prototype.some.call(sel.options, function(o) { return o.value === cur; })) sel.value = cur;
+  }
+  var rooms = [];
+  items.forEach(function(d) {
+    var r = String(d.room || '').trim();
+    if (r && rooms.indexOf(r) < 0) rooms.push(r);
+  });
+  var dl = document.getElementById('pmQRoomList');
+  if (dl) dl.innerHTML = rooms.map(function(r) { return '<option value="' + escAttr(r) + '"></option>'; }).join('');
+}
+
+function openPowerQueryModal() {
+  pmRefreshQueryOptions();
+  var dateEl = document.getElementById('pmQDate');
+  var monthEl = document.getElementById('pmQMonth');
+  var yearEl = document.getElementById('pmQYear');
+  var startEl = document.getElementById('pmQStart');
+  var endEl = document.getElementById('pmQEnd');
+  if (dateEl && !dateEl.value) dateEl.value = _pmToday();
+  if (monthEl && !monthEl.value) monthEl.value = _pmThisMonth();
+  if (yearEl && !yearEl.value) yearEl.value = _pmThisYear();
+  if (startEl && !startEl.value) startEl.value = _pmAddDays(_pmToday(), -29);
+  if (endEl && !endEl.value) endEl.value = _pmToday();
+  onPmQKindChange();
+  toggleCreateSection('pmQuerySection', 'pmQueryToggle',
+    '🔍 用电量查询', '✕ 收起查询', 'pmQKind', true);
+  queryPowerEnergy();
+}
+
 function onPmQKindChange() {
-  var kind = document.getElementById('pmQKind').value;
-  var lbl = document.getElementById('pmQDateLabel');
-  var inp = document.getElementById('pmQDate');
-  if (kind === 'daily') { lbl.textContent = '日期'; inp.placeholder = 'YYYY-MM-DD'; }
-  else if (kind === 'monthly') { lbl.textContent = '月份'; inp.placeholder = 'YYYY-MM'; }
-  else if (kind === 'yearly') { lbl.textContent = '年份'; inp.placeholder = 'YYYY'; }
-  else if (kind === 'range') { lbl.textContent = '起始日'; inp.placeholder = 'YYYY-MM-DD（自动查其后30天）'; }
-  else { lbl.textContent = '日期'; inp.placeholder = '无需填写'; inp.value=''; }
+  var kind = (document.getElementById('pmQKind') || {}).value || 'daily';
+  var show = function(id, on) { var el = document.getElementById(id); if (el) el.style.display = on ? '' : 'none'; };
+  show('pmQDateWrap', kind === 'daily');
+  show('pmQMonthWrap', kind === 'monthly');
+  show('pmQYearWrap', kind === 'yearly');
+  show('pmQRangeWrap', kind === 'range');
+  var dateEl = document.getElementById('pmQDate');
+  if (dateEl && !dateEl.value) dateEl.value = _pmToday();
+  var monthEl = document.getElementById('pmQMonth');
+  if (monthEl && !monthEl.value) monthEl.value = _pmThisMonth();
+  var yearEl = document.getElementById('pmQYear');
+  if (yearEl && !yearEl.value) yearEl.value = _pmThisYear();
+  var startEl = document.getElementById('pmQStart');
+  var endEl = document.getElementById('pmQEnd');
+  if (startEl && !startEl.value) startEl.value = _pmAddDays(_pmToday(), -29);
+  if (endEl && !endEl.value) endEl.value = _pmToday();
+  renderPmQPresets(kind);
+}
+
+function renderPmQPresets(kind) {
+  var box = document.getElementById('pmQPresets');
+  if (!box) return;
+  var presets = [];
+  if (kind === 'daily') {
+    presets = [['今天', 'today'], ['昨天', 'yesterday']];
+  } else if (kind === 'monthly') {
+    presets = [['本月', 'this_month'], ['上月', 'last_month']];
+  } else if (kind === 'yearly') {
+    presets = [['今年', 'this_year'], ['去年', 'last_year']];
+  } else if (kind === 'range') {
+    presets = [['近 7 天', 'last_7'], ['近 30 天', 'last_30'], ['本月', 'this_month_range']];
+  }
+  box.innerHTML = presets.map(function(p) {
+    return '<button type="button" class="btn-blue" style="font-size:11px;padding:2px 8px" onclick="setPmQPreset(\'' + p[1] + '\')">' + p[0] + '</button>';
+  }).join('');
+}
+
+function setPmQPreset(name) {
+  var now = new Date();
+  var setV = function(id, v) { var el = document.getElementById(id); if (el) el.value = v; };
+  if (name === 'today') { setV('pmQDate', _pmToday()); }
+  else if (name === 'yesterday') { setV('pmQDate', _pmAddDays(_pmToday(), -1)); }
+  else if (name === 'this_month') { setV('pmQMonth', _pmThisMonth()); }
+  else if (name === 'last_month') {
+    var d = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    setV('pmQMonth', d.getFullYear() + '-' + _pmPad2(d.getMonth() + 1));
+  } else if (name === 'this_year') { setV('pmQYear', _pmThisYear()); }
+  else if (name === 'last_year') { setV('pmQYear', String(now.getFullYear() - 1)); }
+  else if (name === 'last_7') { setV('pmQStart', _pmAddDays(_pmToday(), -6)); setV('pmQEnd', _pmToday()); }
+  else if (name === 'last_30') { setV('pmQStart', _pmAddDays(_pmToday(), -29)); setV('pmQEnd', _pmToday()); }
+  else if (name === 'this_month_range') {
+    setV('pmQStart', now.getFullYear() + '-' + _pmPad2(now.getMonth() + 1) + '-01');
+    setV('pmQEnd', _pmToday());
+  }
+  queryPowerEnergy();
 }
 
 function escJsonTable(arr, kind) {
-  if (!arr || !arr.length) return '<div class="empty">无数据</div>';
-  var html = '<div class="table-wrap"><table><thead><tr>' +
-    '<th>实体</th><th>名称</th><th>房间</th><th>日期</th><th>用电量(kWh)</th>' +
+  if (!arr || !arr.length) return '<div class="empty" style="padding:16px">无数据</div>';
+  var html = '<div class="table-wrap"><table class="auto-fit"><thead><tr>' +
+    '<th>实体</th><th>设备名称</th><th>房间</th><th>日期</th><th style="width:110px">用电量(kWh)</th><th style="width:150px">更新时间</th>' +
     '</tr></thead><tbody>';
   arr.forEach(function(r) {
-    html += '<tr><td>' + escHtml(r.entity_id || '') + '</td>' +
+    html += '<tr><td><code style="font-size:11px">' + escHtml(r.entity_id || '') + '</code></td>' +
       '<td>' + escHtml(r.device_name || '') + '</td>' +
       '<td>' + escHtml(r.room || '') + '</td>' +
       '<td>' + escHtml(r.date || '') + '</td>' +
-      '<td>' + escHtml(r.kwh != null ? r.kwh : '') + '</td></tr>';
+      '<td>' + escHtml(r.kwh != null ? r.kwh : '') + '</td>' +
+      '<td style="font-size:11px;color:var(--text2)">' + escHtml(r.updated_at || '') + '</td></tr>';
   });
   html += '</tbody></table></div>';
   return html;
 }
 
-async function queryPowerEnergy() {
-  var kind = document.getElementById('pmQKind').value;
-  var out = document.getElementById('pmQueryResult');
-  var params = 'type=query&kind=' + encodeURIComponent(kind);
-  var room = (document.getElementById('pmQRoom').value || '').trim();
-  if (room) params += '&room=' + encodeURIComponent(room);
-  var rawDate = (document.getElementById('pmQDate').value || '').trim();
-  if (kind === 'daily') {
-    if (!rawDate) { showToast('请输入日期 YYYY-MM-DD', false); return; }
-    params += '&date=' + encodeURIComponent(rawDate);
-  } else if (kind === 'monthly') {
-    if (!rawDate) { showToast('请输入月份 YYYY-MM', false); return; }
-    params += '&month=' + encodeURIComponent(rawDate);
-  } else if (kind === 'yearly') {
-    if (!rawDate) { showToast('请输入年份 YYYY', false); return; }
-    params += '&year=' + encodeURIComponent(rawDate);
-  } else if (kind === 'range') {
-    if (!rawDate) { showToast('请输入起始日期 YYYY-MM-DD', false); return; }
-    params += '&start=' + encodeURIComponent(rawDate);
-    // 结束日期取开始日期 + 30 天
-    var endDt = new Date(rawDate + 'T00:00:00');
-    endDt.setDate(endDt.getDate() + 30);
-    var end = endDt.getFullYear() + '-' + String(endDt.getMonth()+1).padStart(2,'0') + '-' + String(endDt.getDate()).padStart(2,'0');
-    params += '&end=' + encodeURIComponent(end);
+function _pmNum(v) { var n = Number(v); return isNaN(n) ? 0 : n; }
+
+function _pmRowLabel(r) {
+  return (r.device_name || r.entity_id || '-') + (r.room ? ' · ' + r.room : '');
+}
+
+function _pmQueryAgg(kind) {
+  var rows = _pmQueryRows || [];
+  if (kind === 'entity') {
+    var map = {};
+    rows.forEach(function(r) {
+      var key = r.entity_id || '';
+      if (!map[key]) map[key] = {
+        entity_id: r.entity_id || '', device_name: r.device_name || '', room: r.room || '',
+        dates: {}, total: 0, count: 0,
+      };
+      map[key].total += _pmNum(r.kwh);
+      map[key].count += 1;
+      if (r.date) map[key].dates[r.date] = true;
+    });
+    return Object.keys(map).map(function(k) {
+      var m = map[k];
+      var days = Object.keys(m.dates).length || m.count;
+      return {
+        entity_id: m.entity_id, device_name: m.device_name, room: m.room,
+        total: m.total, count: m.count, days: days, avg: days ? m.total / days : 0,
+      };
+    }).sort(function(a, b) { return b.total - a.total; });
   }
-  out.textContent = '查询中...';
+  if (kind === 'date') {
+    var dmap = {};
+    rows.forEach(function(r) {
+      var key = r.date || '';
+      if (!dmap[key]) dmap[key] = { date: key, total: 0, count: 0, entities: {} };
+      dmap[key].total += _pmNum(r.kwh);
+      dmap[key].count += 1;
+      if (r.entity_id) dmap[key].entities[r.entity_id] = true;
+    });
+    return Object.keys(dmap).sort().map(function(k) {
+      var m = dmap[k];
+      return { date: m.date, total: m.total, count: m.count, devices: Object.keys(m.entities).length };
+    });
+  }
+  return rows;
+}
+
+function pmSetQueryView(view) {
+  _pmQueryView = view || 'detail';
+  ['detail', 'entity', 'date'].forEach(function(v) {
+    var el = document.getElementById('pmQView' + v.charAt(0).toUpperCase() + v.slice(1));
+    if (el) el.className = (_pmQueryView === v) ? 'btn-accent' : 'btn-blue';
+  });
+  renderPmQueryResult();
+}
+
+function renderPmQueryResult() {
+  var sumEl = document.getElementById('pmQuerySummary');
+  var toolEl = document.getElementById('pmQueryToolbar');
+  var out = document.getElementById('pmQueryResult');
+  if (!out) return;
+  var rows = _pmQueryRows || [];
+  if (!rows.length) {
+    if (sumEl) sumEl.innerHTML = '';
+    if (toolEl) toolEl.style.display = 'none';
+    out.innerHTML = '<div class="empty" style="padding:18px">没有符合条件的用电记录</div>';
+    return;
+  }
+  var total = rows.reduce(function(a, r) { return a + _pmNum(r.kwh); }, 0);
+  var devices = {};
+  var dates = [];
+  rows.forEach(function(r) {
+    if (r.entity_id) devices[r.entity_id] = true;
+    if (r.date && dates.indexOf(r.date) < 0) dates.push(r.date);
+  });
+  dates.sort();
+  var rangeText = dates.length ? (dates[0] + (dates.length > 1 ? ' ~ ' + dates[dates.length - 1] : '')) : '-';
+  if (sumEl) {
+    var card = function(label, val, unit, color) {
+      return '<div style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:rgba(127,127,127,.04)">'
+        + '<div style="font-size:11px;color:var(--text2)">' + label + '</div>'
+        + '<div style="font-size:17px;font-weight:600;color:' + (color || 'var(--accent)') + '">' + escHtml(val) + '</div>'
+        + '<div style="font-size:11px;color:var(--text2)">' + unit + '</div></div>';
+    };
+    sumEl.innerHTML = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:10px">'
+      + card('总用电量', total.toFixed(3), 'kWh')
+      + card('记录数', rows.length, '条')
+      + card('设备数', Object.keys(devices).length, '台')
+      + card('日期范围', rangeText, dates.length + ' 天', 'var(--text1)')
+      + '</div>';
+  }
+  if (toolEl) toolEl.style.display = 'flex';
+  ['detail', 'entity', 'date'].forEach(function(v) {
+    var el = document.getElementById('pmQView' + v.charAt(0).toUpperCase() + v.slice(1));
+    if (el) el.className = (_pmQueryView === v) ? 'btn-accent' : 'btn-blue';
+  });
+  if (_pmQueryView === 'entity') {
+    var agg = _pmQueryAgg('entity');
+    var h = '<div class="table-wrap"><table class="auto-fit"><thead><tr>'
+      + '<th>实体</th><th>设备名称</th><th>房间</th><th>合计(kWh)</th><th>天数</th><th>日均(kWh)</th><th>记录数</th>'
+      + '</tr></thead><tbody>';
+    agg.forEach(function(x) {
+      h += '<tr><td><code style="font-size:11px">' + escHtml(x.entity_id) + '</code></td>'
+        + '<td>' + escHtml(x.device_name || '-') + '</td><td>' + escHtml(x.room || '-') + '</td>'
+        + '<td><strong>' + x.total.toFixed(3) + '</strong></td>'
+        + '<td>' + x.days + '</td><td>' + x.avg.toFixed(3) + '</td><td>' + x.count + '</td></tr>';
+    });
+    h += '</tbody></table></div>';
+    out.innerHTML = h;
+    return;
+  }
+  if (_pmQueryView === 'date') {
+    var dagg = _pmQueryAgg('date');
+    var h2 = '<div class="table-wrap"><table class="auto-fit"><thead><tr>'
+      + '<th>日期</th><th>合计(kWh)</th><th>设备数</th><th>记录数</th>'
+      + '</tr></thead><tbody>';
+    dagg.slice().reverse().forEach(function(x) {
+      h2 += '<tr><td>' + escHtml(x.date || '-') + '</td><td><strong>' + x.total.toFixed(3) + '</strong></td>'
+        + '<td>' + x.devices + '</td><td>' + x.count + '</td></tr>';
+    });
+    h2 += '</tbody></table></div>';
+    out.innerHTML = h2;
+    return;
+  }
+  // 明细
+  var detail = escJsonTable(rows, _pmQueryKind);
+  if (rows.length) {
+    detail = detail.replace('</tbody></table></div>',
+      '</tbody><tfoot><tr><td colspan="4" style="text-align:right;color:var(--text2)">合计</td>'
+      + '<td><strong>' + total.toFixed(3) + '</strong></td><td></td></tr></tfoot></table></div>');
+  }
+  out.innerHTML = detail;
+}
+
+function _pmBuildQueryParams() {
+  var kind = (document.getElementById('pmQKind') || {}).value || 'daily';
+  var params = 'type=query&kind=' + encodeURIComponent(kind);
+  var ent = (document.getElementById('pmQEntity') || {}).value || '';
+  if (ent) params += '&entity_id=' + encodeURIComponent(ent);
+  var room = ((document.getElementById('pmQRoom') || {}).value || '').trim();
+  if (room) params += '&room=' + encodeURIComponent(room);
+  var raw = function(id) { return ((document.getElementById(id) || {}).value || '').trim(); };
+  if (kind === 'daily') {
+    if (!raw('pmQDate')) { showToast('请选择日期', false); return null; }
+    params += '&date=' + encodeURIComponent(raw('pmQDate'));
+  } else if (kind === 'monthly') {
+    if (!raw('pmQMonth')) { showToast('请选择月份', false); return null; }
+    params += '&month=' + encodeURIComponent(raw('pmQMonth'));
+  } else if (kind === 'yearly') {
+    if (!raw('pmQYear')) { showToast('请输入年份', false); return null; }
+    params += '&year=' + encodeURIComponent(raw('pmQYear'));
+  } else if (kind === 'range') {
+    var s = raw('pmQStart'), e = raw('pmQEnd');
+    if (!s || !e) { showToast('请选择起止日期', false); return null; }
+    if (s > e) { showToast('起始日期不能晚于结束日期', false); return null; }
+    params += '&start=' + encodeURIComponent(s) + '&end=' + encodeURIComponent(e);
+  }
+  return { params: params, kind: kind };
+}
+
+async function queryPowerEnergy() {
+  var out = document.getElementById('pmQueryResult');
+  var built = _pmBuildQueryParams();
+  if (!built) return;
+  var loadingEl = function(t) { if (out) out.innerHTML = '<div class="hint" style="padding:10px">' + t + '</div>'; };
+  var sumEl = document.getElementById('pmQuerySummary');
+  var toolEl = document.getElementById('pmQueryToolbar');
+  if (sumEl) sumEl.innerHTML = '';
+  if (toolEl) toolEl.style.display = 'none';
+  loadingEl('查询中...');
   try {
-    var resp = await fetch(POWER_API + '?' + params);
+    var resp = await fetch(POWER_API + '?' + built.params);
     var json = await resp.json();
-    if (!json.success) { out.textContent = ''; showToast('查询失败: ' + (json.error || '未知错误'), false); return; }
-    out.innerHTML = escJsonTable(json.data, kind);
-  } catch(e) { out.textContent = ''; showToast('查询请求失败', false); }
+    if (!json.success) {
+      if (out) out.innerHTML = '<div class="empty" style="padding:18px;color:#e74c3c">' + escHtml(json.error || '查询失败') + '</div>';
+      showToast('查询失败: ' + (json.error || '未知错误'), false);
+      return;
+    }
+    var data = json.data;
+    var rows = Array.isArray(data) ? data : (data ? [data] : []);
+    _pmQueryRows = rows;
+    _pmQueryKind = built.kind;
+    _pmQueryView = built.kind === 'daily' ? 'entity' : 'detail';
+    if (built.kind === 'latest') _pmQueryView = 'detail';
+    pmSetQueryView(_pmQueryView);
+  } catch(e) {
+    if (out) out.innerHTML = '<div class="empty" style="padding:18px;color:#e74c3c">查询请求失败</div>';
+    showToast('查询请求失败', false);
+  }
+}
+
+function pmExportQueryCsv() {
+  var rows = _pmQueryRows || [];
+  if (!rows.length) { showToast('没有可导出的数据', false); return; }
+  var lines = [];
+  var csvCell = function(v) {
+    var s = String(v == null ? '' : v);
+    return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  if (_pmQueryView === 'entity') {
+    lines.push(['entity_id', 'device_name', 'room', 'total_kwh', 'days', 'avg_kwh', 'count'].join(','));
+    _pmQueryAgg('entity').forEach(function(x) {
+      lines.push([csvCell(x.entity_id), csvCell(x.device_name), csvCell(x.room),
+        x.total.toFixed(3), x.days, x.avg.toFixed(3), x.count].join(','));
+    });
+  } else if (_pmQueryView === 'date') {
+    lines.push(['date', 'total_kwh', 'devices', 'count'].join(','));
+    _pmQueryAgg('date').forEach(function(x) {
+      lines.push([csvCell(x.date), x.total.toFixed(3), x.devices, x.count].join(','));
+    });
+  } else {
+    lines.push(['entity_id', 'device_name', 'room', 'date', 'kwh', 'updated_at'].join(','));
+    rows.forEach(function(r) {
+      lines.push([csvCell(r.entity_id), csvCell(r.device_name), csvCell(r.room),
+        csvCell(r.date), r.kwh == null ? '' : r.kwh, csvCell(r.updated_at)].join(','));
+    });
+  }
+  try {
+    var blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'power_query_' + _pmQueryKind + '_' + _pmToday() + '.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function() { URL.revokeObjectURL(a.href); }, 2000);
+  } catch(e) { showToast('导出失败', false); }
 }
 
 // ==============================
@@ -3380,7 +4332,60 @@ async function queryPowerEnergy() {
 // ==============================
 const MEDIA_API = '/api/ha_data_store/media/playlists';
 const MEDIA_DEFAULT_USER = 'default';   // 后端 user_name 必填，前端固定用 default，用户无需感知
+const MEDIA_AUDIO_EXTS = ['mp3', 'flac', 'wav', 'm4a', 'aac', 'ogg', 'ape', 'wma', 'opus'];
 var _expandedPlaylistId = null;          // 当前展开歌曲详情的播放列表 ID
+var _mediaPlaylistsCache = [];
+var _mediaConfigDir = '';                // 目录浏览接口返回的 config 根目录（用于识别 config/media）
+var _mediaNewPlaylistBrowser = null;     // 新建播放列表弹窗内嵌的文件浏览器控制器
+var _mediaOwnerList = [];                // 已有播放列表归属（user_name）缓存
+
+function _mediaEsc(s) {
+  return (typeof escHtml === 'function') ? escHtml(s)
+    : String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+}
+function _mediaEscAttr(s) {
+  return (typeof escAttr === 'function') ? escAttr(s) : _mediaEsc(s);
+}
+function _mediaStemFromPath(absPath) {
+  var base = String(absPath || '').replace(/\\/g, '/').split('/').pop() || '';
+  return base.replace(/\.[^.]+$/, '');
+}
+function _mediaAbsToContentId(absPath) {
+  var p = String(absPath || '').replace(/\\/g, '/');
+  var rel = '';
+  if (p.indexOf('/media/') === 0) {
+    rel = p.slice('/media/'.length);
+  } else if (_mediaConfigDir) {
+    var cd = String(_mediaConfigDir).replace(/\\/g, '/').replace(/\/+$/, '');
+    var mediaRoot = cd + '/media/';
+    if (p.indexOf(mediaRoot) === 0) rel = p.slice(mediaRoot.length);
+  } else if (p.indexOf('/config/media/') === 0) {
+    rel = p.slice('/config/media/'.length);
+  }
+  if (rel) {
+    var enc = rel.split('/').filter(Boolean).map(function(seg) {
+      return encodeURIComponent(seg);
+    }).join('/');
+    return 'media-source://media_source/local/' + enc;
+  }
+  // 其它允许目录（如 /config/music、/share/...）：保存绝对路径，后端按允许根目录解析
+  return p;
+}
+function _mediaItemsFromPaths(paths) {
+  var list = Array.isArray(paths) ? paths : [paths];
+  var items = [];
+  var seen = {};
+  list.forEach(function(p) {
+    if (!p) return;
+    var cid = _mediaAbsToContentId(p);
+    if (!cid || seen[cid]) return;
+    seen[cid] = true;
+    items.push({ media_content_id: cid, title: _mediaStemFromPath(p) });
+  });
+  return items;
+}
 
 // 子选项卡角标：播放列表数（悬浮提示附带歌曲总数）
 function setMediaTabBadge(playlists) {
@@ -3394,68 +4399,398 @@ function setMediaTabBadge(playlists) {
 async function loadMediaBadge() {
   try {
     var json = await HdsBoot.fetchJSON(MEDIA_API);
-    if (!resp.ok || !json.success) return;
+    if (!json || !json.success) return;
     setMediaTabBadge((json.data || {}).playlists || []);
   } catch(e) {}
 }
 
+function _mediaTotalSongs(playlists) {
+  return (playlists || []).reduce(function(a, p) { return a + (p.song_count || 0); }, 0);
+}
+
 async function loadMediaPlaylists() {
   var div = document.getElementById('mediaPlaylistContent');
+  var hintEl = document.getElementById('mediaListHint');
+  if (!div) return;
   try {
     var resp = await fetch(MEDIA_API);
     var json = await resp.json();
     if (!resp.ok || !json.success) {
-      div.innerHTML = '<div class="hint" style="color:#e74c3c">加载失败 (HTTP ' + resp.status + '): ' + escHtml(json.error || resp.statusText || '未知错误') + '</div>';
-      document.getElementById('mediaSongsSection').style.display = 'none';
+      div.innerHTML = '<div class="empty" style="color:#e74c3c">加载失败 (HTTP ' + resp.status + '): ' + _mediaEsc(json.error || resp.statusText || '未知错误') + '</div>';
+      if (hintEl) hintEl.textContent = '加载失败';
+      var ss0 = document.getElementById('mediaSongsSection');
+      if (ss0) ss0.style.display = 'none';
       return;
     }
     var data = json.data || {};
     var playlists = data.playlists || [];
+    _mediaPlaylistsCache = playlists;
     setMediaTabBadge(playlists);
+    if (hintEl) hintEl.textContent = '共 ' + playlists.length + ' 个 ' + _mediaTotalSongs(playlists) + ' 首歌曲';
     if (!playlists.length) {
-      div.innerHTML = '<div class="hint">暂无播放列表，请在上方添加。</div>';
-      document.getElementById('mediaSongsSection').style.display = 'none';
+      div.innerHTML = '<div class="empty" style="padding:18px">暂无播放列表，点右上角「➕ 新建播放列表」创建。</div>';
+      var ssEmpty = document.getElementById('mediaSongsSection');
+      if (ssEmpty) ssEmpty.style.display = 'none';
       _expandedPlaylistId = null;
       return;
     }
-    var html = '<div class="table-wrap"><table><thead><tr>' +
-      '<th>ID</th><th>播放列表名称</th><th>歌曲数</th><th>创建时间</th><th>更新时间</th><th style="width:230px">操作</th></tr></thead><tbody>';
+    var html = '<div class="table-wrap"><table class="auto-fit"><thead><tr>'
+      + '<th>播放列表</th><th style="width:140px">归属</th><th style="width:100px">歌曲</th><th style="width:170px">更新时间</th><th style="width:300px">操作</th>'
+      + '</tr></thead><tbody>';
     playlists.forEach(function(p) {
-      var expanded = (_expandedPlaylistId === p.id);
-      html += '<tr><td>' + p.id + '</td><td>' + escHtml(p.name) + '</td><td>' + (p.song_count || 0) +
-        '</td><td>' + escHtml(p.created_at) +
-        '</td><td>' + escHtml(p.updated_at) +
-        '</td><td class="td-ops"><div class="ops-flex">' +
-        '<button class="btn-blue" onclick="togglePlaylistSongs(' + p.id + ', this)">' + (expanded ? '🔼收起' : '下拉▼') + '</button>' +
-        '<button class="btn-blue" onclick="refreshMediaMeta(' + p.id + ', this)">🔄刷新</button>' +
-        '<button class="btn-blue" onclick="renameMediaPlaylist(' + p.id + ')">✏️重命名</button>' +
-        '<button class="btn-del" onclick="delMediaPlaylist(' + p.id + ')">🗑️删除</button>' +
-        '</div></td></tr>';
+      var owner = p.user_name || '-';
+      html += '<tr>'
+        + '<td><strong>' + _mediaEsc(p.name) + '</strong>'
+        + '<div class="hint" style="margin-top:2px">ID: ' + _mediaEsc(p.id) + ' · 创建于 ' + _mediaEsc(p.created_at || '-') + '</div></td>'
+        + '<td><code title="user_name = ' + _mediaEscAttr(owner) + '">' + _mediaEsc(owner) + '</code></td>'
+        + '<td><span class="badge badge-online" style="font-size:11px;padding:1px 8px">' + (p.song_count || 0) + ' 首</span></td>'
+        + '<td style="font-size:12px;color:var(--text2)">' + _mediaEsc(p.updated_at || '-') + '</td>'
+        + '<td class="td-ops"><div class="ops-flex">'
+        + '<button class="btn-blue" onclick="togglePlaylistSongs(' + p.id + ', this)">🎵 歌曲详情</button>'
+        + '<button class="btn-blue" onclick="refreshMediaMeta(' + p.id + ', this)">🔄 刷新</button>'
+        + '<button class="btn-blue" onclick="renameMediaPlaylist(' + p.id + ')">✏️ 重命名</button>'
+        + '<button class="btn-del" onclick="delMediaPlaylist(' + p.id + ')">🗑 删除</button>'
+        + '</div></td></tr>';
     });
     html += '</tbody></table></div>';
     div.innerHTML = html;
-    // 恢复展开状态
-    if (_expandedPlaylistId !== null) {
-      await loadPlaylistSongs(_expandedPlaylistId);
-    } else {
-      document.getElementById('mediaSongsSection').style.display = 'none';
+  } catch(e) {
+    div.innerHTML = '<div class="empty" style="color:#e74c3c">加载失败: ' + _mediaEsc(e.message) + '</div>';
+    if (hintEl) hintEl.textContent = '加载失败';
+  }
+}
+
+// ---------- 通用音乐文件浏览器（可嵌入弹窗，也可套在独立弹窗里） ----------
+// opts.onChange(count, paths) 在勾选变化时回调；返回 { load, getSelectedPaths, clearSelection, addFolder }
+function _mediaMountBrowser(host, opts) {
+  if (!host) return null;
+  opts = opts || {};
+  host.innerHTML = ''
+    + '<div data-role="roots" class="hds-dir-roots"></div>'
+    + '<div class="hds-dir-bar">'
+    + '<button class="btn-accent" type="button" data-act="up">⬆ 上一级</button>'
+    + '<input type="text" data-role="path" placeholder="/media 或 /config 等允许目录（回车跳转）">'
+    + '<label style="display:flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap;cursor:pointer">'
+    + '<input type="checkbox" data-role="selall"> 全选当前目录</label>'
+    + '</div>'
+    + '<div data-role="list" class="hds-dir-list"></div>'
+    + '<div class="hds-pw-err"></div>';
+  var rootsEl = host.querySelector('[data-role="roots"]');
+  var listEl = host.querySelector('[data-role="list"]');
+  var pathInput = host.querySelector('[data-role="path"]');
+  var errEl = host.querySelector('.hds-pw-err');
+  var upBtn = host.querySelector('[data-act="up"]');
+  var selAllEl = host.querySelector('[data-role="selall"]');
+  var selected = {};
+  var currentFiles = [];
+  var currentPath = '';
+  function getSelectedPaths() {
+    return Object.keys(selected).filter(function(k) { return selected[k]; });
+  }
+  function notify() {
+    if (typeof opts.onChange === 'function') opts.onChange(getSelectedPaths().length, getSelectedPaths());
+  }
+  function updateSelAll() {
+    if (!selAllEl) return;
+    selAllEl.checked = currentFiles.length > 0 && currentFiles.every(function(f) { return selected[f.path]; });
+  }
+  function updateVisibleCheckboxes() {
+    listEl.querySelectorAll('input[type="checkbox"][data-p]').forEach(function(box) {
+      box.checked = !!selected[box.getAttribute('data-p')];
+    });
+    updateSelAll();
+    notify();
+  }
+  async function load(p) {
+    errEl.textContent = '';
+    listEl.innerHTML = '<div class="hint" style="padding:8px">加载中…</div>';
+    try {
+      var url = '/api/ha_data_store/backup/dirs?path=' + encodeURIComponent(p || '')
+        + '&files=1&ext=' + encodeURIComponent(MEDIA_AUDIO_EXTS.join(','));
+      var r = await fetch(url);
+      var j = await r.json();
+      if (!j.success) {
+        errEl.textContent = j.error || '读取目录失败';
+        listEl.innerHTML = '';
+        return false;
+      }
+      currentPath = j.path || p || '';
+      currentFiles = j.files || [];
+      if (j.config_dir) _mediaConfigDir = j.config_dir;
+      pathInput.value = currentPath;
+      upBtn.disabled = !j.parent;
+      if (rootsEl) {
+        rootsEl.innerHTML = (j.roots || []).map(function(r) {
+          var active = (currentPath === r || currentPath.indexOf(r.replace(/\/+$/, '') + '/') === 0);
+          return '<button type="button" class="hds-dir-root' + (active ? ' active' : '')
+            + '" data-root="' + _mediaEscAttr(r) + '">' + _mediaEsc(r) + '</button>';
+        }).join('');
+      }
+      var dirRows = (j.dirs || []).map(function(d) {
+        return '<div class="hds-dir-item" data-p="' + _mediaEscAttr(d.path) + '" title="' + _mediaEscAttr(d.path) + '">'
+          + '<span class="ic">📁</span><span style="flex:1;overflow:hidden;text-overflow:ellipsis">' + _mediaEsc(d.name) + '</span>'
+          + '<button type="button" class="btn-accent" style="flex:none;font-size:11px;padding:2px 7px" data-add-dir="' + _mediaEscAttr(d.path) + '">＋ 整夹添加</button></div>';
+      }).join('');
+      var fileRows = currentFiles.map(function(f) {
+        var ck = selected[f.path] ? ' checked' : '';
+        return '<label class="hds-dir-item" style="cursor:pointer" data-file="' + _mediaEscAttr(f.path) + '" title="' + _mediaEscAttr(f.path) + '">'
+          + '<input type="checkbox" data-p="' + _mediaEscAttr(f.path) + '"' + ck + ' style="width:auto;margin:0;flex:none">'
+          + '<span class="ic">🎵</span><span style="flex:1;overflow:hidden;text-overflow:ellipsis">' + _mediaEsc(f.name) + '</span></label>';
+      }).join('');
+      listEl.innerHTML = (dirRows + fileRows) || '<div class="hint" style="padding:10px">（无子目录或音频文件）</div>';
+      updateSelAll();
+      notify();
+      return true;
+    } catch(e) {
+      errEl.textContent = '请求失败：' + e;
+      listEl.innerHTML = '';
+      return false;
     }
-  } catch(e) { div.innerHTML = '<div class="hint">加载失败: ' + escHtml(e.message) + '</div>'; }
+  }
+  async function addFolder(folderPath) {
+    errEl.textContent = '';
+    try {
+      var url = '/api/ha_data_store/backup/dirs?path=' + encodeURIComponent(folderPath || currentPath)
+        + '&files=1&recursive=1&ext=' + encodeURIComponent(MEDIA_AUDIO_EXTS.join(','));
+      var r = await fetch(url);
+      var j = await r.json();
+      if (!j.success) { errEl.textContent = j.error || '读取失败'; return; }
+      var files = (j.files || []).map(function(f) { return f.path; });
+      if (!files.length) { showToast('该文件夹内没有音频文件', false); return; }
+      var added = 0;
+      files.forEach(function(p) {
+        if (!selected[p]) { selected[p] = true; added++; }
+      });
+      if (j.truncated) showToast('音频文件过多，仅取前 ' + files.length + ' 首', false);
+      if (added) showToast('已添加 ' + added + ' 首到已选列表', true);
+      updateVisibleCheckboxes();
+    } catch(e) { errEl.textContent = '请求失败：' + e; }
+  }
+  listEl.addEventListener('click', function(e) {
+    var addDirBtn = e.target.closest('[data-add-dir]');
+    if (addDirBtn) {
+      e.stopPropagation();
+      addFolder(addDirBtn.getAttribute('data-add-dir'));
+      return;
+    }
+    var row = e.target.closest('.hds-dir-item[data-p]');
+    if (row) load(row.getAttribute('data-p'));
+  });
+  listEl.addEventListener('change', function(e) {
+    var box = e.target.closest('input[type="checkbox"][data-p]');
+    if (!box) return;
+    selected[box.getAttribute('data-p')] = box.checked;
+    updateSelAll();
+    notify();
+  });
+  if (selAllEl) selAllEl.addEventListener('change', function() {
+    currentFiles.forEach(function(f) { selected[f.path] = selAllEl.checked; });
+    updateVisibleCheckboxes();
+  });
+  upBtn.addEventListener('click', function() {
+    var cur = (pathInput.value || '').replace(/\\/g, '/');
+    var parts = cur.split('/').filter(Boolean);
+    if (parts.length > 1) load('/' + parts.slice(0, -1).join('/'));
+  });
+  pathInput.addEventListener('keydown', function(e) {
+    if (e.key === 'Enter') { e.preventDefault(); load(pathInput.value.trim()); }
+  });
+  if (rootsEl) rootsEl.addEventListener('click', function(e) {
+    var btn = e.target.closest('[data-root]');
+    if (btn) load(btn.getAttribute('data-root'));
+  });
+  function clearSelection() {
+    selected = {};
+    updateVisibleCheckboxes();
+  }
+  load('/media').then(function(ok) { if (!ok) load(''); });
+  return { load: load, getSelectedPaths: getSelectedPaths, clearSelection: clearSelection, addFolder: addFolder };
+}
+
+// 新建播放列表弹窗里的内嵌浏览器
+function _mediaNewPlaylistClearSelected() {
+  if (_mediaNewPlaylistBrowser) _mediaNewPlaylistBrowser.clearSelection();
+}
+
+async function _mediaLoadOwners() {
+  var names = [];
+  try {
+    var r = await fetch(MEDIA_API + '?users=true');
+    var j = await r.json();
+    if (j && j.success && Array.isArray(j.data)) {
+      j.data.forEach(function(x) {
+        var u = x && x.user_name ? String(x.user_name) : '';
+        if (u && names.indexOf(u) < 0) names.push(u);
+      });
+    }
+  } catch(e) { /* 忽略，至少用列表缓存兜底 */ }
+  (_mediaPlaylistsCache || []).forEach(function(p) {
+    var u = p && p.user_name ? String(p.user_name) : '';
+    if (u && names.indexOf(u) < 0) names.push(u);
+  });
+  _mediaOwnerList = names;
+  var dl = document.getElementById('mediaPlaylistOwnerList');
+  if (dl) {
+    dl.innerHTML = names.map(function(n) {
+      return '<option value="' + _mediaEscAttr(n) + '"></option>';
+    }).join('');
+  }
+}
+
+// ---------- 播放列表新建 / 重命名弹窗（新建时内嵌选歌） ----------
+function openMediaPlaylistModal(editId, name) {
+  var sec = document.getElementById('mediaPlaylistCreateSection');
+  if (!sec) return;
+  var eid = Number(editId) || 0;
+  var idEl = document.getElementById('mediaPlaylistEditId');
+  var nameEl = document.getElementById('mediaPlaylistName');
+  var titleEl = document.getElementById('mediaPlaylistFormTitle');
+  var submitEl = document.getElementById('mediaPlaylistSubmitBtn');
+  var cancelEl = document.getElementById('mediaPlaylistCancelBtn');
+  var pickerBlock = document.getElementById('mediaPlaylistPickerBlock');
+  var ownerWrap = document.getElementById('mediaPlaylistOwnerWrap');
+  var ownerEl = document.getElementById('mediaPlaylistOwner');
+  if (idEl) idEl.value = eid ? String(eid) : '';
+  if (nameEl) nameEl.value = eid ? (name || '') : '';
+  if (titleEl) titleEl.textContent = eid ? '✏️ 重命名播放列表' : '➕ 新建播放列表';
+  if (submitEl) submitEl.textContent = eid ? '保存' : '创建';
+  if (cancelEl) cancelEl.style.display = eid ? '' : 'none';
+  if (ownerWrap) ownerWrap.style.display = eid ? 'none' : '';
+  if (!eid) {
+    if (ownerEl) ownerEl.value = MEDIA_DEFAULT_USER;
+    _mediaLoadOwners();
+  }
+  if (eid) {
+    if (pickerBlock) pickerBlock.style.display = 'none';
+    _mediaNewPlaylistBrowser = null;
+  } else {
+    if (pickerBlock) pickerBlock.style.display = '';
+    var hint = document.getElementById('mediaDraftSongHint');
+    if (hint) hint.textContent = '已选 0 首';
+    _mediaNewPlaylistBrowser = _mediaMountBrowser(document.getElementById('mediaPlaylistPickerHost'), {
+      onChange: function(n) {
+        var h = document.getElementById('mediaDraftSongHint');
+        if (h) h.textContent = '已选 ' + n + ' 首';
+      },
+    });
+  }
+  sec.style.display = '';
+  HdsModal.open({
+    titleEl: titleEl,
+    width: 760,
+    nodes: [sec],
+    focusId: 'mediaPlaylistName',
+    onClose: function () { sec.style.display = 'none'; },
+  });
+}
+
+function closeMediaPlaylistModal() {
+  var sec = document.getElementById('mediaPlaylistCreateSection');
+  if (!sec) return;
+  if (HdsModal.hasNode(sec)) HdsModal.close();
+  else sec.style.display = 'none';
 }
 
 async function addMediaPlaylist() {
-  var name = document.getElementById('mediaPlaylistName').value.trim();
+  var nameEl = document.getElementById('mediaPlaylistName');
+  var name = nameEl ? String(nameEl.value || '').trim() : '';
   if (!name) { showToast('请输入播放列表名称', false); return; }
+  var editId = parseInt((document.getElementById('mediaPlaylistEditId') || {}).value || '0', 10) || 0;
+  var paths = (!editId && _mediaNewPlaylistBrowser) ? _mediaNewPlaylistBrowser.getSelectedPaths() : [];
+  var items = _mediaItemsFromPaths(paths);
+  var ownerEl = document.getElementById('mediaPlaylistOwner');
+  var owner = ownerEl ? String(ownerEl.value || '').trim() : '';
+  if (!owner) owner = MEDIA_DEFAULT_USER;
   try {
-    var resp = await fetch(MEDIA_API, {
+    var resp = await fetch(editId ? (MEDIA_API + '/' + editId) : MEDIA_API, {
+      method: editId ? 'PUT' : 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(editId ? { name: name } : { user_name: owner, name: name }),
+    });
+    var json = await resp.json();
+    if (!json.success) { showToast(json.message || json.error || '保存失败', false); return; }
+    if (editId) {
+      showToast(json.message || '已重命名', true);
+      closeMediaPlaylistModal();
+      loadMediaPlaylists();
+      return;
+    }
+    var newId = json.id;
+    var msg = json.message || '播放列表已创建';
+    if (newId && items.length) {
+      try {
+        var r2 = await fetch(MEDIA_API + '/' + newId + '/songs', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ items: items }),
+        });
+        var j2 = await r2.json();
+        if (j2 && j2.success) {
+          msg = '播放列表已创建，已添加 ' + (j2.count || items.length) + ' 首歌曲';
+        } else {
+          showToast('播放列表已创建，但添加歌曲失败：' + ((j2 && j2.error) || '未知错误'), false);
+        }
+      } catch(e) {
+        showToast('播放列表已创建，但添加歌曲请求失败', false);
+      }
+    }
+    showToast(msg, true);
+    closeMediaPlaylistModal();
+    loadMediaPlaylists();
+  } catch(e) { showToast('请求失败', false); }
+}
+
+// ---------- 批量添加歌曲到已有播放列表 ----------
+async function _mediaAddSongsToPlaylist(playlistId, paths) {
+  var items = _mediaItemsFromPaths(paths);
+  if (!items.length) { showToast('没有可添加的音频文件', false); return; }
+  try {
+    var resp = await fetch(MEDIA_API + '/' + playlistId + '/songs', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({user_name: MEDIA_DEFAULT_USER, name: name}),
+      body: JSON.stringify({ items: items }),
     });
     var json = await resp.json();
     showToast(json.message || '已添加', json.success);
-    if (json.success) { document.getElementById('mediaPlaylistName').value = ''; loadMediaPlaylists(); }
+    if (json.success) {
+      _expandedPlaylistId = playlistId;
+      loadMediaPlaylists();
+      loadPlaylistSongs(playlistId);
+    }
   } catch(e) { showToast('请求失败', false); }
+}
+
+// 独立弹出的选歌窗口（用于已有播放列表的「添加歌曲」）
+function pickMediaFilesForPlaylist(playlistId) {
+  ensurePwDialogStyle();
+  var mask = document.createElement('div');
+  mask.className = 'hds-pw-mask';
+  mask.innerHTML = '<div class="hds-pw-dialog hds-dir-dialog" role="dialog" aria-modal="true" style="width:min(760px,94vw)">'
+    + '<h4>🎵 选择音乐文件（可多选）</h4>'
+    + '<div class="hds-dir-tip">勾选多个文件，或点文件夹右侧「整夹添加」；支持 mp3 / flac / wav / m4a / aac / ogg / ape / wma；可切换目录根</div>'
+    + '<div data-role="picker-host"></div>'
+    + '<div class="hds-dir-actions" style="align-items:center">'
+    + '<span class="hint" data-role="pick-count" style="margin-right:auto">已选 0 首</span>'
+    + '<button class="btn-accent" type="button" data-act="cancel">取消</button>'
+    + '<button class="btn-green" type="button" data-act="ok">✅ 添加所选 (0)</button>'
+    + '</div></div>';
+  document.body.appendChild(mask);
+  var countEl = mask.querySelector('[data-role="pick-count"]');
+  var okBtn = mask.querySelector('[data-act="ok"]');
+  var picker = _mediaMountBrowser(mask.querySelector('[data-role="picker-host"]'), {
+    onChange: function(n) {
+      if (countEl) countEl.textContent = '已选 ' + n + ' 首';
+      if (okBtn) okBtn.textContent = '✅ 添加所选 (' + n + ')';
+    },
+  });
+  function close() { mask.remove(); }
+  mask.querySelector('[data-act="cancel"]').addEventListener('click', close);
+  if (okBtn) okBtn.addEventListener('click', function() {
+    var paths = picker ? picker.getSelectedPaths() : [];
+    if (!paths.length) { showToast('请先勾选文件或添加文件夹', false); return; }
+    close();
+    _mediaAddSongsToPlaylist(playlistId, paths);
+  });
+  mask.addEventListener('click', function(e) { if (e.target === mask) close(); });
 }
 
 async function delMediaPlaylist(id) {
@@ -3465,25 +4800,15 @@ async function delMediaPlaylist(id) {
     var json = await resp.json();
     showToast(json.message || '已删除', json.success);
     if (json.success) {
-      if (_expandedPlaylistId === id) { _expandedPlaylistId = null; }
+      if (_expandedPlaylistId === id) collapsePlaylistSongs();
       loadMediaPlaylists();
     }
   } catch(e) { showToast('请求失败', false); }
 }
 
-async function renameMediaPlaylist(id) {
-  var newName = await HdsDialog.prompt('请输入新的播放列表名称：');
-  if (!newName || !newName.trim()) return;
-  try {
-    var resp = await fetch(MEDIA_API + '/' + id, {
-      method: 'PUT',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({name: newName.trim()}),
-    });
-    var json = await resp.json();
-    showToast(json.message || '已重命名', json.success);
-    if (json.success) loadMediaPlaylists();
-  } catch(e) { showToast('请求失败', false); }
+function renameMediaPlaylist(id) {
+  var item = (_mediaPlaylistsCache || []).find(function(p) { return Number(p.id) === Number(id); });
+  openMediaPlaylistModal(id, item ? item.name : '');
 }
 
 async function refreshMediaMeta(id, btn) {
@@ -3493,7 +4818,6 @@ async function refreshMediaMeta(id, btn) {
     var resp = await fetch(MEDIA_API + '/' + id + '?refresh_meta=1', { method: 'PUT' });
     var json = await resp.json();
     showToast(json.message || '已刷新', json.success);
-    // 若有失败项，展示详情
     if (json.success && json.failed && json.failed.length > 0) {
       var detail = json.failed.map(function(f) {
         return 'song_id=' + f.id + '\n  media_content_id=' + f.media_content_id + '\n  原因=' + f.reason;
@@ -3503,91 +4827,109 @@ async function refreshMediaMeta(id, btn) {
     }
     if (json.success) {
       loadMediaPlaylists();
+      if (_expandedPlaylistId !== null) loadPlaylistSongs(_expandedPlaylistId);
     }
   } catch(e) { showToast('请求失败', false); }
-  finally { if (btn) { btn.disabled = false; btn.textContent = '🔄刷新'; } }
+  finally { if (btn) { btn.disabled = false; btn.textContent = '🔄 刷新'; } }
 }
 
-// 展开/收起某播放列表的歌曲详情
-async function togglePlaylistSongs(id, btn) {
-  if (_expandedPlaylistId === id) {
-    // 收起
-    _expandedPlaylistId = null;
-    document.getElementById('mediaSongsSection').style.display = 'none';
-    if (btn) btn.textContent = '下拉▼';
-  } else {
-    _expandedPlaylistId = id;
-    await loadPlaylistSongs(id);
-    if (btn) btn.textContent = '🔼收起';
-  }
-  // 刷新列表以更新所有按钮文字
-  loadMediaPlaylists();
+function collapsePlaylistSongs() {
+  var sec = document.getElementById('mediaSongsSection');
+  if (sec && HdsModal.hasNode(sec)) HdsModal.close();
+  else if (sec) sec.style.display = 'none';
+  _expandedPlaylistId = null;
 }
 
-// 加载某播放列表的歌曲详情
+// 播放列表歌曲详情：弹出窗口展示
+function togglePlaylistSongs(id, btn) {
+  openPlaylistSongsModal(id);
+}
+function openPlaylistSongsModal(id) {
+  _expandedPlaylistId = id;
+  loadPlaylistSongs(id);
+}
+
 async function loadPlaylistSongs(id) {
   var section = document.getElementById('mediaSongsSection');
+  if (!section) return;
+  var alreadyOpen = HdsModal.hasNode(section);
   try {
     var resp = await fetch(MEDIA_API + '/' + id);
     var json = await resp.json();
     if (!resp.ok || !json.success) {
-      section.innerHTML = '<div class="hint" style="color:#e74c3c">加载失败 (HTTP ' + resp.status + '): ' + escHtml(json.error || resp.statusText || '未知错误') + '</div>';
-      section.style.display = '';
+      section.innerHTML = '<div class="section"><div class="empty" style="color:#e74c3c">加载失败 (HTTP ' + resp.status + '): ' + _mediaEsc(json.error || json.error || '未知错误') + '</div></div>';
+      if (!alreadyOpen) {
+        HdsModal.open({
+          title: '🎵 播放列表歌曲', width: 1180, nodes: [section],
+          onClose: function () { section.style.display = 'none'; _expandedPlaylistId = null; },
+        });
+      }
       return;
     }
     var d = json.data || {};
     var songs = d.songs || [];
-    var html = '<div class="section"><h3>🎵 ' + escHtml(d.name || '') + ' 的歌曲 (' + songs.length + '首)</h3>';
+    var title = '🎵 ' + (d.name || '') + ' · ' + songs.length + ' 首歌曲'
+      + (d.user_name ? ' · 归属：' + d.user_name : '');
+    var html = '<div class="section">'
+      + '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">'
+      + '<span class="hint">共 ' + songs.length + ' 首歌曲' + (d.user_name ? ' · 归属：' + _mediaEsc(d.user_name) : '') + '</span>'
+      + '<div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">'
+      + '<button class="btn-green" onclick="pickMediaFilesForPlaylist(' + id + ')">➕ 添加歌曲</button>'
+      + '<button class="btn-accent" onclick="refreshMediaMeta(' + id + ', this)">🔄 刷新元数据</button>'
+      + '<button class="btn-accent" onclick="collapsePlaylistSongs()">✕ 关闭</button>'
+      + '</div></div>';
     if (songs.length) {
-      html += '<div class="table-wrap"><table><thead><tr>' +
-        '<th>#</th><th>标题</th><th>歌手</th><th>专辑</th><th>时长</th><th>封面</th><th>歌词</th>' +
-        '<th>media_content_id</th><th style="width:130px">操作</th></tr></thead><tbody>';
+      html += '<div class="table-wrap"><table class="auto-fit"><thead><tr>'
+        + '<th style="width:44px">#</th><th>标题</th><th>歌手</th><th>专辑</th><th style="width:64px">时长</th>'
+        + '<th style="width:54px">封面</th><th style="width:54px">歌词</th><th>文件</th><th style="width:120px">操作</th>'
+        + '</tr></thead><tbody>';
       songs.forEach(function(s) {
-        var dur = s.duration ? (Math.floor(s.duration/60) + ':' + String(s.duration%60).padStart(2,'0')) : '-';
-        html += '<tr><td>' + (s.sort_order||0) + '</td>' +
-          '<td>' + escHtml(s.title || '-') + '</td>' +
-          '<td>' + escHtml(s.artist || '-') + '</td>' +
-          '<td>' + escHtml(s.album || '-') + '</td>' +
-          '<td>' + dur + '</td>' +
-          '<td>' + (s.has_cover ? '✅' : '❌') + '</td>' +
-          '<td>' + (s.has_lyrics ? '✅' : '❌') + '</td>' +
-          '<td style="max-width:300px;overflow:hidden;text-overflow:ellipsis" title="' + escAttr(s.media_content_id||'') + '">' + escHtml(s.media_content_id||'') + '</td>' +
-          '<td><button class="btn-blue" onclick="refreshMediaSong(' + s.id + ', this)">🔄刷新</button> ' +
-          '<button class="btn-del" onclick="delMediaSong(' + s.id + ')">🗑️</button></td></tr>';
+        var dur = s.duration ? (Math.floor(s.duration / 60) + ':' + String(Math.floor(s.duration % 60)).padStart(2, '0')) : '-';
+        var mid = s.media_content_id || '';
+        var shortMid = mid.length > 46 ? mid.slice(0, 24) + '…' + mid.slice(-18) : mid;
+        html += '<tr>'
+          + '<td style="color:var(--text2)">' + (s.sort_order || 0) + '</td>'
+          + '<td><strong>' + _mediaEsc(s.title || '-') + '</strong></td>'
+          + '<td>' + _mediaEsc(s.artist || '-') + '</td>'
+          + '<td>' + _mediaEsc(s.album || '-') + '</td>'
+          + '<td>' + dur + '</td>'
+          + '<td>' + (s.has_cover ? '✅' : '❌') + '</td>'
+          + '<td>' + (s.has_lyrics ? '✅' : '❌') + '</td>'
+          + '<td style="max-width:260px"><code style="font-size:11px" title="' + _mediaEscAttr(mid) + '">' + _mediaEsc(shortMid) + '</code></td>'
+          + '<td style="white-space:nowrap">'
+          + '<button class="btn-blue" onclick="refreshMediaSong(' + s.id + ', this)">🔄</button> '
+          + '<button class="btn-del" onclick="delMediaSong(' + s.id + ')">🗑</button>'
+          + '</td></tr>';
       });
       html += '</tbody></table></div>';
     } else {
-      html += '<div class="hint">暂无歌曲，请在下方添加。</div>';
+      html += '<div class="empty" style="padding:16px">暂无歌曲，点右上角「➕ 添加歌曲」选择文件或文件夹添加。</div>';
     }
-    // 添加歌曲表单
-    html += '<div class="form-grid" style="margin-top:12px;grid-template-columns:2fr 1fr 1fr auto">' +
-      '<div><label>media_content_id（必填）</label><input type="text" id="newSongMediaId" placeholder="media-source://media_source/local/xxx.mp3" style="width:100%"></div>' +
-      '<div><label>media_type</label><input type="text" id="newSongMediaType" value="music" style="width:100%"></div>' +
-      '<div><label>title（可选，刷新时会被标签覆盖）</label><input type="text" id="newSongTitle" placeholder="留空自动" style="width:100%"></div>' +
-      '<div style="display:flex;align-items:flex-end"><button class="btn-green" onclick="addMediaSong(' + id + ')">➕ 添加歌曲</button></div>' +
-      '</div>';
     html += '</div>';
     section.innerHTML = html;
-    section.style.display = '';
-  } catch(e) { section.innerHTML = '<div class="hint">加载失败: ' + escHtml(e.message) + '</div>'; section.style.display = ''; }
-}
-
-async function addMediaSong(playlistId) {
-  var mid = document.getElementById('newSongMediaId').value.trim();
-  if (!mid) { showToast('请输入 media_content_id', false); return; }
-  var body = { media_content_id: mid, media_type: document.getElementById('newSongMediaType').value || 'music' };
-  var title = document.getElementById('newSongTitle').value.trim();
-  if (title) body.title = title;
-  try {
-    var resp = await fetch(MEDIA_API + '/' + playlistId + '/songs', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(body),
-    });
-    var json = await resp.json();
-    showToast(json.message || '已添加', json.success);
-    if (json.success) { loadPlaylistSongs(playlistId); loadMediaPlaylists(); }
-  } catch(e) { showToast('请求失败', false); }
+    if (alreadyOpen) {
+      var tEl = document.querySelector('.hds-modal-title');
+      if (tEl) tEl.textContent = title;
+    } else {
+      HdsModal.open({
+        title: title,
+        width: 1180,
+        nodes: [section],
+        onClose: function () {
+          section.style.display = 'none';
+          _expandedPlaylistId = null;
+        },
+      });
+    }
+  } catch(e) {
+    section.innerHTML = '<div class="section"><div class="empty" style="color:#e74c3c">加载失败: ' + _mediaEsc(e.message) + '</div></div>';
+    if (!alreadyOpen) {
+      HdsModal.open({
+        title: '🎵 播放列表歌曲', width: 1180, nodes: [section],
+        onClose: function () { section.style.display = 'none'; _expandedPlaylistId = null; },
+      });
+    }
+  }
 }
 
 async function delMediaSong(id) {
@@ -3596,7 +4938,10 @@ async function delMediaSong(id) {
     var resp = await fetch('/api/ha_data_store/media/songs/' + id, { method: 'DELETE' });
     var json = await resp.json();
     showToast(json.message || '已删除', json.success);
-    if (json.success && _expandedPlaylistId !== null) { loadPlaylistSongs(_expandedPlaylistId); loadMediaPlaylists(); }
+    if (json.success) {
+      loadMediaPlaylists();
+      if (_expandedPlaylistId !== null) loadPlaylistSongs(_expandedPlaylistId);
+    }
   } catch(e) { showToast('请求失败', false); }
 }
 
@@ -3609,9 +4954,9 @@ async function refreshMediaSong(id, btn) {
     if (!json.success) {
       HdsDialog.alert('刷新失败: ' + (json.error || '未知错误') + '\n\n详情见 HA 日志 [media_meta]');
     }
-    if (json.success && _expandedPlaylistId !== null) { loadPlaylistSongs(_expandedPlaylistId); }
+    if (json.success && _expandedPlaylistId !== null) loadPlaylistSongs(_expandedPlaylistId);
   } catch(e) { showToast('请求失败', false); }
-  finally { if (btn) { btn.disabled = false; btn.textContent = '🔄刷新'; } }
+  finally { if (btn) { btn.disabled = false; btn.textContent = '🔄'; } }
 }
 
 // =========================================================================

@@ -29,7 +29,10 @@ function _aeStable(o) {
 }
 function _aeSame(a, b) { return _aeStable(a) === _aeStable(b); }
 function _aeNormCol(name) { return String(name === undefined || name === null ? '' : name).trim().replace(/\./g, '_'); }
-function _aeValidCol(name) { return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name); }
+function _aeValidCol(name) {
+  const s = String(name === undefined || name === null ? '' : name);
+  return /^[A-Za-z_\p{L}][A-Za-z0-9_\p{L}\p{N}]*$/u.test(s);
+}
 function _aeSrcForTarget(mapping, target) {
   const keys = Object.keys(mapping || {});
   for (let i = 0; i < keys.length; i++) { if (mapping[keys[i]] === target) return keys[i]; }
@@ -99,6 +102,21 @@ async function _aeCellUpdate(table, rowId, column, value) {
   const json = await resp.json();
   if (!json.success) throw new Error(column + ' → ' + (json.error || '更新失败'));
   return json;
+}
+
+// 实体行切换采集方式：poll 显示间隔，daily 显示采集时间 / 周几 / 启动补采
+function aeSyncRowCollectMode(sel) {
+  const tr = sel && sel.closest ? sel.closest('tr') : null;
+  if (!tr) return;
+  const isDaily = sel.value === 'daily';
+  const intEl = tr.querySelector('input[data-role="interval"]');
+  const timeEl = tr.querySelector('input[data-role="collect_time"]');
+  const wdEl = tr.querySelector('input[data-role="collect_weekdays"]');
+  const cosEl = tr.querySelector('input[data-role="collect_on_start"]');
+  if (intEl) intEl.style.display = isDaily ? 'none' : '';
+  if (timeEl) timeEl.style.display = isDaily ? '' : 'none';
+  if (wdEl) wdEl.style.display = isDaily ? '' : 'none';
+  if (cosEl && cosEl.parentElement) cosEl.parentElement.style.display = isDaily ? 'inline-flex' : 'none';
 }
 
 // 行 HTML 构造（fixedTarget 用于通讯模式：目标列固定，只填源字段/固定值）
@@ -520,7 +538,27 @@ async function openAttrEditModal(typeName) {
     const nodesRaw = _aeJson(defRow.extra_json_nodes, []);
     // 记下每行的**原始** entity_id：`_aeSyncEntityInputs()` 会把 `entity_id` 覆盖成
     // 输入框里的新值，若直接拿它和输入框比较，永远相等 → 更换实体永远不会被识别。
-    (ecs.rows || []).forEach(r => { r._origId = r.entity_id || ''; });
+    (ecs.rows || []).forEach(r => {
+      // detail 接口返回的是 entity_configs.id（不是通用浏览接口的 _rowid）；
+      // 缺少 _rowid 会导致差异比较把所有已有实体误判为「待新增」，停用/更换实体失效。
+      if (r._rowid === undefined || r._rowid === null) r._rowid = r.id;
+      r._origId = r.entity_id || '';
+      // collect_weekdays 后端存 0=周一..6=周日；界面统一用 1=周一..7=周日
+      r._weekdaysInput = _aeWeekdaysToInput(r.collect_weekdays || '');
+      // 原始值快照：saveAttrEdit 开头会先 _aeSyncEntityInputs() 把 ctx.entities 改成输入值，
+      // 必须拿快照比较才知道真正改了哪些字段
+      r._orig = {
+        entity_id: r.entity_id || '', room: r.room || '',
+        collect_mode: r.collect_mode || 'poll',
+        collect_interval: r.collect_interval,
+        collect_time: r.collect_time || '',
+        collect_weekdays: r.collect_weekdays || '',
+        collect_on_start: r.collect_on_start || 0,
+        array_path: r.array_path || '', key_field: r.key_field || '',
+        compare_limit: r.compare_limit, decimal_places: r.decimal_places,
+        autofill: r.autofill,
+      };
+    });
     attrEditCtx = {
       typeName: typeName,
       defRow: defRow,
@@ -544,6 +582,16 @@ async function openAttrEditModal(typeName) {
   } catch(e) {
     body.innerHTML = '<div class="empty">加载失败: ' + escHtml(e && e.message ? e.message : e) + '</div>';
   }
+}
+
+// collect_weekdays 后端内部口径 0=周一..6=周日；界面统一用 1=周一..7=周日
+function _aeWeekdaysToInput(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  const parts = s.split(/[,，;；\s]+/).filter(Boolean);
+  if (!parts.length) return '';
+  if (!parts.every(x => /^[0-6]$/.test(x))) return s;
+  return parts.map(x => String(parseInt(x, 10) + 1)).join(',');
 }
 
 function _aeRender() {
@@ -626,8 +674,10 @@ function _aeRender() {
   h += '</div>';
   {
     h += '<table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr>';
-    h += '<th style="' + th + '">实体</th><th style="' + th + ';width:110px">房间</th>'
-      + '<th style="' + th + ';width:140px">采集方式</th><th style="' + th + ';width:90px">间隔(分钟)</th>'
+    h += '<th style="' + th + '">实体</th><th style="' + th + ';width:100px">房间</th>'
+      + '<th style="' + th + ';width:150px">采集方式</th>'
+      + '<th style="' + th + ';width:185px">间隔(分钟) / 时间</th>'
+      + '<th style="' + th + ';width:185px">周几 / 补采</th>'
       + '<th style="' + th + ';width:200px">采集节点（数组路径）</th>'
       + '<th style="' + th + ';width:150px">唯一键字段</th>'
       + '<th style="' + th + ';width:110px">对比最近条数</th>'
@@ -637,7 +687,7 @@ function _aeRender() {
       + '<th style="' + th + ';width:76px">操作</th>';
     h += '</tr></thead><tbody id="attrEditEntityBody">';
     if (!entList.length) {
-      h += '<tr><td colspan="11" class="hint" style="padding:8px">该类型下暂无实体，'
+      h += '<tr><td colspan="12" class="hint" style="padding:8px">该类型下暂无实体，'
         + '点上方「➕ 添加实体」新增。</td></tr>';
     }
     entList.forEach((e, i) => {
@@ -646,10 +696,26 @@ function _aeRender() {
         + (e._disabled ? ' style="opacity:.45"' : '') + '>';
       h += '<td style="' + cell + '"><input data-role="entity_id" value="' + escAttr(e.entity_id || '') + '" placeholder="sensor.xxx" style="' + S + ';font-family:monospace"></td>';
       h += '<td style="' + cell + '"><input data-role="room" value="' + escAttr(e.room || '') + '" style="' + S + '"></td>';
-      h += '<td style="' + cell + '"><select data-role="collect_mode" style="' + S + '">' +
+      h += '<td style="' + cell + '"><select data-role="collect_mode" style="' + S + '" onchange="aeSyncRowCollectMode(this)">' +
         '<option value="event"' + (cm === 'event' ? ' selected' : '') + '>event（状态变化）</option>' +
-        '<option value="poll"' + (cm === 'poll' ? ' selected' : '') + '>poll（定时轮询）</option></select></td>';
-      h += '<td style="' + cell + '"><input data-role="interval" type="number" min="1" max="1440" value="' + escAttr(num(e.collect_interval, 30)) + '" style="' + S + '"></td>';
+        '<option value="poll"' + (cm === 'poll' ? ' selected' : '') + '>poll（定时轮询）</option>' +
+        '<option value="daily"' + (cm === 'daily' ? ' selected' : '') + '>daily（每日指定时间）</option></select></td>';
+      const isDailyRow = (cm === 'daily');
+      h += '<td style="' + cell + '">'
+        + '<input data-role="interval" type="number" min="1" max="1440" value="' + escAttr(num(e.collect_interval, 30)) + '"'
+        + ' style="' + S + (isDailyRow ? ';display:none' : '') + '">'
+        + '<input data-role="collect_time" type="text" placeholder="06:00,18:00" value="' + escAttr(e.collect_time || '') + '"'
+        + ' title="每日采集时间 HH:MM，多个用逗号分隔（最多 12 个）" style="' + S + (isDailyRow ? '' : ';display:none') + '">'
+        + '</td>';
+      h += '<td style="' + cell + '">'
+        + '<input data-role="collect_weekdays" type="text" list="aeWeekdayList" placeholder="每天/工作日/1,3,5"'
+        + ' value="' + escAttr(e._weekdaysInput !== undefined ? e._weekdaysInput : _aeWeekdaysToInput(e.collect_weekdays || '')) + '"'
+        + ' title="可选：留空=每天；工作日 / 周末 / 1,3,5（1=周一..7=周日）"'
+        + ' style="' + S + (isDailyRow ? '' : ';display:none') + '">'
+        + '<label style="display:' + (isDailyRow ? 'inline-flex' : 'none') + ';align-items:center;gap:3px;font-size:11px;margin-left:4px;white-space:nowrap"'
+        + ' title="HA 重启或错过时间点后，若今天已过的时间点尚未采集，立即补采一次">'
+        + '<input type="checkbox" data-role="collect_on_start"' + (Number(e.collect_on_start) ? ' checked' : '') + '>补采</label>'
+        + '</td>';
       // 采集节点（实体级 array_path）：选项来自该实体自己的属性树里的数组节点
       const nodeList = (ctx.entityNodes && ctx.entityNodes[e.entity_id]) || [];
       const curNode = String(e.array_path || '');
@@ -723,7 +789,7 @@ function _aeRender() {
       h += '</tr>';
     });
     h += '</tbody></table>';
-    h += '<div class="hint">poll 模式按间隔定时采集，event 模式在实体状态变化时采集。'
+    h += '<div class="hint">poll 模式按间隔定时采集，event 模式在实体状态变化时采集，daily 模式在每日指定时间采集（支持多个时间点 / 周几限制 / 启动补采）。'
       + '<br><b>内置预设</b>：实体 ID 末段以 <code>_calls</code> / <code>_sms</code> / '
       + '<code>_traffic</code> 结尾时，会自动套用对应的数组节点与字段映射'
       + '（如 <code>*_traffic</code> → 节点「上网会话清单」，'
@@ -772,6 +838,9 @@ function _aeRender() {
 
   h += '<datalist id="attrEditFieldList"></datalist>';
   h += '<datalist id="attrEditNodeList"></datalist>';
+  h += '<datalist id="aeWeekdayList"><option value="每天"></option><option value="工作日"></option>'
+    + '<option value="周末"></option><option value="1,3,5"></option>'
+    + '<option value="周一,周三,周五"></option></datalist>';
 
   body.innerHTML = h;
 
@@ -871,6 +940,12 @@ async function saveAttrEdit() {
   //    取值优先级为「实体级 → 内置预设（按实体 ID 后缀）→ 类型级」，
   //    三者都取不到才算错（不能只看实体级，否则预设/类型级兜底时会被误报）。
   _aeSyncEntityInputs();
+  (ctx.entities || []).forEach(e => {
+    if (!e.entity_id || e._disabled) return;
+    if ((e.collect_mode || 'poll') === 'daily' && !String(e.collect_time || '').trim()) {
+      errs.push('实体「' + e.entity_id + '」为 daily 模式但未填写采集时间（HH:MM，多个用逗号分隔）');
+    }
+  });
   const defArrPath = String((ctx.defRow && ctx.defRow.array_path) || '').trim();
   const defKeyField = String((ctx.defRow && ctx.defRow.key_field) || '').trim();
   if (isListLike) {
@@ -896,7 +971,7 @@ async function saveAttrEdit() {
   wanted.forEach(w => {
     const col = _aeNormCol(w.raw);
     if (!_aeValidCol(col)) {
-      errs.push('目标列名「' + w.raw + '」含非法字符：仅支持英文字母/数字/下划线且不以数字开头（无法自动补列），请改用英文列名');
+      errs.push('目标列名「' + w.raw + '」含非法字符：支持中文/英文字母/数字/下划线，且不能以数字开头（无法自动补列）');
       return;
     }
     if (ctx.existingCols.indexOf(col) < 0 && !addCols.some(x => x.col === col)) addCols.push({ col: col, type: w.type });
@@ -943,6 +1018,11 @@ async function saveAttrEdit() {
     const idx = parseInt(tr.getAttribute('data-idx'));
     const orig = ctx.entities[idx];
     if (!orig) return;
+    // 已点「删除」的已有实体：保存时只做停用（enabled=0），不再当作新增/更新
+    if (orig._disabled && !orig._isNew) {
+      entDisables.push({ rowId: orig._rowid, entityId: orig._origId || orig.entity_id || '' });
+      return;
+    }
     const newId = val(tr.querySelector('input[data-role="entity_id"]')).trim();
     if (!newId) { entError = '第 ' + (idx + 1) + ' 行的实体 ID 不能为空'; return; }
     if (seenIds.has(newId)) { entError = '实体 ID 重复：' + newId; return; }
@@ -950,6 +1030,10 @@ async function saveAttrEdit() {
     const room = val(tr.querySelector('input[data-role="room"]')).trim();
     const cm = val(tr.querySelector('select[data-role="collect_mode"]')) || 'poll';
     const interval = parseInt(val(tr.querySelector('input[data-role="interval"]'))) || 30;
+    const timeEnt = val(tr.querySelector('input[data-role="collect_time"]')).trim();
+    const wdEnt = val(tr.querySelector('input[data-role="collect_weekdays"]')).trim();
+    const cosEl = tr.querySelector('input[data-role="collect_on_start"]');
+    const cosEnt = cosEl ? (cosEl.checked ? 1 : 0) : 0;
     const arrPathEnt = val(tr.querySelector('select[data-role="array_path"]')).trim();
     const kfEnt = val(tr.querySelector('input[data-role="key_field"]')).trim();
     const clEnt = parseInt(val(tr.querySelector('input[data-role="compare_limit"]')) || '0', 10) || 0;
@@ -959,46 +1043,54 @@ async function saveAttrEdit() {
     const afEl = tr.querySelector('input[data-role="autofill"]');
     const afEnt = afEl ? (afEl.checked ? 1 : 0) : 1;
 
-    // 新增行：没有 _rowid，走 upsert 新建 entity_configs 行
-    if (orig._isNew || !orig._rowid) {
+    // 新增行：没有 _rowid（已有实体 detail 接口返回 id，已映射为 _rowid）
+    if (orig._isNew || orig._rowid === undefined || orig._rowid === null || orig._rowid === '') {
       entAdds.push({ entityId: newId, room: room, collectMode: cm, interval: interval,
+                     collectTime: timeEnt, collectWeekdays: wdEnt, collectOnStart: cosEnt,
                      arrayPath: arrPathEnt, keyField: kfEnt,
                      compareLimit: clEnt, decimalPlaces: dpEnt, autofill: afEnt });
       return;
     }
+    // 原始快照：saveAttrEdit 开头 _aeSyncEntityInputs 已把 ctx.entities 改成输入值，
+    // 直接拿 orig 比较永远相等 → 必须用打开弹窗时保存的 _orig 快照
+    const o = orig._orig || orig;
     // 用 _origId 比较（entity_id 已被 _aeSyncEntityInputs 同步成新值，不能用）
-    const oldId = (orig._origId !== undefined) ? orig._origId : (orig.entity_id || '');
+    const oldId = (orig._origId !== undefined) ? orig._origId : (o.entity_id || '');
     if (oldId !== newId) {
       entRenames.push({ rowId: orig._rowid, oldId: oldId, newId: newId });
     }
-    if ((orig.room || '') !== room) entUpdates.push({ rowId: orig._rowid, column: 'room', value: room, ent: orig.entity_id });
-    if ((orig.collect_mode || 'poll') !== cm) entUpdates.push({ rowId: orig._rowid, column: 'collect_mode', value: cm, ent: orig.entity_id });
+    if ((o.room || '') !== room) entUpdates.push({ rowId: orig._rowid, column: 'room', value: room, ent: orig.entity_id });
+    if ((o.collect_mode || 'poll') !== cm) entUpdates.push({ rowId: orig._rowid, column: 'collect_mode', value: cm, ent: orig.entity_id });
+    if (String(o.collect_time || '') !== timeEnt) entUpdates.push({ rowId: orig._rowid, column: 'collect_time', value: timeEnt, ent: orig.entity_id });
+    // 周几：界面用 1~7（1=周一），后端存 0~6；按界面口径比较，改动时提交界面值由后端规范化
+    if (_aeWeekdaysToInput(o.collect_weekdays || '') !== wdEnt) {
+      entUpdates.push({ rowId: orig._rowid, column: 'collect_weekdays', value: wdEnt, ent: orig.entity_id });
+    }
+    if (Number(o.collect_on_start || 0) !== cosEnt) entUpdates.push({ rowId: orig._rowid, column: 'collect_on_start', value: cosEnt, ent: orig.entity_id });
     // 采集节点等实体级参数：空串 / 哨兵值 = 清除，回退类型级
-    if (String(orig.array_path || '') !== arrPathEnt) {
+    if (String(o.array_path || '') !== arrPathEnt) {
       entUpdates.push({ rowId: orig._rowid, column: 'array_path', value: arrPathEnt, ent: orig.entity_id });
     }
-    if (String(orig.key_field || '') !== kfEnt) {
+    if (String(o.key_field || '') !== kfEnt) {
       entUpdates.push({ rowId: orig._rowid, column: 'key_field', value: kfEnt, ent: orig.entity_id });
     }
-    if (Number(orig.compare_limit || 0) !== clEnt) {
+    if (Number(o.compare_limit || 0) !== clEnt) {
       entUpdates.push({ rowId: orig._rowid, column: 'compare_limit', value: clEnt, ent: orig.entity_id });
     }
-    const dpOrig = (orig.decimal_places === null || orig.decimal_places === undefined)
-      ? -2 : Number(orig.decimal_places);
+    const dpOrig = (o.decimal_places === null || o.decimal_places === undefined)
+      ? -2 : Number(o.decimal_places);
     if (dpOrig !== dpEnt) {
       entUpdates.push({ rowId: orig._rowid, column: 'decimal_places', value: dpEnt, ent: orig.entity_id });
     }
-    if (Number(orig.collect_interval === null || orig.collect_interval === undefined ? 30 : orig.collect_interval) !== interval) {
+    if (Number(o.collect_interval === null || o.collect_interval === undefined ? 30 : o.collect_interval) !== interval) {
       entUpdates.push({ rowId: orig._rowid, column: 'collect_interval', value: interval, ent: orig.entity_id });
     }
     // 自动回填开关（列缺失 / 未读过时按「开」处理）
-    const afOrig = (orig.autofill === null || orig.autofill === undefined)
-      ? 1 : Number(orig.autofill);
+    const afOrig = (o.autofill === null || o.autofill === undefined)
+      ? 1 : Number(o.autofill);
     if (afOrig !== afEnt) {
       entUpdates.push({ rowId: orig._rowid, column: 'autofill', value: afEnt, ent: orig.entity_id });
     }
-    // 停用（软删 enabled，保存后生效；点「↩ 恢复」可取消）
-    if (orig._disabled) entDisables.push({ rowId: orig._rowid, entityId: orig.entity_id });
   });
   if (entError) { showToast(entError, false); return; }
 
@@ -1059,9 +1151,25 @@ async function saveAttrEdit() {
       if (!json.success) throw new Error('补列 ' + c.col + ' 失败: ' + (json.error || '未知错误'));
       done.push('新增列 ' + c.col);
     }
-    for (const u of defUpdates) {
-      await _aeCellUpdate('attr_type_defs', def._rowid, u[0], u[1]);
-      done.push('更新 ' + u[0]);
+    if (defUpdates.length) {
+      const defPatch = {};
+      for (const u of defUpdates) {
+        let v = u[1];
+        if (typeof v === 'string' && v) {
+          try { v = JSON.parse(v); } catch (e) { /* 保留原值 */ }
+        }
+        defPatch[u[0]] = v;
+      }
+      const resp = await fetch(ATTR_ENTITY_MAPPING_API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'update_type', type_name: ctx.typeName, updates: defPatch,
+        }),
+      });
+      const json = await resp.json();
+      if (!json.success) throw new Error('更新类型定义失败: ' + (json.error || '未知错误'));
+      done.push('更新类型定义 ' + Object.keys(defPatch).join('/'));
     }
     // 新增实体：走 /api/ha_data_store/config 的 upsert（新建 entity_configs 行）
     for (const a of entAdds) {
@@ -1076,6 +1184,9 @@ async function saveAttrEdit() {
             enabled: 1,
             collect_mode: a.collectMode,
             collect_interval: a.interval,
+            collect_time: a.collectTime || '',
+            collect_weekdays: a.collectWeekdays || '',
+            collect_on_start: a.collectOnStart ? 1 : 0,
             room: a.room,
           }),
         });
@@ -1108,11 +1219,8 @@ async function saveAttrEdit() {
           + '（该实体可能已在本类型下存在配置）');
       }
     }
-    // 停用实体：软删（enabled=0），历史数据保留
-    for (const d of entDisables) {
-      await _aeCellUpdate('entity_configs', d.rowId, 'enabled', 0);
-      done.push('停用实体 ' + d.entityId);
-    }
+    // 停用实体（enabled=0）与其它实体级参数更新在下方合并为 attr_entity_mapping 请求
+    // （entity_configs 属内部表，通用 /db_viewer/update 不开放修改）
     // 更换实体：走专用接口，错误原因直接来自后端
     for (const r of entRenames) {
       const resp = await fetch(ATTR_ENTITY_MAPPING_API, {
@@ -1130,18 +1238,34 @@ async function saveAttrEdit() {
       }
       done.push('更换实体 ' + r.oldId + ' → ' + r.newId);
     }
+    const _rowToEnt = {};
+    (ctx.entities || []).forEach(en => { if (en._rowid) _rowToEnt[en._rowid] = en.entity_id; });
+    const entPatchById = {};
     for (const u of entUpdates) {
-      try {
-        await _aeCellUpdate('entity_configs', u.rowId, u.column, u.value);
-      } catch (err) {
-        if (u.column === 'entity_id') {
-          throw new Error('更换实体「' + u.ent + '」→「' + u.value + '」失败：'
-            + (err && err.message ? err.message : err)
-            + '（该实体可能已存在同类型配置，请先删除它的旧配置）');
-        }
-        throw err;
+      const eid = _rowToEnt[u.rowId] || u.ent;
+      if (!eid) continue;
+      if (!entPatchById[eid]) entPatchById[eid] = {};
+      entPatchById[eid][u.column] = u.value;
+    }
+    for (const d of entDisables) {
+      const eid = _rowToEnt[d.rowId] || d.entityId;
+      if (!eid) continue;
+      if (!entPatchById[eid]) entPatchById[eid] = {};
+      entPatchById[eid].enabled = 0;
+      done.push('停用实体 ' + eid);
+    }
+    for (const eid of Object.keys(entPatchById)) {
+      const patch = entPatchById[eid];
+      const resp = await fetch(ATTR_ENTITY_MAPPING_API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.assign({ entity_id: eid, attr_type: ctx.typeName }, patch)),
+      });
+      const json = await resp.json();
+      if (!json.success) {
+        throw new Error('更新实体「' + eid + '」失败：' + (json.error || '未知错误'));
       }
-      done.push('实体 ' + u.ent + '.' + u.column);
+      done.push('实体 ' + eid + ' 更新 ' + Object.keys(patch).join('/'));
     }
     setStatus('');
     showToast('修改已保存（' + done.length + ' 项），下一轮采集生效', true);
@@ -1229,6 +1353,9 @@ function _aeSyncEntityInputs() {
     const roomEl = tr.querySelector('input[data-role="room"]');
     const modeEl = tr.querySelector('select[data-role="collect_mode"]');
     const intEl = tr.querySelector('input[data-role="interval"]');
+    const ctEl = tr.querySelector('input[data-role="collect_time"]');
+    const cwEl = tr.querySelector('input[data-role="collect_weekdays"]');
+    const cosEl = tr.querySelector('input[data-role="collect_on_start"]');
     const apEl = tr.querySelector('select[data-role="array_path"]');
     const kfEl = tr.querySelector('input[data-role="key_field"]');
     const clEl = tr.querySelector('input[data-role="compare_limit"]');
@@ -1239,6 +1366,9 @@ function _aeSyncEntityInputs() {
     if (roomEl) e.room = (roomEl.value || '').trim();
     if (modeEl) e.collect_mode = modeEl.value;
     if (intEl) e.collect_interval = parseInt(intEl.value || '30', 10) || 30;
+    if (ctEl) e.collect_time = (ctEl.value || '').trim();
+    if (cwEl) e._weekdaysInput = (cwEl.value || '').trim();
+    if (cosEl) e.collect_on_start = cosEl.checked ? 1 : 0;
     if (apEl) e.array_path = apEl.value || '';
     if (kfEl) e.key_field = (kfEl.value || '').trim();
     if (clEl) e.compare_limit = parseInt(clEl.value || '0', 10) || 0;
@@ -1257,12 +1387,18 @@ function aeAddEntityRow(entityId) {
   _aeSyncEntityInputs();
   if (!Array.isArray(ctx.entities)) ctx.entities = [];
   const last = ctx.entities[ctx.entities.length - 1] || {};
+  const lastWd = (last._weekdaysInput !== undefined)
+    ? last._weekdaysInput : _aeWeekdaysToInput(last.collect_weekdays || '');
   ctx.entities.push({
     _isNew: true,
     entity_id: entityId || '',
     room: last.room || '',
     collect_mode: last.collect_mode || 'poll',
     collect_interval: last.collect_interval || 30,
+    collect_time: last.collect_time || '',
+    collect_weekdays: last.collect_weekdays || '',
+    _weekdaysInput: lastWd,
+    collect_on_start: last.collect_on_start || 0,
     autofill: 1,
     field_mapping: '',
   });
@@ -1292,10 +1428,17 @@ async function aeBatchAddEntities() {
     if (exists.has(id)) { skipped++; return; }
     exists.add(id);
     const last = ctx.entities[ctx.entities.length - 1] || {};
+    const lastWd = (last._weekdaysInput !== undefined)
+      ? last._weekdaysInput : _aeWeekdaysToInput(last.collect_weekdays || '');
     ctx.entities.push({
       _isNew: true, entity_id: id, room: last.room || '',
       collect_mode: last.collect_mode || 'poll',
-      collect_interval: last.collect_interval || 30, autofill: 1, field_mapping: '',
+      collect_interval: last.collect_interval || 30,
+      collect_time: last.collect_time || '',
+      collect_weekdays: last.collect_weekdays || '',
+      _weekdaysInput: lastWd,
+      collect_on_start: last.collect_on_start || 0,
+      autofill: 1, field_mapping: '',
     });
     added++;
   });
@@ -1592,6 +1735,7 @@ async function loadEntityState() {
     const defaultRadio = document.querySelector('input[name="attrMode"][value="' + defaultMode + '"]');
     if (defaultRadio) defaultRadio.checked = true;
     onAttrModeChange();
+    if (typeof syncAttrCollectModeUi === 'function') syncAttrCollectModeUi();
   } catch(e) {
     document.getElementById('attrEntityMeta').textContent = '请求失败: ' + e;
   }
@@ -2105,10 +2249,25 @@ async function _applyPersonKeyToEntity(entityId, typeName, personSrc, arrayPath,
   }
 }
 
+// 新建表单：采集模式切换时显示/隐藏「每日指定时间」参数行
+function syncAttrCollectModeUi() {
+  const modeEl = document.getElementById('attrCollectMode');
+  const row = document.getElementById('attrDailyRow');
+  const intWrap = document.getElementById('attrIntervalWrap');
+  const isDaily = !!(modeEl && modeEl.value === 'daily');
+  if (row) row.style.display = isDaily ? '' : 'none';
+  if (intWrap) intWrap.style.display = isDaily ? 'none' : '';
+}
+
 // ---------- 取消新建配置：清空并回到步骤 1 ----------
 function cancelAttrConfig() {
   attrEntityState = null;
   attrCurrentMode = '';
+  // 若新建表单正以弹窗打开，点「取消」一并关闭弹窗
+  const _formEl = document.getElementById('attrCreateForm');
+  if (_formEl && typeof HdsModal !== 'undefined' && HdsModal && HdsModal.hasNode(_formEl)) {
+    HdsModal.close();
+  }
   const ids = [
     'attrTreeStep', 'attrModeStep', 'attrListConfig', 'attrFieldsConfig',
     'attrExtraFieldsStep', 'attrJsonNodesStep', 'attrSaveStep',
@@ -2129,6 +2288,11 @@ function cancelAttrConfig() {
   setVal('attrCompareLimit', '30');
   setVal('attrDecimalPlaces', '2');
   setVal('attrFieldsDecimalPlaces', '2');
+  setVal('attrCollectTime', '06:00');
+  setVal('attrCollectWeekdays', '');
+  const _cosEl = document.getElementById('attrCollectOnStart');
+  if (_cosEl) _cosEl.checked = false;
+  if (typeof syncAttrCollectModeUi === 'function') syncAttrCollectModeUi();
   const tree = document.getElementById('attrTreeContent');
   if (tree) tree.innerHTML = '';
   const meta = document.getElementById('attrEntityMeta');
@@ -2148,6 +2312,10 @@ async function saveAttrConfig() {
   const room = document.getElementById('attrRoom').value.trim();
   const collectMode = document.getElementById('attrCollectMode').value;
   const interval = parseInt(document.getElementById('attrInterval').value) || 30;
+  const collectTime = (document.getElementById('attrCollectTime').value || '').trim();
+  const collectWeekdays = (document.getElementById('attrCollectWeekdays').value || '').trim();
+  const collectOnStartEl = document.getElementById('attrCollectOnStart');
+  const collectOnStart = collectOnStartEl && collectOnStartEl.checked ? 1 : 0;
   const compareLimit = parseInt(document.getElementById('attrCompareLimit').value) || 30;
   const decimalPlacesEl = document.getElementById(mode === 'fields' ? 'attrFieldsDecimalPlaces' : 'attrDecimalPlaces');
   const decimalPlaces = decimalPlacesEl ? parseInt(decimalPlacesEl.value) : 2;
@@ -2158,6 +2326,9 @@ async function saveAttrConfig() {
   if (!typeName) { showToast('请输入类型名', false); return; }
   if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(typeName)) { showToast('类型名只能包含英文、数字和下划线，且不能以数字开头', false); return; }
   if (!mode) { showToast('请选择采集模式', false); return; }
+  if (collectMode === 'daily' && !collectTime) {
+    showToast('请填写每日采集时间（HH:MM，多个用逗号分隔）', false); return;
+  }
 
   const isCommMode = (mode === 'comm');
 
@@ -2251,6 +2422,9 @@ async function saveAttrConfig() {
     decimal_places: decimalPlaces,
     collect_interval: interval,
     collect_mode: collectMode,
+    collect_time: collectTime,
+    collect_weekdays: collectWeekdays,
+    collect_on_start: collectOnStart,
     room: room,
   };
 
@@ -2283,6 +2457,11 @@ async function saveAttrConfig() {
       document.getElementById('attrJsonNodesStep').style.display = 'none';
       document.getElementById('attrSaveStep').style.display = 'none';
       document.getElementById('attrEntityMeta').textContent = '';
+      // 保存成功后关闭新建弹窗
+      const _formEl = document.getElementById('attrCreateForm');
+      if (_formEl && typeof HdsModal !== 'undefined' && HdsModal && HdsModal.hasNode(_formEl)) {
+        HdsModal.close();
+      }
     } else {
       showToast('保存失败: ' + json.error, false);
     }
@@ -2393,6 +2572,77 @@ async function delExportConfig(entityId) {
 //  文件源
 // ==============================
 const FILE_SRC_API = '/api/ha_data_store/file_source';
+let _fileSrcEditingId = 0;
+
+function _fileSrcSetMode(isEdit) {
+  const title = document.getElementById('fileSrcFormTitle');
+  if (title) title.textContent = isEdit ? '✏️ 编辑文件源' : '➕ 添加文件源';
+  const submit = document.getElementById('fsSubmitBtn');
+  if (submit) submit.textContent = isEdit ? '💾 保存修改' : '添加文件源';
+  const cancel = document.getElementById('fsCancelEditBtn');
+  if (cancel) cancel.style.display = isEdit ? '' : 'none';
+}
+
+function onFsStatePresetChange() {
+  const sel = document.getElementById('fsStatePreset');
+  const inp = document.getElementById('fsStateField');
+  if (sel && inp && sel.value) inp.value = sel.value;
+}
+
+function resetFileSourceForm() {
+  _fileSrcEditingId = 0;
+  const setV = function (id, v) { const el = document.getElementById(id); if (el) el.value = v; };
+  setV('fsId', '');
+  setV('fsName', '');
+  setV('fsIcon', '');
+  setV('fsFilePath', '');
+  setV('fsStateField', '');
+  setV('fsStatePreset', '');
+  setV('fsPrefix', '');
+  setV('fsUnit', '');
+  setV('fsInterval', '10');
+  _fileSrcSetMode(false);
+}
+
+function toggleFileSourceForm(force) {
+  const sec = document.getElementById('fileSrcCreateSection');
+  if (!sec) return;
+  const willShow = (force === undefined) ? !HdsModal.hasNode(sec) : !!force;
+  if (willShow) {
+    if (force === undefined || !_fileSrcEditingId) resetFileSourceForm();
+  }
+  toggleCreateSection('fileSrcCreateSection', 'fileSrcCreateToggle',
+    '➕ 添加文件源', '✕ 收起添加', 'fsName', force);
+}
+
+function editFileSource(id) {
+  const items = window.__fileSourcesCache || [];
+  const item = items.find(function (x) { return Number(x.id) === Number(id); });
+  if (!item) { showToast('未找到文件源配置，请先刷新列表', false); return; }
+  resetFileSourceForm();
+  _fileSrcEditingId = Number(id);
+  const setV = function (fid, v) { const el = document.getElementById(fid); if (el) el.value = (v == null ? '' : v); };
+  setV('fsId', String(item.id));
+  setV('fsName', item.name || '');
+  setV('fsIcon', item.icon || '');
+  setV('fsFilePath', item.file_path || '');
+  const sf = item.state_field || '';
+  setV('fsStateField', sf);
+  const fpreset = document.getElementById('fsStatePreset');
+  if (fpreset) fpreset.value = (sf === '$count' || sf === '$json') ? sf : '';
+  setV('fsPrefix', item.entity_prefix || '');
+  setV('fsUnit', item.unit || '');
+  setV('fsInterval', item.poll_interval || 10);
+  _fileSrcSetMode(true);
+  if (!HdsModal.hasNode(document.getElementById('fileSrcCreateSection'))) {
+    toggleFileSourceForm(true);
+  }
+}
+
+function cancelFileSourceEdit() {
+  resetFileSourceForm();
+  hdsCloseModalFor('fileSrcCreateSection');
+}
 
 async function loadFileSources() {
   const div = document.getElementById('fileSrcList');
@@ -2401,15 +2651,27 @@ async function loadFileSources() {
     const json = await resp.json();
     if (!json.success) { div.innerHTML = '<div class="empty">加载失败</div>'; return; }
     const items = json.data || [];
+    window.__fileSourcesCache = items;
     setSubTabBadge('filesrc', items.length);
     var hintEl = document.getElementById('fileSrcListHint'); if (hintEl) hintEl.textContent = '共 ' + items.length + ' 条';
     if (items.length === 0) { div.innerHTML = '<div class="empty">暂无文件源配置</div>'; return; }
-    let html = '<div class="table-wrap"><table class="auto-fit"><thead><tr><th>名称</th><th>路径</th><th>状态字段</th><th>前缀</th><th>间隔(s)</th><th>上次更新</th><th style="width:70px">操作</th></tr></thead><tbody>';
+    const eids = items.map(e => e.entity_id).filter(Boolean);
+    const stateMap = await fetchBatchStates(eids);
+    let html = '<div class="table-wrap"><table class="auto-fit"><thead><tr><th>名称</th><th>路径</th><th>实体ID</th><th>状态字段</th><th>状态值</th><th>间隔(s)</th><th>上次更新</th><th style="width:130px">操作</th></tr></thead><tbody>';
     items.forEach(e => {
-      html += '<tr><td><strong>' + escHtml(e.name || '-') + '</strong></td><td>' + escHtml(e.file_path) + '</td><td>' + escHtml(e.state_field || '-') + '</td>';
-      html += '<td>' + escHtml(e.entity_prefix) + '</td><td>' + (e.poll_interval || 10) + '</td>';
+      const st = stateMap[e.entity_id] || {};
+      const stVal = (st.state !== undefined && st.state !== null && st.state !== '') ? String(st.state) : '';
+
+      html += '<tr><td><strong>' + escHtml(e.name || '-') + '</strong></td><td>' + escHtml(e.file_path) + '</td>';
+      html += '<td style="font-size:12px;white-space:normal;word-break:break-all"><code>' + escHtml(e.entity_id || '-') + '</code></td>';
+      html += '<td>' + escHtml(e.state_field || '-') + '</td>';
+      html += '<td style="font-size:12px;max-width:240px;white-space:normal;word-break:break-all" title="' + escAttr(stVal) + '">'
+        + (stVal ? escHtml(stVal) : '<span class="hint" style="margin:0">' + (st.status === 'offline' ? '离线' : '暂无') + '</span>')
+        + '</td>';
+      html += '<td>' + (e.poll_interval || 10) + '</td>';
       html += '<td style="font-size:12px;color:var(--text2)">' + fmtTime(e.updated_at) + '</td>';
-      html += '<td><button class="btn-del" style="font-size:11px;padding:2px 7px" onclick="delFileSource(' + e.id + ')">🗑 删除</button></td></tr>';
+      html += '<td style="white-space:nowrap"><button class="btn-accent" style="font-size:11px;padding:2px 7px;margin-right:4px" onclick="editFileSource(' + e.id + ')">✏️ 编辑</button>'
+        + '<button class="btn-del" style="font-size:11px;padding:2px 7px" onclick="delFileSource(' + e.id + ')">🗑 删除</button></td></tr>';
     });
     html += '</tbody></table></div>';
     div.innerHTML = html;
@@ -2418,20 +2680,31 @@ async function loadFileSources() {
 
 async function addFileSource() {
   const name = document.getElementById('fsName').value.trim();
+  const icon = (document.getElementById('fsIcon').value || '').trim();
+  const unit = (document.getElementById('fsUnit').value || '').trim();
   const filePath = document.getElementById('fsFilePath').value.trim();
   const stateField = document.getElementById('fsStateField').value.trim();
   const prefix = document.getElementById('fsPrefix').value.trim();
   const interval = parseInt(document.getElementById('fsInterval').value) || 10;
   if (!filePath) { showToast('请输入文件路径', false); return; }
+  const payload = {
+    name, icon, unit, file_path: filePath, state_field: stateField,
+    entity_id: prefix, poll_interval: interval,
+  };
+  if (_fileSrcEditingId) payload.id = _fileSrcEditingId;
   try {
     const resp = await fetch(FILE_SRC_API, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, file_path: filePath, state_field: stateField, entity_prefix: prefix, poll_interval: interval }),
+      body: JSON.stringify(payload),
     });
     const json = await resp.json();
     showToast(json.success ? json.message : ('失败: ' + json.error), json.success);
-    if (json.success) { document.getElementById('fsFilePath').value = ''; loadFileSources(); hdsCloseModalFor('fileSrcCreateSection'); }
+    if (json.success) {
+      resetFileSourceForm();
+      loadFileSources();
+      hdsCloseModalFor('fileSrcCreateSection');
+    }
   } catch(e) { showToast('请求失败', false); }
 }
 
@@ -2451,6 +2724,9 @@ async function previewFsJson() {
     mask.innerHTML = '<div class="hds-pw-dialog hds-json-dialog" role="dialog" aria-modal="true">'
       + '<h4>👁 JSON 预览 · ' + escHtml(p.path || path) + '</h4>'
       + (p.note ? '<div class="hds-dir-tip">' + escHtml(p.note) + '</div>' : '')
+      + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">'
+      + '<button type="button" class="btn-accent" data-act="pick" data-path="$count">📊 数据条数（$count）</button>'
+      + '<button type="button" class="btn-accent" data-act="pick" data-path="$json">🧾 完整 JSON（$json）</button></div>'
       + '<div class="hds-json-fields">'
       + (fields.length ? fields.map(function (f) {
           return '<div class="hds-json-field">'
@@ -2473,6 +2749,8 @@ async function previewFsJson() {
         const sf = document.getElementById('fsStateField');
         const fp = btn.getAttribute('data-path') || '';
         if (sf) sf.value = fp;
+        const psel = document.getElementById('fsStatePreset');
+        if (psel) psel.value = (fp === '$count' || fp === '$json') ? fp : '';
         showToast('已填入状态字段：' + fp, true);
         close();
       }
@@ -2492,6 +2770,203 @@ async function delFileSource(id) {
 //  API 源
 // ==============================
 const API_SRC_API = '/api/ha_data_store/api_source';
+let _apiSrcEditingId = 0;
+
+function _apiSrcSetMode(isEdit) {
+  const title = document.getElementById('apiSrcFormTitle');
+  if (title) title.textContent = isEdit ? '✏️ 编辑 API 源' : '➕ 添加 API 源';
+  const submit = document.getElementById('asSubmitBtn');
+  if (submit) submit.textContent = isEdit ? '💾 保存修改' : '添加 API 源';
+  const cancel = document.getElementById('asCancelEditBtn');
+  if (cancel) cancel.style.display = isEdit ? '' : 'none';
+}
+
+function onApiBodyTypeChange() {
+  const el = document.getElementById('asBodyType');
+  const t = el ? el.value : 'json';
+  const body = document.getElementById('asBody');
+  const hint = document.getElementById('asBodyHint');
+  if (body) {
+    body.placeholder = t === 'json' ? '{"user": "me"}'
+      : (t === 'form' ? 'key1=value1&key2=value2 或 {"key":"value"}' : '纯文本内容');
+  }
+  if (hint) {
+    hint.textContent = t === 'json'
+      ? 'JSON 格式：填合法 JSON（如 {"key": "value"}），按 JSON 发送。'
+      : (t === 'form'
+        ? '表单格式：填 JSON 对象或 a=1&b=2 原文，按 application/x-www-form-urlencoded 发送。'
+        : '纯文本：原样发送，可配合请求头里的 Content-Type 使用。');
+  }
+}
+
+function onApiStatePresetChange() {
+  const sel = document.getElementById('asStatePreset');
+  const inp = document.getElementById('asStateField');
+  if (sel && inp && sel.value) inp.value = sel.value;
+}
+
+function resetApiSourceForm() {
+  _apiSrcEditingId = 0;
+  const setV = function (id, v) { const el = document.getElementById(id); if (el) el.value = v; };
+  setV('asId', '');
+  setV('asName', '');
+  setV('asIcon', '');
+  setV('asUnit', '');
+  setV('asUrl', '');
+  setV('asStateField', '');
+  setV('asStatePreset', '');
+  setV('asPrefix', 'sensor.api_');
+  setV('asInterval', '60');
+  setV('asTimeout', '15');
+  setV('asRetries', '5');
+  setV('asHeaders', '');
+  setV('asParams', '');
+  setV('asBody', '');
+  setV('asBodyType', 'json');
+  const m = document.getElementById('asMethod');
+  if (m) m.value = 'GET';
+  const st = document.getElementById('asPreviewStatus');
+  if (st) { st.style.display = 'none'; st.textContent = ''; }
+  onApiBodyTypeChange();
+  _apiSrcSetMode(false);
+}
+
+function toggleApiSourceForm(force) {
+  const sec = document.getElementById('apiSrcCreateSection');
+  if (!sec) return;
+  const willShow = (force === undefined) ? !HdsModal.hasNode(sec) : !!force;
+  if (willShow) {
+    if (force === undefined || !_apiSrcEditingId) resetApiSourceForm();
+  }
+  toggleCreateSection('apiSrcCreateSection', 'apiSrcCreateToggle',
+    '➕ 添加 API 源', '✕ 收起添加', _apiSrcEditingId ? 'asName' : 'asUrl', force);
+}
+
+function editApiSource(id) {
+  const items = window.__apiSourcesCache || [];
+  const item = items.find(function (x) { return Number(x.id) === Number(id); });
+  if (!item) { showToast('未找到 API 源配置，请先刷新列表', false); return; }
+  resetApiSourceForm();
+  _apiSrcEditingId = Number(id);
+  const setV = function (fid, v) { const el = document.getElementById(fid); if (el) el.value = (v == null ? '' : v); };
+  setV('asId', String(item.id));
+  setV('asName', item.name || '');
+  setV('asIcon', item.icon || '');
+  setV('asUnit', item.unit || '');
+  setV('asUrl', item.url || '');
+  const methodEl = document.getElementById('asMethod');
+  if (methodEl) {
+    const mval = String(item.method || 'GET').toUpperCase();
+    if (!Array.prototype.some.call(methodEl.options, function (o) { return o.value === mval; })) {
+      const opt = document.createElement('option');
+      opt.value = mval; opt.textContent = mval;
+      methodEl.appendChild(opt);
+    }
+    methodEl.value = mval;
+  }
+  const sf = item.state_field || '';
+  setV('asStateField', sf);
+  const presetEl = document.getElementById('asStatePreset');
+  if (presetEl) presetEl.value = (sf === '$count' || sf === '$json') ? sf : '';
+  setV('asPrefix', item.entity_prefix || 'sensor.api_');
+  setV('asInterval', item.poll_interval || 60);
+  setV('asTimeout', item.timeout || 15);
+  setV('asRetries', item.max_retries || 5);
+  setV('asHeaders', item.headers_json || '');
+  setV('asParams', item.params_json || '');
+  setV('asBody', item.body_json || '');
+  setV('asBodyType', item.body_type || 'json');
+  onApiBodyTypeChange();
+  _apiSrcSetMode(true);
+  if (!HdsModal.hasNode(document.getElementById('apiSrcCreateSection'))) {
+    toggleApiSourceForm(true);
+  }
+}
+
+function cancelApiSourceEdit() {
+  resetApiSourceForm();
+  hdsCloseModalFor('apiSrcCreateSection');
+}
+
+function previewApiResponse() {
+  const url = (document.getElementById('asUrl') || {}).value || '';
+  const urlT = url.trim();
+  if (!urlT) { showToast('请输入 API URL', false); return; }
+  const payload = {
+    action: 'preview',
+    url: urlT,
+    method: (document.getElementById('asMethod') || {}).value || 'GET',
+    headers_json: ((document.getElementById('asHeaders') || {}).value || '').trim(),
+    params_json: ((document.getElementById('asParams') || {}).value || '').trim(),
+    body_json: ((document.getElementById('asBody') || {}).value || '').trim(),
+    body_type: (document.getElementById('asBodyType') || {}).value || 'json',
+    timeout: parseInt((document.getElementById('asTimeout') || {}).value) || 15,
+  };
+  const statusEl = document.getElementById('asPreviewStatus');
+  const btn = document.getElementById('asPreviewBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ 请求中…'; }
+  if (statusEl) { statusEl.style.display = ''; statusEl.textContent = '正在请求接口…'; }
+  fetch(API_SRC_API, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }).then(function (resp) { return resp.json(); }).then(function (json) {
+    if (!json.success) {
+      if (statusEl) statusEl.textContent = '❌ ' + (json.error || '预览失败');
+      showToast('预览失败: ' + (json.error || '未知错误'), false);
+      return;
+    }
+    const p = json.preview || {};
+    if (statusEl) {
+      statusEl.textContent = '✅ HTTP ' + (p.status || 200) + ' · 已解析 ' + (p.fields || []).length + ' 个可选字段';
+    }
+    const fields = p.fields || [];
+    ensurePwDialogStyle();
+    const mask = document.createElement('div');
+    mask.className = 'hds-pw-mask';
+    let fhtml = '';
+    if (p.note) fhtml += '<div class="hds-dir-tip">' + escHtml(p.note) + '</div>';
+    fhtml += '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">'
+      + '<button type="button" class="btn-accent" data-act="pick" data-path="$count">📊 数据条数（$count）</button>'
+      + '<button type="button" class="btn-accent" data-act="pick" data-path="$json">🧾 完整 JSON（$json）</button></div>';
+    fhtml += '<div class="hds-json-fields">'
+      + (fields.length ? fields.map(function (f) {
+          return '<div class="hds-json-field">'
+            + '<code>' + escHtml(f.path) + '</code>'
+            + '<span class="hds-json-val">[' + escHtml(f.type) + '] ' + escHtml(f.preview) + '</span>'
+            + '<button type="button" class="btn-green" data-act="pick" data-path="'
+            + escAttr(f.path) + '">填入</button></div>';
+        }).join('') : '<div class="hint" style="padding:10px">未找到可点选的字段（响应可能不是 JSON 对象/数组）</div>')
+      + '</div>';
+    fhtml += '<details class="hds-json-raw-wrap"><summary>查看原始 JSON</summary>'
+      + '<pre class="hds-json-raw">' + escHtml(p.raw || '') + '</pre></details>';
+    if (p.truncated) fhtml += '<div class="hint" style="margin-top:6px">原始内容已截断（仅前 4000 字符），字段列表最多 200 项</div>';
+    fhtml += '<div class="hds-dir-actions"><button class="btn-accent" type="button" data-act="close">关闭</button></div>';
+    mask.innerHTML = '<div class="hds-pw-dialog hds-json-dialog" role="dialog" aria-modal="true">'
+      + '<h4>👁 响应预览 · 点击字段填入状态字段</h4>' + fhtml + '</div>';
+    document.body.appendChild(mask);
+    const close = function () { mask.remove(); };
+    mask.addEventListener('click', function (e) {
+      if (e.target === mask || e.target.closest('[data-act="close"]')) { close(); return; }
+      const pick = e.target.closest('[data-act="pick"]');
+      if (pick) {
+        const pth = pick.getAttribute('data-path') || '';
+        const sf = document.getElementById('asStateField');
+        if (sf) sf.value = pth;
+        const psel = document.getElementById('asStatePreset');
+        if (psel) psel.value = (pth === '$count' || pth === '$json') ? pth : '';
+        if (statusEl) statusEl.textContent = '✅ 已选择状态字段：' + pth;
+        showToast('已填入状态字段：' + pth, true);
+        close();
+      }
+    });
+  }).catch(function (e) {
+    if (statusEl) statusEl.textContent = '❌ 请求失败';
+    showToast('预览请求失败', false);
+  }).finally(function () {
+    if (btn) { btn.disabled = false; btn.textContent = '🔍 预览响应 / 点选字段'; }
+  });
+}
 
 async function loadApiSources() {
   const div = document.getElementById('apiSrcList');
@@ -2500,15 +2975,26 @@ async function loadApiSources() {
     const json = await resp.json();
     if (!json.success) { div.innerHTML = '<div class="empty">加载失败</div>'; return; }
     const items = json.data || [];
+    window.__apiSourcesCache = items;
     setSubTabBadge('apisrc', items.length);
     var hintEl = document.getElementById('apiSrcListHint'); if (hintEl) hintEl.textContent = '共 ' + items.length + ' 条';
     if (items.length === 0) { div.innerHTML = '<div class="empty">暂无 API 源配置</div>'; return; }
-    let html = '<div class="table-wrap"><table class="auto-fit"><thead><tr><th>名称</th><th>URL</th><th>状态字段</th><th>前缀</th><th>间隔(s)</th><th>失败</th><th>上次更新</th><th style="width:70px">操作</th></tr></thead><tbody>';
+    let html = '<div class="table-wrap"><table class="auto-fit"><thead><tr><th>名称</th><th>URL</th><th>实体ID</th><th>状态字段</th><th>状态值</th><th>间隔(s)</th><th>失败</th><th>上次更新</th><th style="width:130px">操作</th></tr></thead><tbody>';
     items.forEach(e => {
-      html += '<tr><td><strong>' + escHtml(e.name || '-') + '</strong></td><td>' + escHtml(e.url) + '</td><td>' + escHtml(e.state_field || '-') + '</td>';
-      html += '<td>' + escHtml(e.entity_prefix) + '</td><td>' + (e.poll_interval || 60) + '</td><td>' + (e.fail_count || 0) + '</td>';
+      const ent = e.entity_id || '';
+      const st = e.state || '';
+      const err = e.state_error || '';
+      const entCell = (ent ? '<code>' + escHtml(ent) + '</code>' : '<span class="hint">未创建</span>');
+      const stValCell = (st ? escHtml(st) : '<span class="hint" style="margin:0">-</span>')
+        + (err ? ' <span style="color:#e57373;font-size:11px">· ' + escHtml(err) + '</span>' : '');
+      html += '<tr><td><strong>' + escHtml(e.name || '-') + '</strong></td><td>' + escHtml(e.url) + '</td>';
+      html += '<td style="font-size:11px;white-space:normal;word-break:break-all">' + entCell + '</td>';
+      html += '<td>' + escHtml(e.state_field || '-') + '</td>';
+      html += '<td style="font-size:12px;max-width:240px;white-space:normal;word-break:break-all">' + stValCell + '</td>';
+      html += '<td>' + (e.poll_interval || 60) + '</td><td>' + (e.fail_count || 0) + '</td>';
       html += '<td style="font-size:12px;color:var(--text2)">' + fmtTime(e.updated_at) + '</td>';
-      html += '<td><button class="btn-del" style="font-size:11px;padding:2px 7px" onclick="delApiSource(' + e.id + ')">🗑 删除</button></td></tr>';
+      html += '<td style="white-space:nowrap"><button class="btn-accent" style="font-size:11px;padding:2px 7px;margin-right:4px" onclick="editApiSource(' + e.id + ')">✏️ 编辑</button>'
+        + '<button class="btn-del" style="font-size:11px;padding:2px 7px" onclick="delApiSource(' + e.id + ')">🗑 删除</button></td></tr>';
     });
     html += '</tbody></table></div>';
     div.innerHTML = html;
@@ -2517,6 +3003,8 @@ async function loadApiSources() {
 
 async function addApiSource() {
   const name = document.getElementById('asName').value.trim();
+  const icon = (document.getElementById('asIcon').value || '').trim();
+  const unit = (document.getElementById('asUnit').value || '').trim();
   const url = document.getElementById('asUrl').value.trim();
   const method = document.getElementById('asMethod').value;
   const stateField = document.getElementById('asStateField').value.trim();
@@ -2525,16 +3013,30 @@ async function addApiSource() {
   const timeout = parseInt(document.getElementById('asTimeout').value) || 15;
   const retries = parseInt(document.getElementById('asRetries').value) || 5;
   const headersRaw = document.getElementById('asHeaders').value.trim();
+  const paramsRaw = (document.getElementById('asParams').value || '').trim();
+  const bodyRaw = (document.getElementById('asBody').value || '').trim();
+  const bodyType = (document.getElementById('asBodyType') || {}).value || 'json';
   if (!url) { showToast('请输入 URL', false); return; }
+  const isEdit = !!_apiSrcEditingId;
+  const payload = {
+    name, icon, unit, url, method, state_field: stateField, entity_prefix: prefix,
+    poll_interval: interval, timeout, max_retries: retries,
+    headers_json: headersRaw, params_json: paramsRaw, body_json: bodyRaw, body_type: bodyType,
+  };
+  if (isEdit) payload.id = _apiSrcEditingId;
   try {
     const resp = await fetch(API_SRC_API, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, url, method, state_field: stateField, entity_prefix: prefix, poll_interval: interval, timeout, max_retries: retries, headers_json: headersRaw }),
+      body: JSON.stringify(payload),
     });
     const json = await resp.json();
     showToast(json.success ? json.message : ('失败: ' + json.error), json.success);
-    if (json.success) { document.getElementById('asUrl').value = ''; loadApiSources(); hdsCloseModalFor('apiSrcCreateSection'); }
+    if (json.success) {
+      resetApiSourceForm();
+      loadApiSources();
+      hdsCloseModalFor('apiSrcCreateSection');
+    }
   } catch(e) { showToast('请求失败', false); }
 }
 

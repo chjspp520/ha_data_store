@@ -13,6 +13,8 @@ MANAGER_PATH = "/api/ha_data_store/db_viewer"
 # 数据库表名
 TABLE_ENTITY_CONFIGS = "entity_configs"
 TABLE_DEVICE_HISTORY = "device_history"
+# 设备类型字典（大类型 parent_code='' / 小类型 parent_code=大类型 code；code 全表唯一）
+TABLE_DEVICE_TYPES = "device_types"
 TABLE_CUSTOM_ROUTES = "custom_routes"
 TABLE_API_ENDPOINTS = "api_endpoints"
 TABLE_ATTR_TYPE_DEFS = "attr_type_defs"
@@ -192,6 +194,7 @@ def is_comm_column(name: str) -> bool:
 # 采集模式
 COLLECT_MODE_POLL = "poll"
 COLLECT_MODE_EVENT = "event"
+COLLECT_MODE_DAILY = "daily"   # 每日指定时间（1~N 个 HH:MM；可选周几限制 / 启动补采）
 
 # 传感器类指标类型 → 对应表名映射
 METRIC_TEMPERATURE = "temperature"
@@ -481,13 +484,32 @@ FOOTPRINT_DEFAULT_EXTS = ".csv,.txt,.log,.dat"
 FOOTPRINT_SCAN_SECONDS = 60
 # 自动扫描开关（10 秒检测新文件 → 立即导入）；默认开启，用户可在设备页关闭
 FOOTPRINT_AUTO_SCAN_SWITCH_KEY = "footprint_auto_scan"
+# 自动计算设置（逐项独立，存 api_settings；每项取值 "1"/"0"）
+FOOTPRINT_AUTO_MAINTAIN_KEY = "footprint_auto_maintain"  # 兼容旧版总开关（仅作新项默认回退）
+FOOTPRINT_AUTO_FLAG_KEYS = {
+    "region": "footprint_auto_region",          # 自动计算行政区（省/市/区县）
+    "speed": "footprint_auto_speed",            # 自动补全速度
+    "transport": "footprint_auto_transport",    # 自动补全交通工具
+    "daily": "footprint_auto_daily",            # 自动重算日汇总
+    "city_daily": "footprint_auto_city_daily",  # 自动重算城市日表
+}
+# 足迹新数据 → 延迟自动回填 健康 / 通讯 / 账单（存 api_settings，默认开 + 延迟 5 分钟）
+# 触发口径：足迹点入库后（文件导入 / POST 点 / 实体监听 / 地铁补点）延迟 N 分钟回填，
+# 期间再来新足迹数据会重新计时；只补空缺（健康按用户 auto_geo 开关过滤）。
+FOOTPRINT_AUTO_BACKFILL_KEY = "footprint_auto_backfill"            # "1" / "0"
+FOOTPRINT_AUTO_BACKFILL_DELAY_KEY = "footprint_auto_backfill_delay_min"  # 分钟
+FOOTPRINT_AUTO_BACKFILL_DEFAULT_DELAY_MIN = 5
+FOOTPRINT_AUTO_BACKFILL_MAX_DELAY_MIN = 120
+# 各模块自己的自动刷新开关（存 api_settings，默认开启）
+COMM_AUTO_DAILY_REFRESH_KEY = "comm_auto_daily_refresh"   # 通讯日表 footprint_comm_daily
+BILL_AUTO_DAILY_REFRESH_KEY = "bill_auto_daily_refresh"   # 账单日表 footprint_bill_daily
 FOOTPRINT_WATCH_TICK_SECONDS = 10
 FOOTPRINT_DIRTY_TICK_SECONDS = 30
 FOOTPRINT_DIRTY_MAX_DAYS = 60
 FOOTPRINT_MAX_FILES_PER_SCAN = 20
 
 # 系统版本号（与 manifest.json 同步）
-VERSION = "7.0.1"
+VERSION = "7.0.2"
 
 # ── 自动化执行引擎版本 ──
 # 独立于集成版本（VERSION）：引擎能力单独演进，集成版本跟整个仓库走。

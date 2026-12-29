@@ -421,9 +421,6 @@ async def async_setup_entry(hass, entry, async_add_entities):
         _LOGGER.error("[bridge] switch 失败: %s", e)
     if bridge_entities:
         entities.extend(ent for _, ent in bridge_entities)
-        reg_er = er.async_get(hass)
-        for eid, ent in bridge_entities:
-            reg_er.async_get_or_create(domain="switch", platform=DOMAIN, unique_id=ent.unique_id, suggested_object_id=eid.split(".", 1)[1])
         reg = hass.data.setdefault(DOMAIN, {}).setdefault("bridge_entity_instances", {})
         for eid, ent in bridge_entities: reg[eid] = ent
         _LOGGER.info("[bridge] switch 创建 %d 个实体", len(bridge_entities))

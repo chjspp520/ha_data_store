@@ -244,7 +244,7 @@ const MONITOR_SEC_LABELS = {
   device: '📡 设备类', environment: '🌡️ 传感器类', attribute: '📊 属性提取',
   comm: '📞 通讯数据',
   export: '📁 实体→json', file_source: '📄 json→实体', api_source: '🌐 API→实体',
-  push_target: '🌐 实体→网络', xiaoai: '💬 小爱对话', bridge: '🌉 桥接设备',
+  push_target: '🌐 实体→网络', xiaoai: '💬 小爱对话', bridge: '🌉 设备桥接',
   virtual: '🔮 虚拟设备', helper: '🧩 辅助元素',   power: '⚡ 用电计量', printer: '🖨️ 打印机',
   media: '🎵 媒体播放列表', recent: '🕘 最近使用设备', metrics: '📊 指标管理',
   automation: '🤖 自动化',
@@ -479,7 +479,7 @@ async function loadMonitor() {
       makeCard('attribute','📊 属性提取') + makeCard('comm','📞 通讯数据') + makeCard('export','📁 实体→json') +
       makeCard('file_source','📄 json→实体') + makeCard('api_source','🌐 API→实体') +
       makeCard('push_target','🌐 实体→网络') +
-      '<div class="summary-card c-online" id="bridgeCard" data-target="bridge" title="点击展开下方对应内容" onclick="expandMonitorSection(\'bridge\')"><div class="num">--</div><div class="lbl">🌉 桥接设备</div><div class="card-sub"></div></div>' +
+      '<div class="summary-card c-online" id="bridgeCard" data-target="bridge" title="点击展开下方对应内容" onclick="expandMonitorSection(\'bridge\')"><div class="num">--</div><div class="lbl">🌉 设备桥接</div><div class="card-sub"></div></div>' +
       '<div class="summary-card c-online" id="virtualCard" data-target="virtual" title="点击展开下方对应内容" onclick="expandMonitorSection(\'virtual\')"><div class="num">--</div><div class="lbl">🔮 虚拟设备</div><div class="card-sub"></div></div>' +
       '<div class="summary-card c-online" id="helperCard" data-target="helper" title="点击展开下方对应内容" onclick="expandMonitorSection(\'helper\')"><div class="num">--</div><div class="lbl">🧩 辅助元素</div><div class="card-sub"></div></div>' +
       '<div class="summary-card c-online" id="powerCard" data-target="power" title="点击展开下方对应内容" onclick="expandMonitorSection(\'power\')"><div class="num">--</div><div class="lbl">⚡ 用电计量</div><div class="card-sub"></div></div>' +
@@ -683,7 +683,7 @@ async function loadMonitor() {
     html += '</div>';
 
     // -- 桥接设备 --
-    html += '<h4 class="section-head title-good">🌉 桥接设备 <span style="font-weight:400;font-size:11px;color:var(--text2)" id="bridgeStat">加载中...</span></h4>';
+    html += '<h4 class="section-head title-good">🌉 设备桥接 <span style="font-weight:400;font-size:11px;color:var(--text2)" id="bridgeStat">加载中...</span></h4>';
     html += '<div class="section-content collapsed"><div id="bridgeTbl" style="padding:8px;color:var(--text2)">加载中...</div></div>';
 
     // -- 虚拟设备 --
@@ -1680,9 +1680,52 @@ const TimerElvesUI = (() => {
     }
   }
 
-  function mount() { load(); }
+  async function loadSettings() {
+    const inp = document.getElementById('teRetentionDays');
+    const hint = document.getElementById('teSettingsHint');
+    if (!inp) return;
+    try {
+      const r = await fetch(BASE() + '/settings?noCache=1');
+      const j = await r.json();
+      if (!j || !j.success) {
+        if (hint) hint.textContent = '读取失败：' + ((j && j.error) || r.status);
+        return;
+      }
+      inp.value = j.retention_days;
+      if (hint) hint.textContent = '当前：' + j.retention_days + ' 天';
+    } catch (e) {
+      if (hint) hint.textContent = '读取失败：' + e;
+    }
+  }
 
-  return { mount, load, openEdit, closeEdit, saveEdit, cancelTask };
+  async function saveSettings() {
+    const inp = document.getElementById('teRetentionDays');
+    const hint = document.getElementById('teSettingsHint');
+    const raw = inp ? String(inp.value || '').trim() : '';
+    if (raw === '' || !/^\d+$/.test(raw)) { showToast('请输入 0~3650 的整数', false); return; }
+    const days = parseInt(raw, 10);
+    if (isNaN(days) || days < 0 || days > 3650) { showToast('请输入 0~3650 的整数', false); return; }
+    try {
+      const r = await fetch(BASE() + '/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ retention_days: days }),
+      });
+      const j = await r.json();
+      if (j && j.success) {
+        if (inp) inp.value = j.retention_days;
+        if (hint) hint.textContent = '当前：' + j.retention_days + ' 天';
+        showToast(j.message || '已保存', true);
+      } else {
+        showToast('❌ ' + ((j && j.error) || '保存失败'), false);
+      }
+    } catch (e) {
+      showToast('❌ 请求失败：' + e, false);
+    }
+  }
+
+  function mount() { loadSettings(); load(); }
+
+  return { mount, load, openEdit, closeEdit, saveEdit, cancelTask, loadSettings, saveSettings };
 })();
 
 // 「⏱ 定时精灵」监控区块：数据取自 /api/ha_data_store/timer（概览 + 活跃任务）
@@ -1904,6 +1947,23 @@ function egPreviewEntityId() {
     + (EG_DOMAIN_NOTE[dom] ? '<span style="color:var(--text2)">' + EG_DOMAIN_NOTE[dom] + '</span>' : '');
 }
 
+const EG_KIND_ICON = {
+  mixed: 'mdi:home-group', lights: 'mdi:lightbulb-group', light: 'mdi:lightbulb',
+  socket: 'mdi:power-socket', ac: 'mdi:air-conditioner', curtain: 'mdi:curtains',
+  media: 'mdi:television', device: 'mdi:devices',
+};
+function egIconHtml(g) {
+  var icon = (g && (g.icon || EG_KIND_ICON[g.kind])) || '';
+  if (!icon) return '<span style="color:var(--text2)">-</span>';
+  try {
+    if (typeof window !== 'undefined' && window.HdsIconPicker && window.HdsIconPicker.svg) {
+      var svg = window.HdsIconPicker.svg(icon, 18);
+      if (svg) return '<span title="' + escAttr(icon) + '" style="display:inline-flex;vertical-align:-4px">' + svg + '</span>';
+    }
+  } catch (e) { /* ignore */ }
+  return '<code style="font-size:11px">' + escHtml(icon) + '</code>';
+}
+
 function egKindLabel(kind) {
   const map = {
     mixed: '混编', lights: '灯光组', light: '单灯', socket: '插座', ac: '空调',
@@ -1958,7 +2018,7 @@ async function loadMonitorGroups() {
       + '<button class="btn-accent" style="font-size:12px;padding:4px 10px" '
       + 'onclick="gotoEntityGroupManage()">⚙ 前往配置</button></div>'
       + '<div class="table-wrap"><table><thead><tr>'
-      + '<th style="width:24%">编组</th><th style="width:9%">类型</th><th style="width:8%">成员</th>'
+      + '<th style="width:56px">图标</th><th style="width:24%">编组</th><th style="width:9%">类型</th><th style="width:8%">成员</th>'
       + '<th style="width:9%">启用</th><th style="width:32%">成员（前 4 个）</th>'
       + '<th style="width:18%">更新</th></tr></thead><tbody>';
     groups.forEach(function(g) {
@@ -1968,6 +2028,7 @@ async function loadMonitorGroups() {
       }).join('<br>')
         + (members.length > 4 ? '<br><span class="hint">…还有 ' + (members.length - 4) + ' 个</span>' : '');
       html += '<tr>'
+        + '<td>' + egIconHtml(g) + '</td>'
         + '<td><b>' + escHtml(g.name || '-') + '</b><br>'
         + '<span class="hint">' + escHtml(g.id || '') + '</span><br>'
         + '<span class="hint" style="opacity:.75">' + escHtml(egEntityIdOf(g.id, g.kind)) + '</span></td>'
@@ -2124,7 +2185,7 @@ function renderEntityGroupList() {
     return;
   }
   let html = '<div class="table-wrap"><table class="auto-fit"><thead><tr>'
-    + '<th style="width:22%">名称 / 实体 ID</th><th style="width:9%">类型</th><th style="width:6%">成员</th>'
+    + '<th style="width:56px">图标</th><th style="width:22%">名称 / 实体 ID</th><th style="width:9%">类型</th><th style="width:6%">成员</th>'
     + '<th style="width:8%">启用</th><th style="width:25%">成员（前 3 个）</th>'
     + '<th style="width:12%">更新时间</th><th style="width:18%">操作</th>'
     + '</tr></thead><tbody>';
@@ -2136,6 +2197,7 @@ function renderEntityGroupList() {
       + (members.length > 3 ? '<br><span class="hint">…还有 ' + (members.length - 3) + ' 个</span>' : '');
     const gid = escAttr(g.id);
     html += '<tr>'
+      + '<td>' + egIconHtml(g) + '</td>'
       + '<td><b>' + escHtml(g.name || '-') + '</b><br>'
       + '<span class="hint">' + escHtml(g.id || '') + '</span><br>'
       + '<span class="hint" style="opacity:.75">' + escHtml(egEntityIdOf(g.id, g.kind)) + '</span></td>'
@@ -2443,6 +2505,26 @@ function buildEntityTable(ents) {
   return h;
 }
 
+function attrCollectMethodLabel(mode, interval, time, weekdays, onStart) {
+  if (mode === 'event') return '事件触发';
+  if (mode === 'daily') {
+    const t = String(time || '').trim();
+    let s = '每日 ' + (t || '未设时间');
+    const wdRaw = String(weekdays || '').trim();
+    if (wdRaw) {
+      const names = '一二三四五六日';
+      const days = wdRaw.split(',').map(x => parseInt(x, 10)).filter(n => n >= 0 && n <= 6);
+      const uniq = days.filter((v, i, a) => a.indexOf(v) === i).sort((a, b) => a - b);
+      if (uniq.length === 5 && uniq.join(',') === '0,1,2,3,4') s += '（工作日）';
+      else if (uniq.length === 2 && uniq.join(',') === '5,6') s += '（周末）';
+      else if (uniq.length) s += '（周' + uniq.map(n => names[n]).join('') + '）';
+    }
+    if (Number(onStart || 0)) s += '·补采';
+    return s;
+  }
+  return '每' + (interval || 30) + '分钟';
+}
+
 function buildAttrEntityTable(ents) {
   let h = '<div class="table-wrap"><table><thead><tr>';
   h += '<th style="width:15%">实体ID</th><th style="width:11%">名称</th><th style="width:5%">房间</th><th style="width:7%">类型</th><th style="width:6%">路径</th><th style="width:6%">唯一键</th><th style="width:8%">更新方式</th><th style="width:6%">对比</th><th style="width:15%">状态</th><th style="width:21%">最后更新</th>';
@@ -2451,9 +2533,7 @@ function buildAttrEntityTable(ents) {
     let cls = 'badge-unavail', lbl = '不可用';
     if (e.status === 'online') { cls = 'badge-online'; lbl = e.state_label; }
     else if (e.status === 'offline') { cls = 'badge-offline'; lbl = e.state_label; }
-    let updMethod = '-';
-    if (e.collect_mode === 'event') updMethod = '事件触发';
-    else if (e.collect_mode === 'poll') updMethod = '每' + (e.collect_interval || 30) + '分钟';
+    let updMethod = attrCollectMethodLabel(e.collect_mode, e.collect_interval, e.collect_time, e.collect_weekdays, e.collect_on_start);
     h += '<tr>';
     h += '<td>' + escHtml(e.entity_id) + '</td>';
     h += '<td>' + escHtml(e.name || 'N/A') + '</td>';
@@ -2538,8 +2618,17 @@ let manageLoaded = false;
 let manageEntities = [];
 // 设备类配置缓存（点「编辑」时回填表单用）
 let DEVICE_ENTS_CACHE = [];
+// 传感器类配置缓存（点「编辑」时回填表单用）
+let ENV_ENTS_CACHE = [];
+// 正在编辑的传感器实体（空 = 新增模式）
+let ENV_EDITING = '';
 // 正在编辑的设备实体（空 = 新增模式）
 let DEVICE_EDITING = '';
+const DEVICE_TYPES_API = '/api/ha_data_store/device/types';
+const DEVICE_TYPES_BACKFILL_API = '/api/ha_data_store/device/types/backfill';
+let DT_TYPES = [];
+let DT_SELECTED_MAJOR = '';
+let DT_EDITING = null; // {scope:'major'|'minor', code}
 
 function showToast(msg, ok) {
   const t = document.createElement('div');
@@ -2567,11 +2656,18 @@ async function loadEntities(cat) {
     // 角标与列表同步：新增/删除设备类、传感器类后立即更新两个子标签角标
     setSubTabBadge('device', allRows.filter(e => e.enabled !== 0 && e.category === 'device').length);
     setSubTabBadge('env', allRows.filter(e => e.enabled !== 0 && e.category === 'environment').length);
+    // 只显示设置表（entity_configs）中启用中的配置；停用/已移除（enabled=0）的不列出
     let ents = allRows.filter(e => e.enabled !== 0);
     if (cat === 'device') ents = ents.filter(e => e.category === 'device');
     if (cat === 'env') ents = ents.filter(e => e.category === 'environment');
     // 设备类配置缓存：点「编辑」时用它回填表单
-    if (cat === 'device') DEVICE_ENTS_CACHE = ents.slice();
+    if (cat === 'device') {
+      DEVICE_ENTS_CACHE = ents.slice();
+      await dtEnsureTypes();
+    }
+    if (cat === 'env') {
+      ENV_ENTS_CACHE = ents.slice();
+    }
 
     if (ents.length === 0) {
       listDiv.innerHTML = '<div class="empty">暂无已配置的监控实体，请使用下方表单添加</div>';
@@ -2588,7 +2684,7 @@ async function loadEntities(cat) {
     // 设备类与传感器类的列不同：设备类没有「类别/启用/频率」（对设备恒定、无信息量），
     // 改成「用电量配置 + 可选配置」，与新的表单配置一一对应
     const HEAD_COLS = (catArg === 'device')
-      ? ['实体ID', '名称', '房间', '用电量配置', '可选配置', '状态', '上次更新', '操作']
+      ? ['实体ID', '名称', '房间', '类型', '用电量配置', '可选配置', '状态', '上次更新', '操作']
       : ['实体ID', '名称', '类别', '指标', '房间', '状态', '启用', '频率(分钟)', '上次更新', '操作'];
     HEAD_COLS.forEach(h => {
       html += '<th>' + h + '</th>';
@@ -2608,6 +2704,17 @@ async function loadEntities(cat) {
         else if (e.power_live_entity) power = escHtml(e.power_live_entity) + '（实时）';
         else if (e.power_entity) power = escHtml(e.power_entity) + '（累计）';
         html += '<td>' + escHtml(e.room || '-') + '</td>';
+        const _tm = dtTypeByValue(e.device_type), _ts = dtTypeByValue(e.device_subtype);
+        let _typeTxt = '未分类';
+        if (_tm || _ts || e.device_type || e.device_subtype) {
+          _typeTxt = (_tm ? _tm.name : (e.device_type || ''))
+            + (_ts ? ' / ' + _ts.name : (e.device_subtype ? ' / ' + e.device_subtype : ''));
+        }
+        const _iconSvg = (e.device_icon && typeof window !== 'undefined' && window.HdsIconPicker && window.HdsIconPicker.svg)
+          ? window.HdsIconPicker.svg(e.device_icon, 16) : '';
+        html += '<td style="white-space:nowrap;font-size:12px" title="' + escAttr(_typeTxt) + '">'
+          + (_iconSvg ? '<span style="display:inline-flex;vertical-align:-3px;margin-right:4px">' + _iconSvg + '</span>' : '')
+          + escHtml(_typeTxt) + '</td>';
         html += '<td style="font-size:12px;max-width:220px;overflow:hidden;text-overflow:ellipsis" title="' + escAttr(power) + '">' + power + '</td>';
         // 可选配置：状态判定 + 状态记录，用小徽章标出配了哪些
         const badges = [];
@@ -2646,9 +2753,20 @@ async function loadEntities(cat) {
       html += '<td>' + escHtml(e.room || '-') + '</td>';
       html += '<td>' + statusBadge(e.status, e.state_label) + '</td>';
       html += '<td style="color:' + (e.enabled ? 'var(--green)' : 'var(--accent)') + '">' + (e.enabled ? '是' : '否') + '</td>';
-      html += '<td>' + (e.collect_interval || 30) + '分钟</td>';
+      if (e.collect_mode === 'daily') {
+        html += '<td>' + escHtml(attrCollectMethodLabel('daily', e.collect_interval, e.collect_time, e.collect_weekdays, e.collect_on_start)) + '</td>';
+      } else {
+        html += '<td>' + (e.collect_interval || 30) + '分钟'
+          + (Number(e.round_minute) === 1
+            ? ' <span title="按整分钟采集（int）" style="font-size:10px;color:var(--accent)">整分钟</span>'
+            : '')
+          + (Number(e.decimal_places) >= 0
+            ? ' <span title="小数位数" style="font-size:10px;color:var(--text2)">· ' + Number(e.decimal_places) + '位小数</span>'
+            : '') + '</td>';
+      }
       html += '<td style="font-size:12px;color:var(--text2)">' + fmtTime(e.last_data_time) + '</td>';
-      html += '<td><button class="btn-del" onclick="delEntity(\'' + escJsAttr(e.entity_id) + '\',\'' + escJsAttr(catArg) + '\')">删除</button></td>';
+      html += '<td><button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="editEnvEntity(\'' + escJsAttr(e.entity_id) + '\')">编辑</button> ' +
+        '<button class="btn-del" onclick="delEntity(\'' + escJsAttr(e.entity_id) + '\',\'' + escJsAttr(catArg) + '\')">删除</button></td>';
       html += '</tr>';
     });
 
@@ -2724,25 +2842,571 @@ function _fpParseJsonArr(v) {
   }
 }
 
+// ==============================
+//  设备类型（大 / 小类型）字典 + 历史回填
+// ==============================
+const DT_DOMAIN_MAJOR = {
+  light: 'light', switch: 'switch', climate: 'ac', cover: 'curtain',
+  media_player: 'media', sensor: 'sensor', binary_sensor: 'sensor',
+  camera: 'security', lock: 'security', alarm_control_panel: 'security', doorbell: 'security',
+  water_heater: 'kitchen_bath', humidifier: 'kitchen_bath', vacuum: 'kitchen_bath', fan: 'kitchen_bath',
+};
+
+// 类型（内部 code）→ 推荐图标 / 候选图标；图标名必须在 db_viewer_icons.js 内置清单中
+const DT_ICON_DEFAULTS = {
+  light: 'mdi:lightbulb', switch: 'mdi:light-switch', socket: 'mdi:power-socket',
+  ac: 'mdi:air-conditioner', curtain: 'mdi:curtains', media: 'mdi:television',
+  kitchen_bath: 'mdi:fridge', appliance: 'mdi:fridge-outline', sensor: 'mdi:motion-sensor',
+  energy_storage: 'mdi:solar-panel', security: 'mdi:cctv', network: 'mdi:router',
+  health_device: 'mdi:heart-pulse', other: 'mdi:tag',
+};
+const DT_ICON_CANDIDATES = {
+  light: ['mdi:lightbulb', 'mdi:ceiling-light', 'mdi:desk-lamp', 'mdi:floor-lamp', 'mdi:led-strip-variant', 'mdi:chandelier', 'mdi:wall-sconce', 'mdi:lamp', 'mdi:dome-light', 'mdi:bulkhead-light', 'mdi:spotlight', 'mdi:flashlight', 'mdi:led-on', 'mdi:floor-lamp-dual'],
+  switch: ['mdi:light-switch', 'mdi:toggle-switch', 'mdi:toggle-switch-off', 'mdi:power', 'mdi:power-cycle', 'mdi:power-off', 'mdi:toggle-switch-variant', 'mdi:electric-switch', 'mdi:home-switch'],
+  socket: ['mdi:power-socket', 'mdi:power-plug', 'mdi:power-socket-eu', 'mdi:power-plug-outline', 'mdi:power-socket-uk', 'mdi:power-socket-us', 'mdi:power-plug-battery', 'mdi:power-socket-ch', 'mdi:power-plug-off-outline'],
+  ac: ['mdi:air-conditioner', 'mdi:thermostat', 'mdi:fan', 'mdi:snowflake', 'mdi:heat-wave', 'mdi:radiator', 'mdi:water-boiler', 'mdi:hvac', 'mdi:fan-speed-1', 'mdi:fan-speed-2', 'mdi:fan-speed-3', 'mdi:water-boiler-off', 'mdi:fire-alert', 'mdi:snowflake-check'],
+  curtain: ['mdi:curtains', 'mdi:blinds', 'mdi:roller-shade', 'mdi:window-shutter', 'mdi:window-open', 'mdi:garage', 'mdi:gate', 'mdi:awning', 'mdi:garage-variant', 'mdi:blinds-horizontal-closed', 'mdi:window-shutter-cog'],
+  media: ['mdi:television', 'mdi:speaker', 'mdi:projector', 'mdi:cast', 'mdi:music', 'mdi:video', 'mdi:radio', 'mdi:playlist-music', 'mdi:speaker-off', 'mdi:surround-sound', 'mdi:headset', 'mdi:radio-fm', 'mdi:volume-medium', 'mdi:atv'],
+  kitchen_bath: ['mdi:fridge', 'mdi:washing-machine', 'mdi:dishwasher', 'mdi:microwave', 'mdi:stove', 'mdi:kettle', 'mdi:shower', 'mdi:water-boiler', 'mdi:robot-vacuum', 'mdi:thermometer', 'mdi:fridge-outline', 'mdi:toaster-oven', 'mdi:coffee-maker-outline', 'mdi:shower-head', 'mdi:sofa', 'mdi:bed-double'],
+  kitchen_bath: ['mdi:fan', 'mdi:stove', 'mdi:water-boiler', 'mdi:water', 'mdi:shower', 'mdi:radiator', 'mdi:bathtub', 'mdi:solar-power', 'mdi:delete', 'mdi:fire', 'mdi:shower-head'],
+  appliance: ['mdi:fridge-outline', 'mdi:fridge', 'mdi:washing-machine', 'mdi:dishwasher', 'mdi:microwave', 'mdi:stove', 'mdi:kettle', 'mdi:coffee-maker', 'mdi:robot-vacuum', 'mdi:air-purifier', 'mdi:vacuum', 'mdi:sofa', 'mdi:toaster-oven', 'mdi:fan', 'mdi:water-boiler', 'mdi:shower'],
+  energy_storage: ['mdi:solar-panel', 'mdi:solar-power', 'mdi:solar-power-variant', 'mdi:battery', 'mdi:battery-charging', 'mdi:battery-charging-wireless', 'mdi:battery-heart', 'mdi:transmission-tower', 'mdi:ev-station', 'mdi:car-electric', 'mdi:flash', 'mdi:home-battery', 'mdi:lightning-bolt', 'mdi:current-ac'],
+  health_device: ['mdi:heart-pulse', 'mdi:heart', 'mdi:heart-outline', 'mdi:stethoscope', 'mdi:scale-bathroom', 'mdi:thermometer', 'mdi:bed', 'mdi:gauge', 'mdi:water-percent', 'mdi:human', 'mdi:hand-heart', 'mdi:medical-bag', 'mdi:blood-bag', 'mdi:bed-double'],
+  sensor: ['mdi:motion-sensor', 'mdi:thermometer', 'mdi:water', 'mdi:water-percent', 'mdi:smoke-detector', 'mdi:brightness-6', 'mdi:molecule-co-2', 'mdi:gauge', 'mdi:air-filter', 'mdi:eye-off', 'mdi:water-alert', 'mdi:gauge-low', 'mdi:motion-outline', 'mdi:smoke-detector-alert', 'mdi:brightness-3'],
+  security: ['mdi:cctv', 'mdi:lock', 'mdi:shield-home', 'mdi:doorbell', 'mdi:alarm', 'mdi:fire', 'mdi:gate', 'mdi:account', 'mdi:shield-alert', 'mdi:lock-off', 'mdi:cctv-off', 'mdi:bell-alert', 'mdi:fingerprint-off', 'mdi:doorbell-video'],
+  network: ['mdi:router', 'mdi:access-point', 'mdi:server', 'mdi:nas', 'mdi:lan', 'mdi:wifi', 'mdi:monitor', 'mdi:desktop-tower', 'mdi:router-wireless', 'mdi:access-point-network', 'mdi:server-off', 'mdi:ethernet-cable', 'mdi:cloud-alert', 'mdi:dns'],
+  other: ['mdi:tag', 'mdi:devices', 'mdi:home', 'mdi:star', 'mdi:cog', 'mdi:tools', 'mdi:shape', 'mdi:palette', 'mdi:pencil', 'mdi:alert', 'mdi:check'],
+};
+const DT_SUBTYPE_ICONS = {
+  ceiling_light: 'mdi:ceiling-light', desk_lamp: 'mdi:desk-lamp', floor_lamp: 'mdi:floor-lamp',
+  light_strip: 'mdi:led-strip-variant', chandelier: 'mdi:chandelier', night_light: 'mdi:lightbulb-outline',
+  mirror_light: 'mdi:mirror',
+  wall_lamp: 'mdi:wall-sconce', led_light: 'mdi:led-strip-variant', ceiling_lamp: 'mdi:ceiling-light',
+  wall_switch: 'mdi:light-switch', smart_switch: 'mdi:toggle-switch', button_switch: 'mdi:toggle-switch-off',
+  wall_socket: 'mdi:power-socket', smart_plug: 'mdi:power-plug', power_strip: 'mdi:power-plug-outline',
+  wall_ac: 'mdi:air-conditioner', cabinet_ac: 'mdi:air-conditioner', central_ac: 'mdi:hvac', fresh_air: 'mdi:air-filter',
+  electric_curtain: 'mdi:curtains', blind: 'mdi:blinds', roller_shade: 'mdi:roller-shade',
+  garage_door: 'mdi:garage', window: 'mdi:window-closed',
+  tv: 'mdi:television', speaker: 'mdi:speaker', projector: 'mdi:projector', receiver: 'mdi:speaker-multiple',
+  set_top_box: 'mdi:cast', game_console: 'mdi:gamepad',
+  fridge: 'mdi:fridge', washer: 'mdi:washing-machine', dishwasher: 'mdi:dishwasher',
+  microwave: 'mdi:microwave', range_hood: 'mdi:fan', water_heater: 'mdi:water-boiler',
+  purifier: 'mdi:water', bath_heater: 'mdi:shower', exhaust_fan: 'mdi:fan',
+  temp_humidity: 'mdi:thermometer', motion: 'mdi:motion-sensor', door_window: 'mdi:window-closed',
+  smoke: 'mdi:smoke-detector', water_leak: 'mdi:water', illuminance: 'mdi:brightness-6',
+  co2: 'mdi:molecule-co-2', pm25: 'mdi:air-filter', gas: 'mdi:fire',
+  temperature: 'mdi:thermometer', humidity: 'mdi:water-percent',
+  power: 'mdi:flash', energy: 'mdi:meter-electric', voltage: 'mdi:flash-outline',
+  current: 'mdi:current-ac', frequency: 'mdi:sine-wave', pressure: 'mdi:gauge',
+  weight: 'mdi:gauge-low', distance: 'mdi:ruler', water_level: 'mdi:water',
+  air_quality: 'mdi:air-filter', noise: 'mdi:microphone', uv: 'mdi:brightness-6',
+  wind_speed: 'mdi:weather-windy', rainfall: 'mdi:water',
+  camera: 'mdi:cctv', door_lock: 'mdi:lock', alarm_device: 'mdi:alarm', doorbell: 'mdi:doorbell',
+  router: 'mdi:router', access_point: 'mdi:access-point', net_switch: 'mdi:lan',
+  modem: 'mdi:server-network', nas_device: 'mdi:nas', server_device: 'mdi:server',
+  other_misc: 'mdi:tag',
+  spotlight_lamp: 'mdi:spotlight', entry_door: 'mdi:door', appletv: 'mdi:apple',
+  electric_fridge: 'mdi:fridge-outline', freezer: 'mdi:fridge',
+  front_load_washer: 'mdi:washing-machine', top_load_washer: 'mdi:washing-machine',
+  washer_dryer: 'mdi:washing-machine', dryer_appliance: 'mdi:washing-machine-alert',
+  sterilizer_cabinet: 'mdi:microwave', integrated_stove: 'mdi:stove', gas_stove: 'mdi:stove',
+  induction_cooker: 'mdi:stove', rice_cooker: 'mdi:rice', pressure_cooker: 'mdi:pot-steam',
+  stew_cooker: 'mdi:pot-steam', oven_appliance: 'mdi:stove', steam_oven: 'mdi:stove',
+  countertop_dishwasher: 'mdi:dishwasher', hood_appliance: 'mdi:fan',
+  electric_water_heater: 'mdi:water-boiler', gas_water_heater: 'mdi:water-boiler',
+  heat_pump_water_heater: 'mdi:water-boiler', solar_water_heater: 'mdi:solar-power',
+  water_dispenser: 'mdi:water', home_water_purifier: 'mdi:water',
+  air_purifier: 'mdi:air-purifier', electric_fan: 'mdi:fan', circulation_fan: 'mdi:fan',
+  humidifier_appliance: 'mdi:air-humidifier', dehumidifier: 'mdi:water-percent',
+  space_heater: 'mdi:radiator', bath_heater_appliance: 'mdi:shower',
+  vacuum_cleaner: 'mdi:vacuum', robot_vacuum_cleaner: 'mdi:robot-vacuum',
+  floor_washer: 'mdi:vacuum', electric_iron: 'mdi:iron', garment_steamer: 'mdi:iron',
+  hairdryer: 'mdi:hair-dryer', electric_toothbrush: 'mdi:human', fascia_gun: 'mdi:human',
+  massage_chair: 'mdi:sofa', foot_bath: 'mdi:bathtub', electric_blanket: 'mdi:bed-double',
+  electric_kettle: 'mdi:kettle', coffee_machine: 'mdi:coffee-maker',
+  soy_milk_maker: 'mdi:blender', high_speed_blender: 'mdi:blender', juicer: 'mdi:blender',
+  air_fryer: 'mdi:stove', multi_cooker: 'mdi:pot-steam', toaster_appliance: 'mdi:toaster',
+  mite_remover: 'mdi:robot-vacuum', window_cleaning_robot: 'mdi:robot-vacuum',
+  smart_toilet: 'mdi:bathtub', smart_toilet_seat: 'mdi:bathtub',
+  towel_warmer: 'mdi:radiator', shoe_washer: 'mdi:washing-machine', fan_heater: 'mdi:fan',
+
+  downlight: 'mdi:ceiling-light', track_lamp: 'mdi:track-light', ambient_lamp: 'mdi:led-strip-variant',
+  cabinet_lamp: 'mdi:led-strip', outdoor_lamp: 'mdi:outdoor-lamp', garden_lamp: 'mdi:lamp-outline',
+  smart_bulb: 'mdi:lightbulb',
+  dimmer_switch: 'mdi:light-switch', wireless_switch: 'mdi:toggle-switch-outline',
+  scene_panel: 'mdi:light-switch', smart_breaker: 'mdi:electric-switch',
+  usb_socket: 'mdi:usb-port', meter_socket: 'mdi:meter-electric', travel_adapter: 'mdi:power-plug',
+  portable_ac: 'mdi:air-conditioner', duct_ac: 'mdi:hvac',
+  sheer_curtain: 'mdi:curtains', awning_shade: 'mdi:awning', skylight: 'mdi:window-open',
+  soundbar: 'mdi:speaker', smart_speaker: 'mdi:speaker-wireless',
+  projection_screen: 'mdi:projector-screen', media_player_device: 'mdi:play',
+  garbage_disposal: 'mdi:delete', air_cooler: 'mdi:air-conditioner',
+  presence_sensor: 'mdi:account', formaldehyde: 'mdi:molecule-co-2',
+  carbon_monoxide: 'mdi:molecule-co', voc: 'mdi:air-filter', pm10: 'mdi:air-filter',
+  soil_moisture: 'mdi:water',
+  solar_panel_array: 'mdi:solar-panel', solar_inverter: 'mdi:solar-power',
+  storage_battery: 'mdi:battery', ev_charger: 'mdi:ev-station', electric_vehicle: 'mdi:car-electric',
+  emergency_button: 'mdi:alarm', video_doorbell: 'mdi:doorbell-video', door_viewer: 'mdi:doorbell',
+  gateway: 'mdi:router-wireless', nvr_recorder: 'mdi:cctv',
+  weight_scale: 'mdi:scale-bathroom', blood_pressure_monitor: 'mdi:heart-pulse',
+  thermometer_device: 'mdi:thermometer', oximeter: 'mdi:heart-pulse',
+  heart_rate_monitor: 'mdi:heart', sleep_monitor: 'mdi:bed',
+  glucose_meter: 'mdi:water', body_fat_scale: 'mdi:gauge',
+};
+let DT_ICON_AUTO = '';
+let DT_ICON_RECOMMENDED = '';
+
+function dtTypeByCode(code) {
+  const c = String(code || '').trim().toLowerCase();
+  return DT_TYPES.find(t => String(t.code || '') === c) || null;
+}
+function dtTypeByValue(value) {
+  const v = String(value || '').trim();
+  if (!v) return null;
+  return DT_TYPES.find(t => String(t.name || '') === v)
+    || DT_TYPES.find(t => String(t.code || '') === v.toLowerCase()) || null;
+}
+function dtMajors() {
+  return DT_TYPES.filter(t => String(t.parent_code || '') === '');
+}
+function dtSubtypesOf(majorValue) {
+  const m = dtTypeByValue(majorValue);
+  if (!m || String(m.parent_code || '')) return [];
+  return DT_TYPES.filter(t => String(t.parent_code || '') === String(m.code || ''));
+}
+async function dtEnsureTypes(force) {
+  if (!force && DT_TYPES.length) { dtFillFormTypeSelects(); return DT_TYPES; }
+  try {
+    const resp = await fetch(DEVICE_TYPES_API);
+    const j = await resp.json();
+    if (j && j.success && Array.isArray(j.types)) DT_TYPES = j.types;
+  } catch (e) { /* 字典不可用时表单退化为未分类 */ }
+  dtFillFormTypeSelects();
+  return DT_TYPES;
+}
+function dtFillMajorSelect(selected) {
+  const sel = document.getElementById('devType');
+  if (!sel) return;
+  const curRaw = selected !== undefined ? String(selected || '').trim() : sel.value;
+  const curRow = dtTypeByValue(curRaw);
+  const curName = (curRow && !curRow.parent_code) ? curRow.name : '';
+  const majors = dtMajors().filter(t => Number(t.enabled || 0) !== 0 || t.name === curName);
+  let h = '<option value="">（未分类）</option>';
+  majors.forEach(t => { h += '<option value="' + escAttr(t.name) + '">' + escHtml(t.name) + '</option>'; });
+  sel.innerHTML = h;
+  sel.value = majors.some(t => t.name === curName) ? curName : '';
+}
+function dtFillSubtypeSelect(majorValue, selected) {
+  const sel = document.getElementById('devSubtype');
+  if (!sel) return;
+  const mRow = dtTypeByValue(majorValue);
+  const major = (mRow && !mRow.parent_code) ? mRow : null;
+  const curRaw = selected !== undefined ? String(selected || '').trim() : sel.value;
+  const curRow = dtTypeByValue(curRaw);
+  const curName = (curRow && major && curRow.parent_code === major.code) ? curRow.name : '';
+  const subs = major
+    ? dtSubtypesOf(major.name).filter(t => Number(t.enabled || 0) !== 0 || t.name === curName)
+    : [];
+  let h = '<option value="">（未分类）</option>';
+  subs.forEach(t => { h += '<option value="' + escAttr(t.name) + '">' + escHtml(t.name) + '</option>'; });
+  sel.innerHTML = h;
+  sel.value = subs.some(t => t.name === curName) ? curName : '';
+  sel.disabled = !major || !subs.length;
+}
+function dtFillFormTypeSelects() {
+  const mSel = document.getElementById('devType');
+  const sSel = document.getElementById('devSubtype');
+  if (!mSel || !sSel) return;
+  const m = mSel.value || '';
+  const s = sSel.value || '';
+  dtFillMajorSelect(m);
+  dtFillSubtypeSelect(mSel.value || '', s);
+  dtSyncIconForType(false);
+}
+function dtApplyFormTypes(major, sub) {
+  const mSel = document.getElementById('devType');
+  if (!mSel) return;
+  const mRow = dtTypeByValue(major);
+  const majorName = (mRow && !mRow.parent_code) ? mRow.name : '';
+  dtFillMajorSelect(majorName);
+  const sRow = dtTypeByValue(sub);
+  const mNow = dtTypeByValue(mSel.value || '');
+  const subName = (sRow && mNow && sRow.parent_code === mNow.code) ? sRow.name : '';
+  dtFillSubtypeSelect(mSel.value || '', subName);
+  dtSyncIconForType(true);
+}
+function onDevTypeChange() {
+  const mSel = document.getElementById('devType');
+  dtFillSubtypeSelect(mSel ? mSel.value : '', '');
+  dtSyncIconForType(true);
+}
+function onDevSubtypeChange() {
+  dtSyncIconForType(true);
+}
+function dtIconContext() {
+  const mSel = document.getElementById('devType');
+  const sSel = document.getElementById('devSubtype');
+  const mRow = mSel ? dtTypeByValue(mSel.value) : null;
+  const majorOk = (mRow && !mRow.parent_code) ? mRow : null;
+  const majorCode = majorOk ? String(majorOk.code || '') : '';
+  const sRow = sSel ? dtTypeByValue(sSel.value) : null;
+  const subOk = (sRow && sRow.parent_code && sRow.parent_code === majorCode) ? sRow : null;
+  const subCode = subOk ? String(subOk.code || '') : '';
+  const subIcon = subCode ? (DT_SUBTYPE_ICONS[subCode] || '') : '';
+  const majorDefault = majorCode ? (DT_ICON_DEFAULTS[majorCode] || '') : '';
+  const majorCands = (majorCode && DT_ICON_CANDIDATES[majorCode]) ? DT_ICON_CANDIDATES[majorCode] : (DT_ICON_CANDIDATES.other || []);
+  const candidates = [];
+  [subIcon, majorDefault].concat(majorCands, DT_ICON_CANDIDATES.other || []).forEach(function (ic) {
+    if (ic && candidates.indexOf(ic) < 0) candidates.push(ic);
+  });
+  return {
+    majorCode: majorCode, subCode: subCode, majorDefault: majorDefault, subIcon: subIcon,
+    recommended: subIcon || majorDefault || '', candidates: candidates.slice(0, 14),
+  };
+}
+function dtRenderIconCandidates() {
+  const box = document.getElementById('devIconCandidates');
+  if (!box) return;
+  const input = document.getElementById('devDeviceIcon');
+  const ctx = dtIconContext();
+  DT_ICON_RECOMMENDED = ctx.recommended || '';
+  const cur = input ? String(input.value || '').trim().toLowerCase() : '';
+  const svgFn = (typeof window !== 'undefined' && window.HdsIconPicker && window.HdsIconPicker.svg)
+    ? window.HdsIconPicker.svg : null;
+  let h = '';
+  ctx.candidates.forEach(function (ic) {
+    const svg = svgFn ? svgFn(ic, 20) : '';
+    h += '<button type="button" class="dt-icon-cand' + (cur === ic ? ' on' : '') + '"'
+      + ' data-icon="' + escAttr(ic) + '" title="' + escAttr(ic) + '"'
+      + ' onclick="dtPickIcon(this.getAttribute(\'data-icon\'))">'
+      + (svg || '<span style="font-size:10px">' + escHtml(ic.replace(/^mdi:/, '')) + '</span>')
+      + '</button>';
+  });
+  box.innerHTML = h;
+}
+function dtSyncIconForType(autoFill) {
+  const input = document.getElementById('devDeviceIcon');
+  const ctx = dtIconContext();
+  DT_ICON_RECOMMENDED = ctx.recommended || '';
+  if (autoFill && input) {
+    const cur = String(input.value || '').trim().toLowerCase();
+    if (!cur || cur === String(DT_ICON_AUTO || '').toLowerCase()) {
+      const next = ctx.recommended || '';
+      if (next) {
+        input.value = next;
+        DT_ICON_AUTO = next;
+        if (typeof window !== 'undefined' && window.HdsIconPicker && window.HdsIconPicker.syncPreview) {
+          window.HdsIconPicker.syncPreview(input);
+        }
+      }
+    }
+  }
+  dtRenderIconCandidates();
+}
+function dtPickIcon(icon) {
+  const input = document.getElementById('devDeviceIcon');
+  if (!input || !icon) return;
+  input.value = String(icon);
+  DT_ICON_AUTO = '';
+  if (typeof window !== 'undefined' && window.HdsIconPicker && window.HdsIconPicker.syncPreview) {
+    window.HdsIconPicker.syncPreview(input);
+  }
+  dtRenderIconCandidates();
+}
+function onDevIconInput() {
+  DT_ICON_AUTO = '';
+  dtRenderIconCandidates();
+}
+function dtResetFormTypeAndIcon() {
+  const input = document.getElementById('devDeviceIcon');
+  if (input) {
+    input.value = '';
+    if (typeof window !== 'undefined' && window.HdsIconPicker && window.HdsIconPicker.syncPreview) {
+      window.HdsIconPicker.syncPreview(input);
+    }
+  }
+  DT_ICON_AUTO = '';
+  const mSel = document.getElementById('devType');
+  if (mSel) dtFillMajorSelect('');
+  dtFillSubtypeSelect('', '');
+  dtSyncIconForType(false);
+}
+async function openDeviceCreateForm() {
+  if (!DEVICE_EDITING) await dtEnsureTypes();
+  toggleCreateSection('devCreateSection', 'devCreateToggle',
+    '➕ 添加设备类实体', '✕ 收起添加', 'devEntity');
+  dtRenderIconCandidates();
+}
+
+function _dtSelectedMajor() {
+  const sel = document.getElementById('dtParentSel');
+  return String(DT_SELECTED_MAJOR || (sel && sel.value) || '').trim();
+}
+function openDeviceTypeModal() {
+  const sec = document.getElementById('devTypeSection');
+  if (!sec) return;
+  if (typeof HdsModal !== 'undefined' && HdsModal.hasNode(sec)) { HdsModal.close(); return; }
+  dtCancelEdit();
+  HdsModal.open({
+    nodes: [sec], width: 920, focusId: 'dtCode',
+    titleEl: sec.querySelector('.eg-editor-title'),
+  });
+  switchDevTypeTab('dict');
+  const resEl = document.getElementById('dtBackfillResult');
+  if (resEl) resEl.textContent = '';
+  dtLoadModalTypes();
+}
+async function dtLoadModalTypes() {
+  const majorList = document.getElementById('dtMajorList');
+  if (majorList) majorList.innerHTML = '<div class="dt-empty">加载中…</div>';
+  await dtEnsureTypes(true);
+  if (!DT_SELECTED_MAJOR) {
+    const first = dtMajors()[0];
+    DT_SELECTED_MAJOR = first ? String(first.code || '') : '';
+  }
+  dtRenderModal();
+}
+function switchDevTypeTab(tab) {
+  const isBf = tab === 'backfill';
+  const dictBox = document.getElementById('devTypeDictBox');
+  const bfBox = document.getElementById('devTypeBackfillBox');
+  if (dictBox) dictBox.style.display = isBf ? 'none' : '';
+  if (bfBox) bfBox.style.display = isBf ? '' : 'none';
+  const t1 = document.getElementById('devTypeTabDict');
+  const t2 = document.getElementById('devTypeTabBackfill');
+  if (t1) t1.classList.toggle('active', !isBf);
+  if (t2) t2.classList.toggle('active', isBf);
+}
+function dtRenderModal() {
+  const majors = dtMajors();
+  if (!DT_SELECTED_MAJOR || !majors.some(t => String(t.code) === DT_SELECTED_MAJOR)) {
+    DT_SELECTED_MAJOR = majors[0] ? String(majors[0].code || '') : '';
+  }
+  dtRenderMajorList();
+  const psel = document.getElementById('dtParentSel');
+  if (psel) {
+    psel.innerHTML = majors.map(t =>
+      '<option value="' + escAttr(t.code) + '">' + escHtml(t.name) + '（' + escHtml(t.code) + '）</option>'
+    ).join('');
+    psel.value = DT_SELECTED_MAJOR || '';
+  }
+  dtRenderMinorList();
+}
+function _dtBadges(t) {
+  const out = [];
+  if (Number(t.builtin || 0) === 1) out.push('<span class="dt-badge builtin">内置</span>');
+  if (Number(t.enabled || 0) === 0) out.push('<span class="dt-badge off">已停用</span>');
+  const cfg = Number(t.config_count || 0), hist = Number(t.history_count || 0);
+  if (cfg || hist) out.push('<span class="dt-badge" title="设备配置 / 历史记录引用数">用 ' + cfg + ' / 史 ' + hist + '</span>');
+  return out.join('');
+}
+function _dtRowHtml(t, scope) {
+  const code = String(t.code || '');
+  const isBuiltin = Number(t.builtin || 0) === 1;
+  const enabled = Number(t.enabled || 0) !== 0;
+  const isMajor = scope === 'major';
+  const active = isMajor && code === String(DT_SELECTED_MAJOR || '');
+  return '<div class="dt-row' + (isMajor ? ' clickable' : '') + (active ? ' active' : '') + '"'
+    + (isMajor ? ' onclick="dtSelectMajor(\'' + escJsAttr(code) + '\')" title="点击查看该大类型下的小类型"' : '')
+    + '><div class="dt-row-main"><span class="dt-row-name">' + escHtml(t.name || code) + '</span>'
+    + _dtBadges(t) + '</div>'
+    + '<div class="dt-row-actions">'
+    + '<button class="btn-accent" onclick="event.stopPropagation();dtStartEdit(\'' + escJsAttr(scope) + '\',\'' + escJsAttr(code) + '\')">编辑</button>'
+    + '<button class="btn-accent" onclick="event.stopPropagation();dtToggleEnabled(\'' + escJsAttr(code) + '\',' + (enabled ? 'false' : 'true') + ')">' + (enabled ? '停用' : '启用') + '</button>'
+    + (isBuiltin ? '' : '<button class="btn-del" onclick="event.stopPropagation();dtDeleteType(\'' + escJsAttr(code) + '\')">删除</button>')
+    + '</div></div>';
+}
+function dtRenderMajorList() {
+  const box = document.getElementById('dtMajorList');
+  if (!box) return;
+  const majors = dtMajors();
+  box.innerHTML = majors.length ? majors.map(t => _dtRowHtml(t, 'major')).join('')
+    : '<div class="dt-empty">暂无大类型</div>';
+}
+function dtRenderMinorList() {
+  const box = document.getElementById('dtMinorList');
+  if (!box) return;
+  const list = dtSubtypesOf(DT_SELECTED_MAJOR);
+  box.innerHTML = list.length ? list.map(t => _dtRowHtml(t, 'minor')).join('')
+    : '<div class="dt-empty">该大类型下暂无小类型</div>';
+}
+function dtSelectMajor(code) {
+  const next = String(code || '');
+  if (!next) return;
+  DT_SELECTED_MAJOR = next;
+  dtCancelEdit();
+  const psel = document.getElementById('dtParentSel');
+  if (psel && psel.value !== next) psel.value = next;
+  dtRenderMajorList();
+  dtRenderMinorList();
+}
+function dtCancelEdit() {
+  DT_EDITING = null;
+  ['dtCode', 'dtName', 'dtSubCode', 'dtSubName'].forEach(function (id) {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  const s1 = document.getElementById('dtSort'); if (s1) s1.value = '100';
+  const s2 = document.getElementById('dtSubSort'); if (s2) s2.value = '100';
+  const c1 = document.getElementById('dtCode'); if (c1) c1.disabled = false;
+  const c2 = document.getElementById('dtSubCode'); if (c2) c2.disabled = false;
+  const b1 = document.getElementById('dtSaveBtn'); if (b1) b1.textContent = '＋ 新增';
+  const b2 = document.getElementById('dtSubSaveBtn'); if (b2) b2.textContent = '＋ 新增';
+  const x1 = document.getElementById('dtCancelBtn'); if (x1) x1.style.display = 'none';
+  const x2 = document.getElementById('dtSubCancelBtn'); if (x2) x2.style.display = 'none';
+}
+function dtStartEdit(scope, code) {
+  const t = dtTypeByCode(code);
+  if (!t) return;
+  dtCancelEdit();
+  DT_EDITING = { scope: scope, code: code };
+  const isMajor = scope === 'major';
+  const nameEl = document.getElementById(isMajor ? 'dtName' : 'dtSubName');
+  const sortEl = document.getElementById(isMajor ? 'dtSort' : 'dtSubSort');
+  const codeEl = document.getElementById(isMajor ? 'dtCode' : 'dtSubCode');
+  if (nameEl) nameEl.value = t.name || '';
+  if (sortEl) sortEl.value = (t.sort_order !== undefined && t.sort_order !== null) ? t.sort_order : 100;
+  if (codeEl) { codeEl.value = code; codeEl.disabled = true; }
+  const saveBtn = document.getElementById(isMajor ? 'dtSaveBtn' : 'dtSubSaveBtn');
+  if (saveBtn) saveBtn.textContent = '💾 保存修改';
+  const cancelBtn = document.getElementById(isMajor ? 'dtCancelBtn' : 'dtSubCancelBtn');
+  if (cancelBtn) cancelBtn.style.display = '';
+  DT_SELECTED_MAJOR = isMajor ? code : String(t.parent_code || DT_SELECTED_MAJOR || '');
+  const psel = document.getElementById('dtParentSel');
+  if (psel) psel.value = DT_SELECTED_MAJOR;
+  dtRenderMajorList();
+  dtRenderMinorList();
+}
+async function dtPostAction(payload, okMsg) {
+  try {
+    const resp = await fetch(DEVICE_TYPES_API, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const j = await resp.json();
+    if (!j || !j.success) {
+      const msg = (j && j.error) || ('操作失败（' + resp.status + '）');
+      showToast(msg, false);
+      await HdsDialog.alert('操作失败：' + msg);
+      return null;
+    }
+    if (Array.isArray(j.types)) DT_TYPES = j.types;
+    if (okMsg) showToast(okMsg, true);
+    return j;
+  } catch (e) {
+    showToast('请求失败：' + e, false);
+    return null;
+  }
+}
+async function dtSaveMajor() {
+  const name = ((document.getElementById('dtName') || {}).value || '').trim();
+  const editing = (DT_EDITING && DT_EDITING.scope === 'major') ? DT_EDITING.code : '';
+  if (!name) { showToast('请填写名称', false); return; }
+  // 编码不在界面显示（后端自动生成内部标识）；排序值也不显示（新建默认 100，编辑保留原值）
+  const payload = editing
+    ? { action: 'update', code: editing, name: name }
+    : { action: 'create', parent_code: '', name: name };
+  const j = await dtPostAction(payload, editing ? '已保存大类型' : '已新增大类型');
+  if (!j) return;
+  if (!editing && j.data && j.data.code) DT_SELECTED_MAJOR = String(j.data.code);
+  dtCancelEdit();
+  dtRenderModal();
+  dtFillFormTypeSelects();
+}
+async function dtSaveMinor() {
+  const parent = _dtSelectedMajor();
+  const name = ((document.getElementById('dtSubName') || {}).value || '').trim();
+  const editing = (DT_EDITING && DT_EDITING.scope === 'minor') ? DT_EDITING.code : '';
+  if (!editing && !parent) { showToast('请先选择所属大类型', false); return; }
+  if (!name) { showToast('请填写名称', false); return; }
+  // 编码不在界面显示（后端自动生成内部标识）；排序值也不显示（新建默认 100，编辑保留原值）
+  const payload = editing
+    ? { action: 'update', code: editing, name: name }
+    : { action: 'create', parent_code: parent, name: name };
+  const j = await dtPostAction(payload, editing ? '已保存小类型' : '已新增小类型');
+  if (!j) return;
+  dtCancelEdit();
+  dtRenderModal();
+  dtFillFormTypeSelects();
+}
+async function dtToggleEnabled(code, enabled) {
+  const j = await dtPostAction({ action: 'update', code: code, enabled: !!enabled }, enabled ? '已启用' : '已停用');
+  if (!j) return;
+  dtRenderModal();
+  dtFillFormTypeSelects();
+}
+async function dtDeleteType(code) {
+  if (!await HdsDialog.confirm('确定删除自定义类型 ' + code + ' ？（内置类型不可删；被设备或历史引用时会被后端拒绝）')) return;
+  const j = await dtPostAction({ action: 'delete', code: code }, '已删除类型');
+  if (!j) return;
+  if (DT_EDITING && DT_EDITING.code === code) dtCancelEdit();
+  dtRenderModal();
+  dtFillFormTypeSelects();
+}
+async function dtRunBackfill(preview) {
+  const modeEl = document.querySelector('input[name="dtBfMode"]:checked');
+  const mode = modeEl ? modeEl.value : 'missing';
+  const prefill = !!(document.getElementById('dtBfPrefill') || {}).checked;
+  const resEl = document.getElementById('dtBackfillResult');
+  if (!preview) {
+    const ok = await HdsDialog.confirm(
+      '按最新设备配置回填 device_history 类型：\n模式：' + (mode === 'all' ? '全部按最新配置覆盖' : '仅补空白')
+      + (prefill ? '\n同时按实体域预填未分类设备配置' : '') + '\n\n继续？');
+    if (!ok) return;
+  }
+  if (resEl) resEl.textContent = preview ? '预览中…' : '回填中…';
+  try {
+    const resp = await fetch(DEVICE_TYPES_BACKFILL_API, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: mode, prefill_config: prefill, preview: !!preview }),
+    });
+    const j = await resp.json();
+    if (!j || !j.success) {
+      const msg = (j && j.error) || ('回填失败（' + resp.status + '）');
+      if (resEl) resEl.textContent = '失败：' + msg;
+      showToast(msg, false);
+      return;
+    }
+    const txt = (preview ? '🔍 预览（未写入）：' : '✅ 回填完成：')
+      + '设备配置 ' + (j.configs_with_type || 0) + '/' + (j.configs_total || 0) + ' 台有类型'
+      + (j.configs_prefilled ? '（' + (preview ? '将' : '已') + '预填 ' + j.configs_prefilled + ' 台）' : '')
+      + '，历史记录 ' + (preview ? '将更新 ' : '更新 ') + (j.history_updated || 0) + ' 行';
+    if (resEl) resEl.textContent = txt;
+    showToast(txt, true);
+    if (!preview) {
+      await dtEnsureTypes(true);
+      dtRenderModal();
+      dtFillFormTypeSelects();
+      loadEntities('device');
+    }
+  } catch (e) {
+    if (resEl) resEl.textContent = '请求失败：' + e;
+  }
+}
+
 /** 点击设备表「编辑」→ 打开「🧩 表单添加」并回填该设备的现有配置 */
-function editDeviceEntity(entityId) {
+async function editDeviceEntity(entityId) {
   const e = DEVICE_ENTS_CACHE.find(x => x.entity_id === entityId);
   if (!e) { showToast('未找到该设备的配置', false); return; }
   DEVICE_EDITING = entityId;
   // 确保添加/编辑表单区已展开（默认隐藏）
   toggleCreateSection('devCreateSection', 'devCreateToggle',
     '➕ 添加设备类实体', '✕ 收起添加', 'devEntity', true);
-  // 切到表单模式
-  switchDeviceAddMode('form');
-  const b = document.getElementById('devModeBtnBatch');
-  const f = document.getElementById('devModeBtnForm');
-  if (b) b.classList.remove('active');
-  if (f) f.classList.add('active');
+  await dtEnsureTypes();
   // 回填
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
   set('devRoom', e.room || '');
   set('devName', e.device_name || e.friendly_name || '');
   set('devEntity', e.entity_id || '');
+  dtApplyFormTypes(e.device_type || '', e.device_subtype || '');
+  const _devIconEl = document.getElementById('devDeviceIcon');
+  if (_devIconEl) {
+    if (e.device_icon) _devIconEl.value = e.device_icon;
+    if (typeof window !== 'undefined' && window.HdsIconPicker && window.HdsIconPicker.syncPreview) {
+      window.HdsIconPicker.syncPreview(_devIconEl);
+    }
+  }
+  dtRenderIconCandidates();
   const onVals = _fpParseJsonArr(e.on_values);
   const offVals = _fpParseJsonArr(e.off_values);
   let mode = 'default';
@@ -2807,23 +3471,13 @@ function cancelEditDevice() {
   if (a0) a0.checked = true;
   const r0 = document.querySelector('input[name="devEntityState"][value="0"]');
   if (r0) r0.checked = true;
+  dtResetFormTypeAndIcon();
   onDevEntityChange();
   onDevEntityStateChange();
   const bar = document.getElementById('devEditBar');
   if (bar) bar.style.display = 'none';
   const title = document.getElementById('devFormTitle');
   if (title) title.textContent = '添加设备类实体';
-}
-
-function switchDeviceAddMode(mode) {
-  const b = document.getElementById('deviceBatchBox');
-  const f = document.getElementById('deviceFormBox');
-  const bb = document.getElementById('devModeBtnBatch');
-  const bf = document.getElementById('devModeBtnForm');
-  if (b) b.style.display = mode === 'batch' ? '' : 'none';
-  if (f) f.style.display = mode === 'form' ? '' : 'none';
-  if (bb) bb.classList.toggle('active', mode === 'batch');
-  if (bf) bf.classList.toggle('active', mode === 'form');
 }
 
 /** 空调实体(climate.*)专用限制：禁用并强制「状态判定=默认」「属性快照=不记录」 */
@@ -2844,6 +3498,16 @@ function onDevEntityChange() {
   }
   const hint = document.getElementById('devClimateHint');
   if (hint) hint.style.display = isClimate ? '' : 'none';
+  // 新建时按实体域自动预选大类型（用户已选则不覆盖；小类型保持未选）
+  if (!DEVICE_EDITING) {
+    const mSel = document.getElementById('devType');
+    if (mSel && !mSel.value && eid.indexOf('.') > 0) {
+      const dom = eid.split('.')[0];
+      const guess = DT_DOMAIN_MAJOR[dom] || '';
+      const guessRow = guess ? dtTypeByValue(guess) : null;
+      if (guessRow) dtApplyFormTypes(guessRow.name, '');
+    }
+  }
   onDevStateModeChange();
   onDevAttrModeChange();
 }
@@ -2967,6 +3631,8 @@ async function saveDeviceForm() {
   const esMode = (document.querySelector('input[name="devEntityState"]:checked') || {}).value || '0';
   const body = {
     entity_id, category: 'device', room: v('devRoom'), device_name: v('devName'),
+    device_type: v('devType'), device_subtype: v('devSubtype'),
+    device_icon: v('devDeviceIcon'),
     // ★ 用电量配置三选一：前端已互斥清空，后端再按同样优先级归一化兜底
     power_rating: parseFloat(v('devPowerRating')) || 0,
     power_live_entity: v('devPowerLiveEntity'),
@@ -3021,6 +3687,7 @@ async function saveDeviceForm() {
         if (a0) a0.checked = true;
         const r0 = document.querySelector('input[name="devEntityState"][value="0"]');
         if (r0) r0.checked = true;
+        dtResetFormTypeAndIcon();
         onDevStateModeChange();
         onDevAttrModeChange();
         onDevEntityStateChange();
@@ -3033,66 +3700,6 @@ async function saveDeviceForm() {
   } catch (e) {
     if (out) out.textContent = '❌ 请求失败：' + e;
   }
-}
-
-async function addDeviceEntities() {
-  const raw = document.getElementById('txtDevice').value.trim();
-  if (!raw) { showToast('请输入设备实体', false); return; }
-
-  const lines = raw.split('\n').filter(l => l.trim());
-  let added = 0, fail = 0;
-
-  for (const line of lines) {
-    // 去掉行尾注释（# 后的内容）
-    const cleanLine = line.split('#')[0].trim();
-    if (!cleanLine) continue;
-    const parts = cleanLine.split(',').map(p => p.trim());
-    let room = '', device_name = '', entity_id = '', power_entity = '', power_rating = 0;
-
-    if (parts[0].includes('.')) {
-      // 旧格式：entity_id[, power_entity|power_rating]
-      entity_id = parts[0];
-      if (parts.length >= 2 && parts[1]) {
-        if (parts[1].includes('.')) { power_entity = parts[1]; }
-        else { power_rating = parseFloat(parts[1]) || 0; }
-      }
-    } else if (parts.length >= 4 || (parts.length >= 3 && !parts[1].includes('.'))) {
-      // 新格式：room, device_name, entity_id[, power_entity|power_rating]
-      room = parts[0];
-      device_name = parts[1] || '';
-      entity_id = parts[2] || '';
-      if (parts.length >= 4 && parts[3]) {
-        if (parts[3].includes('.')) { power_entity = parts[3]; }
-        else { power_rating = parseFloat(parts[3]) || 0; }
-      }
-    } else {
-      // 旧新格式：room, entity_id[, power_entity|power_rating]
-      room = parts[0];
-      if (parts.length < 2 || !parts[1]) continue;
-      entity_id = parts[1];
-      if (parts.length >= 3 && parts[2]) {
-        if (parts[2].includes('.')) { power_entity = parts[2]; }
-        else { power_rating = parseFloat(parts[2]) || 0; }
-      }
-    }
-    if (!entity_id) continue;
-
-    const bodyData = { entity_id, category: 'device', room, device_name };
-    if (power_entity) { bodyData.power_entity = power_entity; }
-    if (power_rating > 0) { bodyData.power_rating = power_rating; }
-
-    try {
-      const resp = await fetch(CONFIG_API, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(bodyData)
-      });
-      const json = await resp.json();
-      json.success ? added++ : fail++;
-    } catch(e) { fail++; }
-  }
-  showToast('设备添加完成: ' + added + ' 成功, ' + fail + ' 失败', fail === 0);
-  if (added > 0) { document.getElementById('txtDevice').value = ''; loadEntities('device'); }
 }
 
 async function addEnvEntities() {
@@ -3144,6 +3751,74 @@ async function addEnvEntities() {
   showToast('传感器添加完成: ' + added + ' 成功, ' + fail + ' 失败', fail === 0);
   if (added > 0) { document.getElementById('txtEnv').value = ''; loadEntities('env'); }
 }
+// 传感器类「添加/编辑」表单：新建时重置并打开弹窗
+function toggleEnvCreate(force) {
+  const sec = document.getElementById('envCreateSection');
+  if (!sec) return;
+  const willOpen = (force === undefined)
+    ? !(typeof HdsModal !== 'undefined' && HdsModal && HdsModal.hasNode(sec))
+    : !!force;
+  if (willOpen) resetEnvForm();
+  toggleCreateSection('envCreateSection', 'envCreateToggle',
+    '➕ 添加传感器类实体', '✕ 收起添加', 'envEntity', force);
+}
+
+function resetEnvForm() {
+  ENV_EDITING = '';
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+  set('envEntity', '');
+  set('envRoom', '');
+  set('envInterval', '30');
+  const mt = document.getElementById('envMetricType'); if (mt) mt.value = 'temperature';
+  const rm = document.getElementById('envRoundMinute'); if (rm) rm.checked = false;
+  const dp = document.getElementById('envDecimalPlaces'); if (dp) dp.value = '';
+  const en = document.getElementById('envEnabled'); if (en) en.checked = true;
+  const eid = document.getElementById('envEntity'); if (eid) eid.readOnly = false;
+  const tabs = document.getElementById('envAddModeTabs'); if (tabs) tabs.style.display = 'flex';
+  const title = document.getElementById('envFormTitle'); if (title) title.textContent = '添加传感器类实体';
+  const out = document.getElementById('envFormResult');
+  if (out) { out.textContent = ''; out.style.color = 'var(--text2)'; }
+  try { switchEnvAddMode('form'); } catch (e) { /* ignore */ }
+}
+
+// 传感器类列表「编辑」：复用新建弹窗并回填当前配置
+function editEnvEntity(entityId) {
+  const e = ENV_ENTS_CACHE.find(x => x.entity_id === entityId);
+  if (!e) { showToast('未找到该传感器配置，请先点「🔄 刷新」', false); return; }
+  ENV_EDITING = entityId;
+  toggleCreateSection('envCreateSection', 'envCreateToggle',
+    '➕ 添加传感器类实体', '✕ 收起添加', 'envEntity', true);
+  try { switchEnvAddMode('form'); } catch (err) { /* ignore */ }
+  const tabs = document.getElementById('envAddModeTabs'); if (tabs) tabs.style.display = 'none';
+  const title = document.getElementById('envFormTitle'); if (title) title.textContent = '✏️ 编辑传感器配置';
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+  set('envEntity', e.entity_id || '');
+  const eid = document.getElementById('envEntity'); if (eid) eid.readOnly = true;
+  set('envRoom', e.room || '');
+  set('envInterval', String(e.collect_interval || 30));
+  const mt = document.getElementById('envMetricType');
+  if (mt) {
+    const m = String(e.metric_type || 'temperature');
+    if (!Array.prototype.some.call(mt.options, o => o.value === m)) {
+      const opt = document.createElement('option');
+      opt.value = m; opt.textContent = m;
+      mt.appendChild(opt);
+    }
+    mt.value = m;
+  }
+  const rm = document.getElementById('envRoundMinute');
+  if (rm) rm.checked = Number(e.round_minute) === 1;
+  const dpEl = document.getElementById('envDecimalPlaces');
+  if (dpEl) {
+    const d = Number(e.decimal_places);
+    dpEl.value = (Number.isFinite(d) && d >= 0 && d <= 6) ? String(d) : '';
+  }
+  const en = document.getElementById('envEnabled');
+  if (en) en.checked = Number(e.enabled) !== 0;
+  const out = document.getElementById('envFormResult');
+  if (out) { out.textContent = ''; out.style.color = 'var(--text2)'; }
+}
+
 function switchEnvAddMode(mode) {
   const b = document.getElementById('envBatchBox');
   const f = document.getElementById('envFormBox');
@@ -3161,9 +3836,18 @@ async function saveEnvForm() {
   const metric_type = v('envMetricType') || 'temperature';
   const interval = Math.max(1, parseInt(v('envInterval') || '30', 10) || 30);
   const roundEl = document.getElementById('envRoundMinute');
+  const enabledEl = document.getElementById('envEnabled');
+  const dpRaw = v('envDecimalPlaces');
+  let dpVal = -2;
+  if (dpRaw !== '') {
+    const _dp = parseInt(dpRaw, 10);
+    if (Number.isFinite(_dp) && _dp >= 0 && _dp <= 6) dpVal = _dp;
+  }
   const body = {
     entity_id, category: 'environment', metric_type, room: v('envRoom'),
     collect_interval: interval, round_minute: (roundEl && roundEl.checked) ? 1 : 0,
+    enabled: (enabledEl && !enabledEl.checked) ? 0 : 1,
+    decimal_places: dpVal,
   };
   const out = document.getElementById('envFormResult');
   if (out) { out.textContent = '保存中…'; out.style.color = 'var(--text2)'; }
@@ -3174,10 +3858,8 @@ async function saveEnvForm() {
     });
     const j = await resp.json();
     if (j && j.success) {
-      const msg = '✅ 已保存 ' + entity_id + '（' + metric_type + ' · ' + interval + ' 分钟'
-        + (body.round_minute ? ' · 整分钟对齐' : '') + '）';
-      if (out) { out.textContent = msg; out.style.color = 'var(--green)'; }
-      showToast('传感器已保存', true);
+      showToast(ENV_EDITING ? '传感器配置已更新' : '传感器已保存', true);
+      resetEnvForm();
       loadEntities('env');
       hdsCloseModalFor('envCreateSection');
     } else {
@@ -3530,7 +4212,9 @@ function _moveAttrCreateForm(context) {
   const host = context === 'comm'
     ? document.getElementById('commCreateHost')
     : document.getElementById('sub-attr');
-  if (host && form.parentNode !== host) host.appendChild(form);
+  const canModal = (typeof HdsModal !== 'undefined' && HdsModal);
+  // 弹窗模式下不要把表单从弹窗 body 搬回宿主容器（无 HdsModal 时才走内联兜底）
+  if (!canModal && host && form.parentNode !== host) host.appendChild(form);
   attrFormContext = context === 'comm' ? 'comm' : 'attr';
   const title = document.getElementById('attrCreateTitle');
   if (title) {
@@ -3582,6 +4266,7 @@ function initSubTabsCollapse() {
 }
 
 function switchSubTab(name) {
+  window.__HDS_CURRENT_SUBTAB__ = name;
   document.querySelectorAll('.sub-tab-btn').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.sub-panel').forEach(p => p.classList.remove('active'));
   const btn = document.querySelector(`.sub-tab-btn[onclick*="'${name}'"]`);
@@ -3593,7 +4278,7 @@ function switchSubTab(name) {
   if (name === 'env' && !manageLoaded) { loadEntities(); }
   if (name === 'eventstore') { esLoadConfigs(); }
   if (name === 'attr') { loadAttrTypes(); }
-  if (name === 'comm') { loadCommData(); loadBackfillTypes(); loadCommBackfillStatus(); }
+  if (name === 'comm') { loadCommData(); loadBackfillTypes(); loadCommBackfillStatus(); loadCommAutoSetting(); }
   _moveAttrCreateForm(name === 'comm' ? 'comm' : 'attr');
   if (name === 'xiaoai') { loadXiaoaiConfigs(); }
   if (name === 'media') { loadMediaPlaylists(); }
@@ -3611,6 +4296,9 @@ function switchSubTab(name) {
   if (name === 'automation') { switchAutoSubTab('list'); }
   if (name === 'health') { if (window.HealthUI) window.HealthUI.mount(); }
   if (name === 'billhub') { if (window.BillHubUI) window.BillHubUI.mount(); }
+  if (window.HdsSwitchBar) {
+    try { HdsSwitchBar.refresh('manage', name); } catch (e) {}
+  }
 }
 
 // ==============================
@@ -4115,25 +4803,31 @@ async function loadAttrTypes() {
   listDiv.innerHTML = '<div class="loading">加载中...</div>';
 
   try {
-    const resp = await fetch(ATTR_TYPES_API);
+    const resp = await fetch(ATTR_TYPES_API + '?noCache=1');
     const json = await resp.json();
     if (!json.success) { listDiv.innerHTML = '<div class="empty">加载失败: ' + escHtml(json.error) + '</div>'; return; }
     const allTypes = json.data || [];
     const types = allTypes.filter(t => String(t.mode || '') !== 'comm');
     setSubTabBadge('attr', types.length);
     setSubTabBadge('comm', allTypes.length - types.length);
+    const headHtml = '<div class="eg-head"><h3>📊 属性提取</h3>' +
+      '<div class="eg-head-actions">' +
+      '<button id="attrEnableBtn" class="btn-green" onclick="toggleAttrEnabled()" title="停用后不再定时/事件自动采集；手动「⚡ 触发」仍可用">⏸ 停用自动采集</button>' +
+      '<button class="btn-accent" onclick="manualTriggerAttrAll()" title="立即触发全部属性类型采集" style="background:var(--orange);border-color:var(--orange)">⚡ 触发全部</button>' +
+      '<button class="btn-green" onclick="openAttrCreateModal(\'attr\')">➕ 添加属性提取配置</button>' +
+      '</div></div>' +
+      '<div class="hint" style="margin-top:6px;line-height:1.7' + (types.length ? '' : ';display:none') + '">' +
+      '按实体属性字段定时 / 事件采集（字段快照 · 列表展开 · 混合模式；通讯数据采集中通讯类型），写入独立 <code>attr_*</code> 表。' +
+      '<span id="attrEnableInfo"></span> <span id="attrTriggerInfo"></span></div>';
     if (types.length === 0) {
-      listDiv.innerHTML = '<div class="empty">暂无属性提取配置（通讯类型已移到「📞 通讯数据」）</div>';
+      listDiv.innerHTML = '<div class="section">' + headHtml + '<div class="empty">暂无属性提取配置</div></div>';
+      loadAttrSwitchState();
       return;
     }
 
-    let html = '<div class="section"><h3>已有属性类型 ' +
-      '<button id="attrEnableBtn" onclick="toggleAttrEnabled()" title="停用后不再定时/事件自动采集；手动「⚡ 触发」仍可用" style="margin-left:12px;font-size:12px;padding:4px 10px;border:none;border-radius:4px;cursor:pointer;background:var(--green);color:#fff">⏸ 停用自动采集</button>' +
-      '<span class="info" id="attrEnableInfo" style="margin-left:8px"></span>' +
-      '<button class="btn-accent" onclick="manualTriggerAttrAll()" style="margin-left:12px;font-size:12px;padding:4px 10px;background:var(--orange);border-color:var(--orange)">⚡ 触发全部</button>' +
-      '<span class="info" id="attrTriggerInfo" style="margin-left:8px"></span></h3>';
+    let html = '<div class="section">' + headHtml;
     html += '<div class="table-wrap"><table><thead><tr>';
-    html += '<th>类型名</th><th>模式</th><th>更新方式</th><th>数组路径</th><th>唯一键</th><th>对比</th><th>字段数</th><th>实体数</th><th>实体状态</th><th>本次更新</th><th>上次更新</th><th>操作</th>';
+    html += '<th>采集实体</th><th>类型名</th><th>模式</th><th>更新方式</th><th>数组路径</th><th>唯一键</th><th>对比</th><th>字段数</th><th>实体数</th><th>实体状态</th><th>本次更新</th><th>上次更新</th><th>操作</th>';
     html += '</tr></thead><tbody>';
 
     // 收集所有 entity_id 并批量获取状态
@@ -4153,10 +4847,13 @@ async function loadAttrTypes() {
           return statusBadge(s.status, s.state);
         }).join(' ');
       }
-      let updMethod = '-';
-      if (t.collect_mode === 'event') updMethod = '事件触发';
-      else if (t.collect_mode === 'poll') updMethod = '每' + (t.collect_interval || 30) + '分钟';
+      let updMethod = attrCollectMethodLabel(t.collect_mode, t.collect_interval, t.collect_time, t.collect_weekdays, t.collect_on_start);
       html += '<tr>';
+      html += '<td style="white-space:normal;overflow:visible;text-overflow:clip;max-width:360px;font-size:11px;line-height:1.7">'
+        + (eids.length
+          ? eids.map(id => '<code style="font-size:11px;word-break:break-all">' + escHtml(id) + '</code>').join(' ')
+          : '<span style="color:var(--text2)">-</span>')
+        + '</td>';
       html += '<td><strong>' + escHtml(t.type_name) + '</strong></td>';
       const modeLabel = (t.mode === 'comm') ? '通讯数据'
         : (t.mode === 'list' ? '列表展开' : (t.mode === 'multi' ? '混合模式' : '字段快照'));
@@ -4192,6 +4889,7 @@ let commTokensCache = [];
 
 let commExpandedType = '';
 let commTokenFormOpenType = '';
+let commStateMap = {};
 
 async function loadCommData() {
   const box = document.getElementById('commTypesList');
@@ -4201,7 +4899,9 @@ async function loadCommData() {
   let tokens = [];
   try {
     const [tr, kr] = await Promise.all([
-      HdsBoot.fetchJSON(ATTR_TYPES_API),
+      // 必须直连原接口取实时完整数据（首屏聚合的 attr_types 是精简缓存，
+      // 缺 entity_ids/collect_time 且不会随配置保存刷新）
+      fetch(ATTR_TYPES_API + '?noCache=1').then(r => r.json()),
       // 首屏聚合的 comm_tokens 已脱敏（***），配置面板必须用真实 token
       fetch('/api/ha_data_store/comm/tokens?noCache=1').then(r => r.json()),
     ]);
@@ -4210,11 +4910,17 @@ async function loadCommData() {
       .filter(t => String(t.mode || '') === 'comm');
     tokens = (kj && kj.success ? (kj.tokens || []) : []);
   } catch (e) {
+    const _hint = document.getElementById('commTypesHint');
+    if (_hint) _hint.style.display = 'none';
     box.innerHTML = '<div class="empty">加载失败: ' + escHtml(String(e)) + '</div>';
     return;
   }
   commTypesCache = types;
   commTokensCache = tokens;
+  // 批量获取实体状态（与「📊 属性提取」表格同款展示）
+  const allEids = [];
+  types.forEach(t => { (t.entity_ids || []).forEach(e => allEids.push(e)); });
+  try { commStateMap = await fetchBatchStates(allEids); } catch (e) { commStateMap = {}; }
   setSubTabBadge('comm', commTypesCache.length);
   renderCommTypes();
 }
@@ -4237,23 +4943,74 @@ function commRowClick(ev, typeName) {
 function renderCommTypes() {
   const box = document.getElementById('commTypesList');
   if (!box) return;
+  // 无数据时只显示 empty 提示，隐藏说明文字
+  const hint = document.getElementById('commTypesHint');
+  if (hint) hint.style.display = commTypesCache.length ? '' : 'none';
   if (!commTypesCache.length) {
     box.innerHTML = '<div class="empty">暂无通讯采集；点「＋ 新增采集」创建实体采集类型。</div>';
     return;
   }
   let h = '<div class="table-wrap"><table class="auto-fit comm-table"><thead><tr>'
-    + '<th>类型</th><th>最后更新</th><th>数据源</th>'
-    + '<th class="comm-ops-head">操作</th>'
+    + '<th>采集实体</th><th>类型名</th><th>模式</th><th>更新方式</th>'
+    + '<th>数组路径</th><th>唯一键</th><th>对比</th><th>字段数</th>'
+    + '<th>实体数</th><th>实体状态</th><th>POST 上报</th><th>数据源</th>'
+    + '<th>本次更新</th><th>上次更新</th><th class="comm-ops-head">操作</th>'
     + '</tr></thead><tbody>';
   commTypesCache.forEach(t => {
     const name = String(t.type_name || '');
     const eids = t.entity_ids || [];
     const tokens = commTokensCache.filter(x => String(x.type_name || '') === name);
     const expanded = commExpandedType === name;
+    const fm = (t.field_mapping && typeof t.field_mapping === 'object') ? t.field_mapping : {};
+    const fieldCount = Object.keys(fm).length;
+    const ef = (t.extra_fields && typeof t.extra_fields === 'object') ? t.extra_fields : {};
+    const efCount = Object.keys(ef).length;
+    const enabledTokens = tokens.filter(x => Number(x.enabled || 0));
+    const lastPost = tokens.reduce((m, x) => {
+      const v = String(x.last_post_at || '');
+      return v > m ? v : m;
+    }, '');
+    const persons = Array.from(new Set(tokens.map(x => String(x.person_key || '').trim()).filter(Boolean)));
+    const stateHtml = eids.length
+      ? eids.map(eid => {
+          const s = commStateMap[eid] || {};
+          return statusBadge(s.status, s.state);
+        }).join(' ')
+      : '<span style="color:var(--text2);font-size:11px">-</span>';
+    const updMethod = attrCollectMethodLabel(t.collect_mode, t.collect_interval, t.collect_time, t.collect_weekdays, t.collect_on_start);
+    const triggerCnt = Number(t.last_trigger_count || 0);
+    const lastTime = fmtTime(t.last_trigger_time || t.last_data_time) || '-';
+    let postCell;
+    if (tokens.length) {
+      postCell = '<button class="btn-accent" style="font-size:11px;padding:2px 8px" title="展开查看 POST 数据源详情" '
+        + 'onclick="commToggleSources(\'' + escJsAttr(name) + '\')">'
+        + 'POST ' + tokens.length + '（启用 ' + enabledTokens.length + '）' + (expanded ? ' ▲' : ' ▼')
+        + '</button>'
+        + (persons.length
+            ? '<div class="comm-detail-hint" style="margin-top:3px">归属人：' + escHtml(persons.join('、')) + '</div>'
+            : '')
+        + '<div class="comm-detail-hint" style="margin-top:2px">最近上报：'
+        + escHtml(lastPost ? fmtTime(lastPost) : '未上报') + '</div>';
+    } else {
+      postCell = '<span class="comm-detail-hint">无 POST</span>';
+    }
     h += '<tr data-comm-type="' + escAttr(name) + '" style="cursor:pointer" '
       + 'onclick="commRowClick(event, \'' + escJsAttr(name) + '\')">'
+      + '<td style="white-space:normal;overflow:visible;text-overflow:clip;max-width:320px;font-size:11px;line-height:1.7">'
+      + (eids.length
+          ? eids.map(id => '<code style="font-size:11px;word-break:break-all">' + escHtml(id) + '</code>').join(' ')
+          : '<span style="color:var(--text2)">-</span>')
+      + '</td>'
       + '<td><strong>' + escHtml(name) + '</strong></td>'
-      + '<td style="font-size:12px;color:var(--text2)">' + escHtml(fmtTime(t.last_trigger_time || t.last_data_time) || '-') + '</td>'
+      + '<td>通讯数据</td>'
+      + '<td>' + escHtml(updMethod) + '</td>'
+      + '<td>' + escHtml(t.array_path || '-') + '</td>'
+      + '<td>' + escHtml(t.key_field || '-') + '</td>'
+      + '<td>' + (t.compare_limit || 30) + '</td>'
+      + '<td>' + fieldCount + (efCount > 0 ? '<span style="color:var(--orange);font-size:11px"> +' + efCount + '附加</span>' : '') + '</td>'
+      + '<td>' + (t.entity_count || eids.length || 0) + '</td>'
+      + '<td>' + stateHtml + '</td>'
+      + '<td>' + postCell + '</td>'
       + '<td><button class="btn-accent" style="font-size:11px;padding:2px 8px" '
       + 'title="展开后显示：实体采集 + POST 上报" '
       + 'onclick="commToggleSources(\'' + escJsAttr(name) + '\')">'
@@ -4262,13 +5019,16 @@ function renderCommTypes() {
       + '<div class="comm-detail-hint" style="margin-top:3px;white-space:normal">'
       + (expanded ? '点击收起数据源' : '点击展开查看多个数据源')
       + '</div></td>'
+      + '<td style="color:var(--green);font-weight:500">'
+      + (triggerCnt > 0 ? '+' + triggerCnt + ' 条' : '<span style="color:var(--text2)">-</span>') + '</td>'
+      + '<td style="font-size:12px;color:var(--text2)" title="配置更新于 ' + escAttr(t.updated_at || '-') + '">' + escHtml(lastTime) + '</td>'
       + '<td class="comm-ops-cell"><div class="comm-ops">'
       + '<button class="comm-op comm-op-trigger" onclick="manualTriggerAttrById(\'' + escJsAttr(name) + '\', this)">⚡ 触发</button>'
       + '<button class="comm-op comm-op-edit" onclick="openAttrEditModal(\'' + escJsAttr(name) + '\')">✏️ 修改</button>'
       + '<button class="comm-op comm-op-del" onclick="deleteAttrType(\'' + escJsAttr(name) + '\')">删除</button>'
       + '</div></td></tr>';
     if (expanded) {
-      h += '<tr class="comm-detail-row"><td colspan="4" class="comm-detail-cell">'
+      h += '<tr class="comm-detail-row"><td colspan="15" class="comm-detail-cell">'
         + '<div class="comm-src-stack">'
         + '<div class="comm-src-card">'
         + '<div class="comm-src-title">实体采集 <span class="comm-detail-hint">'
@@ -4340,7 +5100,41 @@ function renderCommTypes() {
   box.innerHTML = h;
 }
 
+// 属性提取 / 通讯数据「新增配置」统一走弹窗（同一个表单，按 context 切换标题与可选模式）
+function openAttrCreateModal(context) {
+  const ctx = context === 'comm' ? 'comm' : 'attr';
+  _moveAttrCreateForm(ctx);
+  if (typeof cancelAttrConfig === 'function') cancelAttrConfig();
+  const form = document.getElementById('attrCreateForm');
+  if (!form) return;
+  const titleEl = document.getElementById('attrCreateTitle');
+  const modalTitle = ctx === 'comm' ? '添加通讯数据采集' : '添加属性提取配置';
+  if (typeof HdsModal !== 'undefined' && HdsModal) {
+    form.style.display = '';
+    HdsModal.open({
+      titleEl: titleEl,
+      title: modalTitle,
+      width: 940,
+      nodes: [form],
+      focusId: 'attrEntityId',
+    });
+    return;
+  }
+  const host = ctx === 'comm'
+    ? document.getElementById('commCreateHost')
+    : document.getElementById('sub-attr');
+  if (host) {
+    host.style.display = '';
+    if (form.parentNode !== host) host.appendChild(form);
+  }
+  form.style.display = '';
+  if (form.scrollIntoView) {
+    try { form.scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (e) { /* ignore */ }
+  }
+}
+
 function commOpenCreateForm() {
+  if (typeof openAttrCreateModal === 'function') { openAttrCreateModal('comm'); return; }
   _moveAttrCreateForm('comm');
   if (typeof cancelAttrConfig === 'function') cancelAttrConfig();
   const host = document.getElementById('commCreateHost');
@@ -4468,16 +5262,19 @@ function renderAttrSwitchState() {
   if (attrEnabledCache === null) {
     btn.textContent = '⚙ 状态未知';
     btn.style.background = 'var(--text2)';
+    btn.style.borderColor = 'var(--text2)';
     if (info) info.textContent = '';
     return;
   }
   if (attrEnabledCache) {
     btn.textContent = '⏸ 停用自动采集';
     btn.style.background = 'var(--green)';
+    btn.style.borderColor = 'var(--green)';
     if (info) info.textContent = '自动采集运行中';
   } else {
     btn.textContent = '▶️ 启用自动采集';
     btn.style.background = 'var(--orange)';
+    btn.style.borderColor = 'var(--orange)';
     if (info) info.textContent = '已停用：不再定时/事件采集';
   }
 }

@@ -25,6 +25,7 @@
 </div>
 
 <div class="content-area">
+<div id="hdsGlobalSwitchBanner" class="hds-switch-banner" style="display:none"></div>
 <!-- ================================================ -->
 <!--  Tab 1: 数据库浏览                                   -->
 <!-- ================================================ -->
@@ -207,66 +208,96 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   </div>
 </div>
 
-<!-- 🧮 批量计算弹窗：纯前端，仅复用 /db_viewer/update 逐行写入 -->
+<!-- 🧮 批量计算弹窗（独立模块 db_viewer/js/db_viewer_calc.js：当…条件…将…赋值为…） -->
 <div id="calcModalOverlay" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:1001" onclick="closeCalcModal()"></div>
-<div id="calcModal" style="display:none;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px 20px;z-index:1002;width:80%;max-width:900px;max-height:85vh;overflow:hidden;box-shadow:0 8px 32px rgba(0,0,0,.6)">
+<div id="calcModal" style="display:none;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px 20px 14px;z-index:1002;width:92%;max-width:1080px;max-height:94vh;overflow:auto;box-shadow:0 8px 32px rgba(0,0,0,.6)">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
     <h4 style="color:var(--accent);margin:0">🧮 批量计算：<span id="calcTableName" style="font-family:monospace"></span></h4>
-    <button onclick="closeCalcModal()" style="background:transparent;border:none;color:var(--text2);cursor:pointer;font-size:18px;padding:0 4px">✕</button>
+    <button onclick="closeCalcModal()" title="关闭" style="background:transparent;border:none;color:var(--text2);cursor:pointer;font-size:18px;padding:0 4px">✕</button>
   </div>
-  <div id="calcSummary" style="margin-bottom:10px;font-size:12px;color:var(--text2);background:var(--bg);padding:8px;border-radius:6px;border:1px dashed var(--border)"></div>
+  <div id="calcSummary" style="margin-bottom:10px;font-size:12px;color:var(--text2);background:var(--bg);padding:8px 10px;border-radius:6px;border:1px dashed var(--border)"></div>
 
-  <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
-    <label style="font-size:13px;font-weight:600">① 目标字段</label>
-    <select id="calcTargetCol" style="padding:6px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;min-width:180px"></select>
-    <span style="font-size:12px;color:var(--text2)">（含被隐藏的列）</span>
-  </div>
-
-  <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
-    <label style="font-size:13px;font-weight:600">② 值表达式</label>
-    <input id="calcExpr" type="text" placeholder="固定值直填 · 字段用 {列名} · 例：{price} * 1.1" style="flex:1;min-width:260px;padding:7px 8px;font-family:monospace;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box">
-    <label style="font-size:12px">结果类型</label>
-    <select id="calcValueType" style="padding:6px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px">
-      <option value="auto">自动推断</option>
-      <option value="text">文本</option>
-      <option value="number">数字</option>
-      <option value="null">NULL</option>
-    </select>
-  </div>
-
-  <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
-    <button class="btn-accent" onclick="calcPreview()" style="padding:6px 14px">👀 预览</button>
-    <button class="btn-green" onclick="calcExecute()" style="padding:6px 14px">▶ 执行写入</button>
-    <button onclick="calcReset(true)" style="padding:6px 12px">重置</button>
-    <span id="calcStatus" style="font-size:12px;color:var(--text2)"></span>
+  <div class="calc-step">
+    <div class="calc-step-title">① 处理范围与写入方式</div>
+    <div class="calc-grid2">
+      <div class="calc-field">
+        <label>处理哪些行</label>
+        <select id="calcScope" onchange="calcScopeChanged()">
+          <option value="selected">已勾选的行（当前页）</option>
+          <option value="filtered">当前筛选结果（所有页）</option>
+          <option value="all">整张表所有行</option>
+        </select>
+        <span id="calcScopeInfo" class="calc-sub"></span>
+      </div>
+      <div class="calc-field">
+        <label>写入方式</label>
+        <select id="calcWritePolicy">
+          <option value="overwrite">覆盖已有值</option>
+          <option value="only_empty">仅当目标为空时写入（NULL 或空字符串）</option>
+        </select>
+      </div>
+    </div>
   </div>
 
-  <div id="calcPreview" style="max-height:calc(85vh - 330px);overflow:auto;border:1px solid var(--border);border-radius:6px"></div>
+  <div class="calc-step calc-step-when">
+    <div class="calc-step-head">
+      <span class="calc-badge calc-badge-when">当</span>
+      <span class="calc-step-desc">满足以下条件的行才会被修改；不添加条件则处理范围内所有行</span>
+    </div>
+    <div class="calc-cond-head" id="calcCondHead" style="display:none">
+      <span>关系</span><span>条件字段</span><span>运算符</span><span>比较值 / 对比字段</span><span></span>
+    </div>
+    <div id="calcCondList"></div>
+    <div class="calc-step-foot">
+      <button type="button" class="btn-accent calc-add-btn" onclick="calcCondAdd()">＋ 添加条件</button>
+      <span id="calcCondHint" class="calc-sub"></span>
+    </div>
+  </div>
 
-  <details style="margin-top:10px">
-    <summary style="cursor:pointer;color:var(--accent);font-size:13px">📖 表达式说明 / 使用须知（点开）</summary>
-    <div style="margin-top:6px;font-size:12px;line-height:1.8;color:var(--text2)">
-      <div style="color:var(--accent);font-weight:600">入口与权限</div>
-      <div>「数据库浏览」勾选行 → 🧮 批量计算。写入复用 <code>/api/ha_data_store/db_viewer/update</code>，依赖全局「数据库修改」开关（默认开）。每次写入都会在 HA 日志留下 <code>[db_edit] 单元格修改 old=… new=…</code>。</div>
-      <div style="color:var(--accent);font-weight:600;margin-top:8px">流程</div>
-      <div>选目标字段 → 填值表达式 → <b>预览</b> → 确认后执行。未预览不能直接执行。</div>
-      <div style="color:var(--accent);font-weight:600;margin-top:8px">语法</div>
-      <table style="border-collapse:collapse;font-size:12px">
-        <tr><td style="padding:2px 12px 2px 0"><code>18</code> / <code>abc</code></td><td>固定值（裸写）</td></tr>
-        <tr><td style="padding:2px 12px 2px 0"><code>{price}</code></td><td>取<b>同一行</b> price 列的值（隐藏列也能引用）</td></tr>
-        <tr><td style="padding:2px 12px 2px 0"><code>{a} + {b}</code></td><td>四则运算 <code>+ - * / %</code>，支持括号与一元负号</td></tr>
-        <tr><td style="padding:2px 12px 2px 0"><code>{a} &gt; 1 ? '高' : '低'</code></td><td>比较 <code>== != &gt; &lt; &gt;= &lt;=</code> + 三元 <code>? :</code></td></tr>
-        <tr><td style="padding:2px 12px 2px 0"><code>Math.round({a})</code></td><td>仅允许 <code>Math.round/floor/ceil/abs/min/max</code></td></tr>
-        <tr><td style="padding:2px 12px 2px 0"><code>NULL</code></td><td>写入 SQL NULL</td></tr>
-      </table>
-      <div style="color:var(--accent);font-weight:600;margin-top:8px">规则与限制</div>
-      <div>· <b>文本</b>：不含空格可直接写（中文也行），含空格请用引号，如 <code>'北京 朝阳'</code>。<br>
-      · <b>NULL 传播</b>：字段值为 SQL NULL 时，任何运算结果都是 NULL，该行写回 NULL（不会当 0）。<br>
-      · <b>类型</b>：默认按结果自动推断（数字→数字，文本→文本，NULL→NULL）；下拉可强制覆盖。<br>
-      · <b>范围</b>：只能计算<b>当前页已加载</b>的行；跨页全表需逐页操作。<br>
-      · <b>非原子</b>：逐条写入，中途失败会部分生效；结果会汇总成功 X / 失败 Y 及行号。<br>
-      · <b>保护表</b>：核心配置表（<code>api_*</code>、<code>*_configs</code>、<code>*_type_defs</code>、<code>custom_routes</code>、<code>push_targets</code> 等）禁止批量修改。<br>
-      · <b>注意</b>：这里不用 <code>=字段名</code> —— 那是「导入数据」里的固定值前缀，含义相反；本功能字段引用一律用 <code>{列名}</code>。</div>
+  <div class="calc-step calc-step-then">
+    <div class="calc-step-head">
+      <span class="calc-badge calc-badge-then">将</span>
+      <span class="calc-step-desc">要修改的字段，可添加多个，每个字段单独选择赋值方式</span>
+    </div>
+    <div class="calc-assign-head">
+      <span>目标字段</span><span>赋值方式</span><span>值 / 配置</span><span></span>
+    </div>
+    <div id="calcAssignList"></div>
+    <div class="calc-step-foot">
+      <button type="button" class="btn-accent calc-add-btn" onclick="calcAssignAdd()">＋ 再添加一个字段</button>
+    </div>
+  </div>
+
+  <div class="calc-actions">
+    <button class="btn-accent" onclick="calcPreview()">👀 预览</button>
+    <button class="btn-accent" onclick="calcGenerateSql()">📝 生成 SQL</button>
+    <button class="btn-green" onclick="calcExecute()">▶ 执行写入</button>
+    <button onclick="calcReset(true)">重置</button>
+    <button class="btn-accent" onclick="calcToggleBackups()">🗂 备份记录</button>
+    <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--text2);cursor:pointer;white-space:nowrap">
+      <input type="checkbox" id="calcBackupOn" checked style="width:auto;margin:0"> 执行前备份旧值
+    </label>
+    <span id="calcStatus" class="calc-status"></span>
+  </div>
+  <div id="calcPreview" style="max-height:280px;min-height:60px;overflow:auto;border:1px solid var(--border);border-radius:8px"></div>
+  <div id="calcBackupBox" class="calc-step" style="display:none;margin-top:10px">
+    <div class="calc-step-title">🗂 旧值备份记录 <span class="hint" style="font-weight:400">执行写入前自动备份受影响字段的旧值；只保留最近 1 次（新备份会覆盖旧备份），可恢复（撤销）或删除</span></div>
+    <div class="calc-line" style="margin-bottom:6px">
+      <button class="btn-accent calc-add-btn" type="button" onclick="calcLoadBackups()">🔄 刷新</button>
+      <button class="btn-del calc-add-btn" type="button" onclick="calcClearBackups()">🗑 清空全部备份</button>
+    </div>
+    <div id="calcBackupList"><div class="hint" style="margin:0">点击「刷新」加载</div></div>
+  </div>
+
+  <details style="margin-top:8px">
+    <summary style="cursor:pointer;color:var(--accent);font-size:12px">📖 说明（点开）</summary>
+    <div style="margin-top:6px;font-size:12px;line-height:1.9;color:var(--text2);max-height:170px;overflow:auto">
+      <div>· <b>当</b>：可加多个条件，每行前面的「且 / 或」决定与前一个条件的关系（且 优先于 或）；不添加条件则处理范围内所有行。</div>
+      <div>· <b>运算符</b>：等于 / 不等于 / 包含 / 不包含 / 开头是 / 结尾是 / 为空 / 非空 / 大于 / 小于 / 大于等于 / 小于等于；另有 <b>在列表中 / 不在列表中</b>（逗号分隔）、<b>正则匹配</b>、<b>等于/不等于/大于/小于另一个字段</b>。</div>
+      <div>· <b>将 [字段] 赋值为</b>：可添加多个字段一起改；支持 固定值（数字样式自动按数字写入）/ 另一个字段的值 / 空值（NULL）/ 空字符串 / <b>从另一张表按 key 取值</b>（选当前匹配字段、来源表、来源 key 字段与取值字段）/ 表达式（高级，支持 <code>{price} * 1.1</code>、<code>lower({name})</code>、<code>date({time})</code>、<code>today()</code>、<code>datediff({a},{b})</code> 等）。</div>
+      <div>· 先「预览」看每行每个字段 原值 → 新值 / 跳过原因，再「执行写入」（服务端一次 UPDATE，大范围也支持）；核心配置表禁止修改。</div>
+      <div>· <b>备份与撤销</b>：默认勾选「执行前备份旧值」，执行后可在「🗂 备份记录」里恢复旧值或删除备份；<b>只保留最近 1 次备份</b>（新的执行会覆盖旧备份）；大范围超 20 万行可取消备份再执行。</div>
+      <div>· <b>生成 SQL</b>：可点「📝 生成 SQL」把 SQL 复制到「SQL」页签核对后执行；表达式（高级）请直接点「执行写入」（服务端支持），生成 SQL 暂不支持表达式。</div>
     </div>
   </details>
 </div>
@@ -311,7 +342,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
     <button onclick="closeCreateTableModal()" style="background:transparent;border:none;color:var(--text2);cursor:pointer;font-size:18px;padding:0 4px">✕</button>
   </div>
   <div style="margin:4px 0 10px;font-size:12px;color:var(--text2);background:var(--bg);padding:8px;border-radius:6px;border:1px dashed var(--border)">
-    ⚠️ 建表依赖全局「数据库修改」开关。表名/字段名仅支持英文字母、数字、下划线；创建后该表即可在「数据库浏览」与「查询构造器」中使用，随数据库一起迁移。
+    ⚠️ 建表依赖全局「数据库修改」开关。表名仅支持英文字母、数字、下划线；字段名支持中文、英文字母、数字、下划线（不能以数字开头）；创建后该表即可在「数据库浏览」与「查询构造器」中使用，随数据库一起迁移。
   </div>
   <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
     <div style="flex:1;min-width:220px">
@@ -428,6 +459,24 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
 
   <!-- 子面板: 定时精灵（一期：任务列表 / 修改时长或触发时间 / 取消） -->
   <div id="sub-timer" class="sub-panel">
+    <div class="section" id="teSettingsBox">
+      <div class="eg-head">
+        <h3>⚙️ 历史保留设置 <span class="hint">历史清理</span></h3>
+      </div>
+      <div class="hint" style="margin-bottom:8px">每小时清理一次；0 = 不按天数清理。</div>
+      <div class="mod-auto-grid">
+        <label class="mod-auto-item" title="非活跃任务超过该天数后自动清理">
+          <span class="mod-auto-head">历史保留天数</span>
+          <span class="mod-auto-desc" style="display:flex;align-items:center;gap:6px">
+            <input type="number" id="teRetentionDays" min="0" max="3650" step="1" value="30" style="width:100px;padding:4px 6px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px"> 天
+          </span>
+        </label>
+      </div>
+      <div class="mod-auto-actions">
+        <button class="btn-green" onclick="TimerElvesUI.saveSettings()">💾 保存设置</button>
+        <span id="teSettingsHint" class="hint"></span>
+      </div>
+    </div>
     <div class="section">
       <h3>⏱ 定时精灵 · 任务管理</h3>
       <div class="hint" style="margin-bottom:10px;line-height:1.75">
@@ -469,8 +518,14 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <!-- 子面板: 自动化（由原顶级选项卡迁入） -->
   <div id="sub-automation" class="sub-panel">
     <div class="section">
-      <h3>🤖 自动化</h3>
-      <div class="hint" style="margin-bottom:10px;line-height:1.75">
+      <div class="eg-head">
+        <h3>🤖 自动化</h3>
+        <div class="eg-head-actions">
+          <button class="btn-accent" onclick="loadAutomations(1)">🔄 刷新</button>
+          <button class="btn-green" onclick="openAutoModal()">➕ 新增自动化</button>
+        </div>
+      </div>
+      <div class="hint" style="margin-top:6px;line-height:1.7">
         管理定时/间隔触发的自动化任务，查看执行记录与条件/动作明细。
       </div>
 
@@ -484,7 +539,6 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
         <div class="toolbar auto-toolbar">
           <input type="text" id="autoKeyword" placeholder="按名称搜索..." style="width:200px" onkeydown="if(event.key==='Enter')loadAutomations(1)">
           <button class="btn-accent" onclick="loadAutomations(1)">查询</button>
-          <button class="btn-green" style="margin-left:auto" onclick="openAutoModal()">＋ 新增自动化</button>
         </div>
         <div id="autoListWrap"></div>
       </div>
@@ -519,8 +573,9 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
       <div class="eg-head">
         <h3>📡 设备类</h3>
         <div class="eg-head-actions">
-          <button class="btn-accent" onclick="loadEntities()">🔄 刷新</button>
-          <button class="btn-green" id="devCreateToggle" onclick="toggleCreateSection('devCreateSection','devCreateToggle','➕ 添加设备类实体','✕ 收起添加','txtDevice')">➕ 添加设备类实体</button>
+          <button class="btn-accent" onclick="loadEntities('device')">🔄 刷新</button>
+          <button class="btn-accent" onclick="openDeviceTypeModal()">🏷 类型设置 / 回填</button>
+          <button class="btn-green" id="devCreateToggle" onclick="openDeviceCreateForm()">➕ 添加设备类实体</button>
         </div>
       </div>
       <div class="hint" style="margin-top:6px;line-height:1.7">
@@ -530,26 +585,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
     <div id="manageListDevice"></div>
     <div class="section" id="devCreateSection" style="display:none">
       <h3 id="devFormTitle">添加设备类实体</h3>
-      <div style="display:flex;gap:8px;margin-bottom:12px">
-        <button class="api-sub-tab-btn active" id="devModeBtnBatch" onclick="switchDeviceAddMode('batch')">📝 批量文本（原方式）</button>
-        <button class="api-sub-tab-btn" id="devModeBtnForm" onclick="switchDeviceAddMode('form')">🧩 表单添加（推荐）</button>
-      </div>
-
-      <!-- 原批量文本方式：完全兼容 -->
-      <div id="deviceBatchBox">
-        <div class="hint" style="margin-bottom:6px;line-height:1.75">
-          每行一个设备：<code>房间, 设备名称, 实体ID, 功率</code>，除实体ID外均可省略。<br>
-          功率填 <code>sensor.xxx</code> 为电量传感器，填数字为固定功率(W)；<code>#</code> 之后为注释。<br>
-          <span style="display:block;margin-top:4px;font-family:'Consolas',monospace">厨房, 烧水壶, input_boolean.shao_shui_hu, sensor.xxx<br>卧室, 台灯, switch.desk_lamp, 10<br>客厅, switch.ac, sensor.ac_energy<br>climate.hall</span>
-        </div>
-        <textarea id="txtDevice" placeholder="在此粘贴或输入设备行"></textarea>
-        <div class="row">
-          <button class="btn-green" onclick="addDeviceEntities()">批量添加设备</button>
-        </div>
-      </div>
-
-      <!-- 新增 UI 表单方式 -->
-      <div id="deviceFormBox" style="display:none">
+      <div id="deviceFormBox">
         <div id="devEditBar" style="display:none;margin-bottom:10px;padding:8px 12px;border-radius:8px;
              border:1px solid rgba(249,130,108,.35);background:rgba(249,130,108,.10);
              display:none;align-items:center;gap:10px;flex-wrap:wrap">
@@ -560,14 +596,20 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
         <!-- ① 基本信息 -->
         <div class="dev-group">
           <div class="dev-group-title">📦 基本信息</div>
-          <div class="form-grid">
+          <div class="form-grid dev-basic-grid">
             <div><label>房间</label><input type="text" id="devRoom" placeholder="客厅"></div>
             <div><label>设备名称</label><input type="text" id="devName" placeholder="空调"></div>
+            <div><label>大类型</label><select id="devType" onchange="onDevTypeChange()"></select></div>
+            <div><label>小类型</label><select id="devSubtype" onchange="onDevSubtypeChange()"></select></div>
             <div class="full"><label>实体 ID <b style="color:var(--accent)">*</b></label>
               <input type="text" id="devEntity" placeholder="sensor.xxx" oninput="onDevEntityChange()">
               <div class="hint" id="devClimateHint" style="display:none;margin-top:4px;color:var(--accent)">
                 空调实体（climate.*）由系统按专用逻辑处理：状态判定与属性快照不可配置，属性快照固定「不记录」（空调状态仍会自动写入专用记录）。
               </div></div>
+            <div class="full"><label>设备图标（device_icon，可空 · 按类型自动推荐）</label>
+              <input type="text" id="devDeviceIcon" placeholder="mdi:lightbulb" data-icon-picker="1" oninput="onDevIconInput()">
+            </div>
+            <div class="full"><div id="devIconCandidates" class="dt-icon-cands"></div></div>
           </div>
         </div>
 
@@ -692,6 +734,61 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
       </div>
     </div>
 
+    <div class="section" id="devTypeSection" style="display:none">
+      <div class="eg-editor-card">
+        <h4 class="eg-editor-title">🏷 设备类型设置 / 回填</h4>
+        <div style="display:flex;gap:8px;margin-bottom:10px">
+          <button class="api-sub-tab-btn active" id="devTypeTabDict" onclick="switchDevTypeTab('dict')">🏷 类型管理</button>
+          <button class="api-sub-tab-btn" id="devTypeTabBackfill" onclick="switchDevTypeTab('backfill')">🔄 回填老数据</button>
+        </div>
+        <div id="devTypeDictBox">
+          <div class="dt-layout">
+            <div>
+              <div class="dev-sub-title">大类型（内置固定 + 自定义）</div>
+              <div class="dt-form">
+                <input type="text" id="dtName" placeholder="名称（如 自定义大类）" maxlength="30">
+                <button class="btn-green" id="dtSaveBtn" onclick="dtSaveMajor()">＋ 新增</button>
+                <button class="btn-accent" id="dtCancelBtn" onclick="dtCancelEdit()" style="display:none">取消</button>
+              </div>
+              <div class="hint" id="dtFormHint">数据库 device_type / device_subtype 存中文名称；无需填写编码（系统自动生成内部标识）；改名会同步更新已用该类型的设备和历史记录。内置类型不可删除。</div>
+              <div class="dt-list" id="dtMajorList"><div class="dt-empty">加载中…</div></div>
+            </div>
+            <div>
+              <div class="dev-sub-title">小类型（所属大类型）</div>
+              <div class="dt-form">
+                <select id="dtParentSel" onchange="dtSelectMajor(this.value)"></select>
+              </div>
+              <div class="dt-form">
+                <input type="text" id="dtSubName" placeholder="名称（如 我的小类）" maxlength="30">
+                <button class="btn-green" id="dtSubSaveBtn" onclick="dtSaveMinor()">＋ 新增</button>
+                <button class="btn-accent" id="dtSubCancelBtn" onclick="dtCancelEdit()" style="display:none">取消</button>
+              </div>
+              <div class="dt-list" id="dtMinorList"><div class="dt-empty">加载中…</div></div>
+            </div>
+          </div>
+        </div>
+        <div id="devTypeBackfillBox" style="display:none">
+          <div class="hint" style="line-height:1.75;margin-bottom:8px">
+            按 <code>entity_configs</code> 中每台设备最新的配置，回填历史 <code>device_history</code> 的
+            <code>device_type</code> / <code>device_subtype</code>（中文）与 <code>device_icon</code>。
+            新产生的开关机记录会自动写入当时的配置快照；改类型 / 图标不会自动改历史，需要点这里回填同步旧数据。
+          </div>
+          <div class="dt-form" style="margin-bottom:8px">
+            <label style="display:flex;align-items:center;gap:4px;font-size:12px;cursor:pointer"><input type="radio" name="dtBfMode" value="missing" checked> 仅补空白（已有类型不动）</label>
+            <label style="display:flex;align-items:center;gap:4px;font-size:12px;cursor:pointer"><input type="radio" name="dtBfMode" value="all"> 全部按最新配置覆盖</label>
+          </div>
+          <div class="dt-form" style="margin-bottom:8px">
+            <label style="display:flex;align-items:center;gap:4px;font-size:12px;cursor:pointer"><input type="checkbox" id="dtBfPrefill" checked> 同时按实体域预填未分类设备配置（light.*→照明、climate.*→空调、cover.*→窗帘门窗…）</label>
+          </div>
+          <div class="dt-form" style="margin-bottom:8px">
+            <button class="btn-accent" onclick="dtRunBackfill(true)">🔍 预览</button>
+            <button class="btn-green" onclick="dtRunBackfill(false)">🚀 开始回填</button>
+          </div>
+          <div class="hint" id="dtBackfillResult" style="line-height:1.7"></div>
+        </div>
+      </div>
+    </div>
+
       </div>
 
       <!-- 子面板: 传感器类 -->
@@ -700,18 +797,18 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           <div class="eg-head">
             <h3>🌡️ 传感器类</h3>
             <div class="eg-head-actions">
-              <button class="btn-accent" onclick="loadEntities()">🔄 刷新</button>
-              <button class="btn-green" id="envCreateToggle" onclick="toggleCreateSection('envCreateSection','envCreateToggle','➕ 添加传感器类实体','✕ 收起添加','envEntity')">➕ 添加传感器类实体</button>
+              <button class="btn-accent" onclick="loadEntities('env')">🔄 刷新</button>
+              <button class="btn-green" id="envCreateToggle" onclick="toggleEnvCreate()">➕ 添加传感器类实体</button>
             </div>
           </div>
           <div class="hint" style="margin-top:6px;line-height:1.7">
-            按指标定时采集环境 / 数值传感器（温度、湿度、PM2.5、CO₂、功率等），支持自定义采集频率与整分钟对齐。
+            按指标定时采集环境 / 数值传感器（温度、湿度、PM2.5、CO₂、功率 / 用电量等），支持自定义采集频率与整分钟对齐。
           </div>
         </div>
         <div id="manageListEnv"></div>
         <div class="section" id="envCreateSection" style="display:none">
           <h3 id="envFormTitle">添加传感器类实体</h3>
-          <div style="display:flex;gap:8px;margin-bottom:12px">
+          <div id="envAddModeTabs" class="env-mode-tabs">
             <button class="api-sub-tab-btn" id="envModeBtnBatch" onclick="switchEnvAddMode('batch')">📝 批量文本（原方式）</button>
             <button class="api-sub-tab-btn active" id="envModeBtnForm" onclick="switchEnvAddMode('form')">🧩 表单添加（推荐）</button>
           </div>
@@ -740,7 +837,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
                     <option value="humidity">humidity · 湿度</option>
                     <option value="pm25">pm25 · PM2.5</option>
                     <option value="co2">co2 · 二氧化碳</option>
-                    <option value="power">power · 功率</option>
+                    <option value="power">power · 功率 / 用电量</option>
                     <option value="sensor">sensor · 通用传感器</option>
                   </select>
                 </div>
@@ -749,15 +846,19 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
                   <input type="text" id="envEntity" placeholder="sensor.temp"></div>
                 <div><label>采集频率（分钟）</label>
                   <input type="number" id="envInterval" value="30" min="1" placeholder="30"></div>
-                <div><label>整分钟对齐</label>
-                  <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--text2);font-size:12px;white-space:nowrap;height:34px">
-                    <input type="checkbox" id="envRoundMinute" style="width:auto"> 按整分钟采集（int）
-                  </label></div>
+                <div><label>小数位数（可选）</label>
+                  <input type="number" id="envDecimalPlaces" min="0" max="6" step="1" placeholder="留空 = 默认最多 3 位"></div>
+                <div class="full"><label>采集选项</label>
+                  <div class="env-check-row">
+                    <label><input type="checkbox" id="envRoundMinute" style="width:auto"> 按整分钟采集（int）</label>
+                    <label><input type="checkbox" id="envEnabled" style="width:auto" checked> 启用该传感器采集</label>
+                  </div></div>
               </div>
-              <div class="hint">同一实体 ID 重复保存会更新原配置；采集频率默认 30 分钟，勾选「整分钟对齐」后在整分钟时刻采集。</div>
+              <div class="hint">同一实体 ID 重复保存会更新原配置；采集频率默认 30 分钟，勾选「整分钟对齐」后在整分钟时刻采集。小数位数 0~6（留空 = 数值默认保留最多 3 位），按该位数四舍五入；实体值为非数值时自动忽略，不报错。取消勾选「是否启用」保存后会停用该传感器（停止采集，且不在列表中显示；用同一实体 ID 重新保存即可启用）。</div>
             </div>
             <div class="form-actions" style="margin-top:14px">
               <button class="btn-green" onclick="saveEnvForm()">保存传感器</button>
+              <button class="btn-accent" type="button" onclick="hdsCloseModalFor('envCreateSection')">取消</button>
               <span id="envFormResult" style="margin-left:10px;font-size:12px;color:var(--text2)"></span>
             </div>
           </div>
@@ -768,7 +869,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <div id="sub-eventstore" class="sub-panel">
     <div class="section">
       <div class="eg-head">
-        <h3>📅 事件存储 <span class="hint" id="esListHint">加载中…</span></h3>
+        <h3>📅 事件存储</h3>
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="esLoadConfigs()">🔄 刷新</button>
           <button class="btn-green" id="esCreateToggle" onclick="toggleCreateSection('esCreateSection','esCreateToggle','➕ 添加事件存储','✕ 收起添加','esEntityId')">➕ 添加事件存储</button>
@@ -778,6 +879,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
         主实体 <b>state 每次变化</b>写一条事件（<code>time</code> 取 <code>last_changed</code>，格式 <code>yyyy-mm-dd HH:mm:ss</code>）；
         仅有属性变化不记录。可选把属性快照写入 <code>state_attr</code>（支持 <code>$state</code> 顶层 / 点分路径 / 点选路径，可取自其他实体），
         并可选把另 1 个来源实体的当前状态写入 <code>entity_state</code>（变化瞬间取值，纯字符串）。
+        <span id="esListHint">加载中…</span>
       </div>
       <div class="hint" style="margin-top:6px;color:#e6a23c">
         ⚠ 高频变化的实体（如每秒更新的功率/温度）会产生大量事件记录，请谨慎启用；本模块不做防抖。
@@ -860,7 +962,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <div id="sub-attr" class="sub-panel">
     <div id="attrTypesList"></div>
 
-    <div class="attr-config" id="attrCreateForm">
+    <div class="attr-config" id="attrCreateForm" style="display:none">
       <h3 id="attrCreateTitle" style="color: var(--accent); margin-bottom: 12px;">添加属性提取配置</h3>
 
       <!-- Step 1: 加载实体 -->
@@ -1014,14 +1116,38 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
         <div class="form-row" style="margin-top:8px">
           <div>
             <label>采集模式</label>
-            <select id="attrCollectMode" style="width:120px">
+            <select id="attrCollectMode" style="width:150px" onchange="syncAttrCollectModeUi()">
               <option value="event">event（状态变化）</option>
               <option value="poll">poll（定时轮询）</option>
+              <option value="daily">daily（每日指定时间）</option>
             </select>
           </div>
-          <div>
+          <div id="attrIntervalWrap">
             <label>采集间隔（分钟，poll 模式生效）</label>
             <input type="number" id="attrInterval" value="30" min="1" max="1440" style="width:80px">
+          </div>
+        </div>
+        <div class="form-row" id="attrDailyRow" style="margin-top:8px;display:none">
+          <div>
+            <label>每日采集时间（HH:MM，多个用逗号分隔）</label>
+            <input type="text" id="attrCollectTime" value="06:00" placeholder="06:00,18:00" style="width:170px" title="最多 12 个时间点，如 06:00,18:00">
+          </div>
+          <div>
+            <label>周几（可选，留空=每天）</label>
+            <input type="text" id="attrCollectWeekdays" list="attrWeekdaysList" placeholder="工作日 / 周末 / 1,3,5" style="width:170px">
+            <datalist id="attrWeekdaysList">
+              <option value="每天"></option>
+              <option value="工作日"></option>
+              <option value="周末"></option>
+              <option value="1,3,5"></option>
+              <option value="周一,周三,周五"></option>
+            </datalist>
+          </div>
+          <div>
+            <label title="HA 重启或错过时间点后，若今天已过的时间点尚未采集，立即补采一次">启动/错过补采</label>
+            <label style="display:inline-flex;align-items:center;gap:4px;font-weight:400">
+              <input type="checkbox" id="attrCollectOnStart"> 补采一次
+            </label>
           </div>
         </div>
         <div class="row" style="margin-top:12px">
@@ -1054,16 +1180,37 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
 
   <!-- 子面板: 通讯数据 -->
   <div id="sub-comm" class="sub-panel">
+    <div class="section" id="commAutoSettings">
+      <div class="eg-head">
+        <h3>⚙️ 自动计算设置 <span class="hint">通讯日表自动刷新</span></h3>
+        <div class="eg-head-actions">
+          <button class="btn-accent" id="commMaintToggle" onclick="toggleCreateSection('commDataMaint','commMaintToggle','🛠 数据维护','✕ 收起维护','mixRebuildMode')">🛠 数据维护</button>
+          <button class="btn-green" onclick="commOpenCreateForm()">＋ 新增采集</button>
+          <button class="btn-accent" onclick="loadCommData()">🔄 刷新</button>
+        </div>
+      </div>
+      <div class="hint" style="line-height:1.75;margin-bottom:8px">
+        只控制自动触发：属性采集、通讯 POST 上报写入后是否自动刷新 <code>footprint_comm_daily</code>。<br>
+        手动「通讯日表回填」以及一生足迹回填坐标后的刷新不受此开关限制；关闭后新数据只写源表，需手动回填。
+      </div>
+      <div class="mod-auto-grid">
+        <label class="mod-auto-item" title="属性采集 / 通讯 POST 写入后自动按日刷新 footprint_comm_daily">
+          <span class="mod-auto-head"><input type="checkbox" id="commAutoDaily" checked> 自动刷新通讯日表 footprint_comm_daily</span>
+          <span class="mod-auto-desc">属性采集、通讯 POST 上报写入后自动按日刷新通讯日表；关闭后新数据只写源表，需点「🛠 数据维护」手动回填。</span>
+        </label>
+      </div>
+      <div class="mod-auto-actions">
+        <button class="btn-green" onclick="saveCommAutoSetting()">💾 保存设置</button>
+        <span id="commAutoHint" class="hint"></span>
+      </div>
+    </div>
+
     <div class="section">
       <div class="eg-head">
         <h3>📞 通讯数据</h3>
-        <div class="eg-head-actions">
-          <button class="btn-green" onclick="commOpenCreateForm()" style="font-size:12px;padding:4px 10px">＋ 新增采集</button>
-          <button class="btn-accent" onclick="loadCommData()" style="font-size:12px;padding:4px 10px">🔄 刷新</button>
-        </div>
       </div>
-      <div class="hint" style="line-height:1.8">
-        每一行是一个通讯采集类型；<b>数据源 = 实体采集 + POST 上报</b>。<br>
+      <div class="hint" id="commTypesHint" style="line-height:1.8">
+        每一行是一个通讯采集类型；<b>数据源 = 实体采集 + POST 上报</b>。表格显示采集实体、更新方式、节点/唯一键、字段数、实体状态、<b>POST 上报</b>（token 数/启用数/归属人/最近上报时间）、本次/上次更新；点击行或「数据源 / POST」按钮展开查看实体与 POST 详情（可新建/重置/停用/删除 POST token）。<br>
         POST token 会绑定到所选类型对应的数据表，不会写错表。
       </div>
       <div id="commTypesList"></div>
@@ -1071,27 +1218,17 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
 
     <div id="commCreateHost" style="display:none"></div>
 
-    <details class="section" id="commDataMaint">
-      <summary>
-        <span class="eg-head">
-          <span style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;font-size:14px;color:var(--accent)">🛠 数据维护 <span class="hint">日汇总表回填 + 通讯记录补全</span></span>
-        </span>
-      </summary>
+    <div class="section" id="commDataMaint" style="display:none">
+      <div class="eg-editor-card">
+        <h4 class="eg-editor-title">🛠 数据维护 <span class="hint" style="font-weight:400">日汇总表回填 + 通讯记录补全</span></h4>
       <!-- ① 日汇总表回填 -->
       <div class="maint-card">
         <div class="maint-card-head">
           <span class="maint-card-tag">①</span>
-          <span class="maint-card-title">日汇总表回填</span>
-          <span class="maint-card-note">写入时已按日自动增量更新，仅用于修正历史偏差</span>
+          <span class="maint-card-title">通讯日表回填（footprint_comm_daily）</span>
+          <span class="maint-card-note">写入时按日增量更新（受上方自动设置控制）；历史偏差可手动回填</span>
         </div>
         <div class="maint-row">
-          <label>回填范围
-            <select id="mixRebuildSource" style="background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:4px 6px;font-size:12px">
-              <option value="comm">仅通讯</option>
-              <option value="bill">仅账单</option>
-              <option value="all">通讯 + 账单</option>
-            </select>
-          </label>
           <label>方式
             <select id="mixRebuildMode" onchange="toggleMixRebuildDays()" style="background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:4px 6px;font-size:12px">
               <option value="all">全量（按源表所有日期）</option>
@@ -1184,7 +1321,11 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           <div id="commContactsStatus" style="margin-top:6px;font-size:12px;color:var(--text2)"></div>
         </div>
       </div>
-    </details>
+      <div class="bridge-form-footer" style="margin-top:12px">
+        <button class="btn-accent" type="button" onclick="hdsCloseModalFor('commDataMaint')">关闭</button>
+      </div>
+      </div>
+    </div>
 
     <details class="section" id="commPostExample">
       <summary>
@@ -1207,16 +1348,16 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <div id="sub-export" class="sub-panel">
     <div class="section">
       <div class="eg-head">
-        <h3>📁 实体 → JSON 文件 <span class="hint" id="exportListHint">加载中…</span></h3>
+        <h3>📁 实体 → JSON 文件</h3>
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="loadExportConfigs()">🔄 刷新</button>
           <button class="btn-green" id="exportCreateToggle" onclick="toggleCreateSection('exportCreateSection','exportCreateToggle','➕ 添加导出','✕ 收起添加','exportEntityId')">➕ 添加导出</button>
         </div>
       </div>
-      <details class="eg-doc">
-        <summary>说明 · 导出目录与更新机制</summary>
-        <div class="hint">HA 实体状态实时同步到 JSON 文件 · 保存在 <code>config/storage/export_entities/</code> · 随实体变化自动更新。</div>
-      </details>
+      <div class="hint" style="margin-top:6px;line-height:1.7">
+        HA 实体状态实时同步到 JSON 文件 · 保存在 <code>config/storage/export_entities/</code> · 随实体变化自动更新。
+        <span id="exportListHint">加载中…</span>
+      </div>
       <div id="exportConfigList">加载中...</div>
     </div>
 
@@ -1244,54 +1385,78 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <div id="sub-filesrc" class="sub-panel">
     <div class="section">
       <div class="eg-head">
-        <h3>📄 JSON 文件 → 实体 <span class="hint" id="fileSrcListHint">加载中…</span></h3>
+        <h3>📄 JSON 文件 → 实体</h3>
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="loadFileSources()">🔄 刷新</button>
-          <button class="btn-green" id="fileSrcCreateToggle" onclick="toggleCreateSection('fileSrcCreateSection','fileSrcCreateToggle','➕ 添加文件源','✕ 收起添加','fsName')">➕ 添加文件源</button>
+          <button class="btn-green" id="fileSrcCreateToggle" onclick="toggleFileSourceForm()">➕ 添加文件源</button>
         </div>
       </div>
-      <details class="eg-doc">
-        <summary>说明 · 文件监听机制</summary>
-        <div class="hint">监听文件 mtime 变化 → 解析 JSON → 生成 HA 实体 · 一个 JSON 文件对应一个实体（数据存储在 <code>attributes.data</code> 中）。</div>
-      </details>
+      <div class="hint" style="margin-top:6px;line-height:1.7">
+        监听文件 mtime 变化 → 解析 JSON → 生成 HA 实体 · 一个 JSON 文件对应一个实体（数据存储在 <code>attributes.data</code> 中）。<br>
+        所有文件源共用一个 HA 设备「json文件→实体」，每个文件源在设备下对应一个传感器实体；列表中的「编辑」会复用本表单弹窗修改配置（保存后立即重新读取文件刷新实体）。
+        <span id="fileSrcListHint">加载中…</span>
+      </div>
       <div id="fileSrcList">加载中...</div>
     </div>
 
     <div class="section" id="fileSrcCreateSection" style="display:none">
       <div class="eg-editor-card">
-        <h4 class="eg-editor-title">➕ 添加文件源</h4>
-        <h4 class="sep-title">文件基础信息</h4>
-        <div class="form-grid">
-          <div>
-            <label>名称</label>
-            <input type="text" id="fsName" placeholder="数据文件">
-          </div>
-          <div class="full">
-            <label>文件绝对路径</label>
-            <div style="display:flex;gap:8px">
-              <input type="text" id="fsFilePath" placeholder="/config/storage/data.json" style="flex:1;min-width:0">
-              <button class="btn-accent" type="button" onclick="pickPath('fsFilePath', {mode:'file', exts:['.json']})" style="white-space:nowrap">📂 选择文件</button>
-              <button class="btn-green" type="button" onclick="previewFsJson()" style="white-space:nowrap">👁 预览 JSON</button>
+        <h4 class="eg-editor-title" id="fileSrcFormTitle">➕ 添加文件源</h4>
+        <input type="hidden" id="fsId" value="">
+        <div class="eg-form-section">
+          <h4 class="sep-title">📄 文件与监听</h4>
+          <div class="form-grid">
+            <div class="full">
+              <label>文件绝对路径</label>
+              <div style="display:flex;gap:8px">
+                <input type="text" id="fsFilePath" placeholder="/config/storage/data.json" style="flex:1;min-width:0">
+                <button class="btn-accent" type="button" onclick="pickPath('fsFilePath', {mode:'file', exts:['.json']})" style="white-space:nowrap">📂 选择文件</button>
+              </div>
+            </div>
+            <div>
+              <label>名称</label>
+              <input type="text" id="fsName" placeholder="数据文件">
+            </div>
+            <div>
+              <label>检查间隔（秒）</label>
+              <input type="number" id="fsInterval" value="10" min="1">
             </div>
           </div>
         </div>
-        <h4 class="sep-title" style="margin-top:12px">字段映射 & 参数</h4>
-        <div class="form-grid">
-          <div>
-            <label>状态字段（支持点号路径）</label>
-            <input type="text" id="fsStateField" placeholder="data.temperature">
-          </div>
-          <div>
-            <label>实体前缀</label>
-            <input type="text" id="fsPrefix" value="sensor.file_">
-          </div>
-          <div>
-            <label>检查间隔（秒）</label>
-            <input type="number" id="fsInterval" value="10" min="1">
+        <div class="eg-form-section">
+          <h4 class="sep-title">🎯 实体映射</h4>
+          <div class="form-grid">
+            <div class="full">
+              <label>实体 ID（完整实体 ID，如 sensor.file_gas；留空按 sensor.file_&lt;文件名&gt; 自动生成）</label>
+              <input type="text" id="fsPrefix" value="" placeholder="sensor.file_gas">
+              <div class="hint" style="margin-top:4px">按设置的实体 ID 精确定义生成的传感器；省略 <code>sensor.</code> 自动补全；兼容旧前缀写法（以 <code>_</code> 结尾如 <code>sensor.file_</code> 会拼接文件名）。</div>
+            </div>
+            <div>
+              <label>图标（选填，留空使用默认 mdi:file-code）</label>
+              <input type="text" id="fsIcon" placeholder="mdi:file-code" data-icon-picker="1">
+            </div>
+            <div>
+              <label>单位（选填，如 元 / kWh / 个）</label>
+              <input type="text" id="fsUnit" placeholder="如 kWh">
+            </div>
+            <div class="full">
+              <label>状态字段（支持点号路径；可点选 JSON 字段或选快捷方式）</label>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <input type="text" id="fsStateField" placeholder="如 temperature / data.0.title / data.$count" style="flex:1;min-width:200px">
+                <select id="fsStatePreset" onchange="onFsStatePresetChange()" style="width:190px">
+                  <option value="">快捷：字段路径 / 自动</option>
+                  <option value="$count">数据条数（$count）</option>
+                  <option value="$json">完整 JSON（$json）</option>
+                </select>
+                <button class="btn-green" type="button" onclick="previewFsJson()" style="white-space:nowrap">👁 预览 JSON / 点选字段</button>
+              </div>
+              <div class="hint" style="margin-top:4px">留空：列表取条数、对象保持空值；<code>$count</code> 数据条数、<code>$json</code> 完整 JSON；点「预览 JSON」后可直接点击字段填入（数组首条用 <code>data.0.title</code>，某字段条数用 <code>data.$count</code>）。</div>
+            </div>
           </div>
         </div>
         <div class="form-actions" style="margin-top:12px">
-          <button class="btn-green" onclick="addFileSource()">添加文件源</button>
+          <button class="btn-green" id="fsSubmitBtn" onclick="addFileSource()">添加文件源</button>
+          <button class="btn-accent" id="fsCancelEditBtn" style="display:none" onclick="cancelFileSourceEdit()">取消编辑</button>
         </div>
       </div>
     </div>
@@ -1458,17 +1623,27 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
 
     <div class="section">
       <div class="eg-head">
-        <h3>🌐 实体 → 网络 <span class="hint" id="pushListHint">加载中…</span></h3>
+        <h3>🌐 实体 → 网络</h3>
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="loadPushTargets()">🔄 刷新</button>
           <button class="btn-green" id="pushCreateToggle" onclick="toggleCreateSection('pushCreateSection','pushCreateToggle','➕ 添加数据访问','✕ 收起添加','ptEntityId')">➕ 添加数据访问</button>
         </div>
       </div>
+      <div class="hint" style="margin-top:6px;line-height:1.7">
+        为 HA 实体生成只读访问地址（GET）与控制地址（POST，需开启「实体网络控制」总闸）；详细用法见上方「📖 使用方法」。
+        <span id="pushListHint">加载中…</span>
+      </div>
       <div id="pushTargetList" style="margin-top:10px"></div>
     </div>
 
-    <div id="pushTestSection" class="section" style="display:none">
-      <h3>🧪 控制测试 <span id="pushTestTarget" class="hint" style="margin-left:8px"></span></h3>
+    <div id="pushTestSection" class="push-test-float" style="display:none">
+      <div class="push-test-head">
+        <div class="push-test-title">
+          <h4>🧪 控制测试</h4>
+          <div class="push-test-sub" id="pushTestTarget"></div>
+        </div>
+        <button type="button" class="btn-accent" style="font-size:11px;padding:3px 8px;flex:none" onclick="closePushTest()">✕ 关闭</button>
+      </div>
       <div id="pushTestBody"></div>
     </div>
 
@@ -1570,10 +1745,23 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
 
   <!-- 子面板: 扫地机器人 -->
   <div id="sub-vacuum" class="sub-panel">
+    <div class="section">
+      <div class="eg-head">
+        <h3>🧹 扫地机器人</h3>
+        <div class="eg-head-actions">
+          <button class="btn-accent" onclick="loadVacuumData()">🔄 刷新</button>
+          <button class="btn-green" id="vacuumCreateToggle" onclick="toggleVacuumCreate()">➕ 添加扫地机器人采集</button>
+        </div>
+      </div>
+      <div class="hint" style="margin-top:6px;line-height:1.7">
+        按触发实体（<code>vacuum.*</code>）的实时坐标变化记录扫地机器人轨迹（状态为 cleaning / paused 时写入），可附加电量、面积等额外数据源快照。
+      </div>
+    </div>
     <div id="vacuumConfigList"></div>
 
-    <div class="attr-config">
-      <h3 style="color: var(--accent); margin-bottom: 12px;">添加扫地机器人采集</h3>
+    <div class="section" id="vacuumCreateSection" style="display:none">
+    <div class="eg-editor-card attr-config">
+      <h4 class="eg-editor-title">➕ 添加扫地机器人采集</h4>
 
       <!-- Step 1: 加载触发实体 -->
       <div class="step">
@@ -1648,6 +1836,10 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           <button class="btn-green" onclick="saveVacuumConfig()">💾 保存配置</button>
         </div>
       </div>
+      <div class="bridge-form-footer" style="margin-top:12px">
+        <button class="btn-accent" type="button" onclick="hdsCloseModalFor('vacuumCreateSection')">关闭</button>
+      </div>
+    </div>
     </div>
   </div>
 
@@ -1658,49 +1850,74 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
         <h3>🌉 设备桥接 <span class="hint" id="bridgeConnHint">加载中…</span></h3>
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="loadBridgeData()">🔄 刷新</button>
-          <button class="btn-green" id="bridgeConnCreateToggle" onclick="toggleCreateSection('bridgeConnCreateSection','bridgeConnCreateToggle','➕ 添加连接','✕ 收起添加','bridgeConnName')">➕ 添加连接</button>
+          <button class="btn-accent" onclick="reloadBridge()" title="重连远程 HA WebSocket 并重新同步全部桥接实体（修改连接地址/令牌或状态不同步时使用）">♻ 重新加载桥接</button>
+          <button class="btn-green" id="bridgeConnCreateToggle" onclick="openBridgeConnCreate()">➕ 添加连接</button>
           <button class="btn-green" id="bridgeEntityCreateToggle" onclick="toggleCreateSection('bridgeEntityCreateSection','bridgeEntityCreateToggle','➕ 添加桥接实体','✕ 收起添加','bridgeEntityConnId')">➕ 添加桥接实体</button>
         </div>
       </div>
 
-      <details class="eg-doc">
+      <details class="eg-doc" style="margin-top:8px">
         <summary>说明 · 远程 HA 桥接机制</summary>
         <div class="hint">
           连接另一台 Home Assistant 实例，仅需在远程 HA 的「用户资料」中创建长期访问令牌。
           桥接实体的实体 ID 与远程 HA 保持一致（例如远程 <code>switch.fan</code>，桥接后本地也是 <code>switch.fan</code>）。
-          添加/删除桥接实体后需点下方「重新加载桥接」。
+          所有桥接实体统一挂在集成「HA数据统一存储系统」的「设备桥接」设备下，设备卡片会显示实体个数。
+          新增/删除桥接实体即时生效并自动同步远程当前状态与完整属性；修改连接地址/令牌后点上方「♻ 重新加载桥接」重连。
         </div>
       </details>
 
-      <div id="bridgeConnectionList">加载中...</div>
+      <div id="bridgeConnectionList"><div class="empty" style="padding:14px">加载中…</div></div>
+      <div id="bridgeEntityList">
+        <div class="bridge-list-head" style="margin-top:16px">
+          <span class="bridge-list-title">📋 已桥接实体</span>
+          <span class="hint" id="bridgeEntityCount">0 个</span>
+          <span class="bridge-entity-tools">
+            <select id="bridgeEntityFilterConn" onchange="renderBridgeEntityTable()"><option value="">全部连接</option></select>
+            <input type="text" id="bridgeEntitySearch" placeholder="搜索实体 ID" oninput="renderBridgeEntityTable()">
+          </span>
+        </div>
+        <div id="bridgeEntityTableWrap"></div>
+      </div>
+      <div class="hint" style="margin-top:8px">新增/删除桥接实体即时生效；修改连接地址/令牌或状态不同步时点「♻ 重新加载桥接」重连远程 HA WebSocket。</div>
     </div>
 
     <!-- 添加远程连接 -->
     <div class="section" id="bridgeConnCreateSection" style="display:none">
       <div class="eg-editor-card">
-        <h4 class="eg-editor-title">🌉 添加远程 HA 连接</h4>
-        <div class="form-grid">
-          <div>
-            <label>连接名称（选填）</label>
-            <input type="text" id="bridgeConnName" placeholder="生产环境 HA">
-          </div>
-          <div>
-            <label>远程 HA 地址</label>
-            <input type="text" id="bridgeConnUrl" placeholder="http://192.168.1.100:8123">
-          </div>
-          <div class="full">
-            <label>长期访问令牌</label>
-            <input type="text" id="bridgeConnToken" placeholder="eyJhbGciOi..." style="max-width:500px">
-          </div>
-          <div>
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin:0;height:33px">
-              <input type="checkbox" id="bridgeConnSsl" checked style="width:auto;accent-color:var(--accent)">
-              验证 SSL 证书
-            </label>
+        <h4 class="eg-editor-title" id="bridgeConnFormTitle">🌉 添加远程 HA 连接</h4>
+        <div class="bridge-form-section">
+          <div class="bridge-form-title">🔗 连接信息</div>
+          <div class="form-grid">
+            <div>
+              <label>连接名称（选填）</label>
+              <input type="text" id="bridgeConnName" placeholder="生产环境 HA">
+            </div>
+            <div>
+              <label>远程 HA 地址 <b style="color:var(--accent)">*</b></label>
+              <input type="text" id="bridgeConnUrl" placeholder="http://192.168.1.100 或 http://192.168.1.100:8123">
+              <div class="hint" style="margin-top:4px">格式：http(s)://IP[:端口]，端口可省略（http 默认 80，https 默认 443）</div>
+            </div>
           </div>
         </div>
-        <div class="form-actions" style="margin-top:12px">
-          <button class="btn-green" onclick="addBridgeConnection()">添加连接</button>
+        <div class="bridge-form-section">
+          <div class="bridge-form-title">🔑 访问认证</div>
+          <div class="form-grid">
+            <div class="full">
+              <label>长期访问令牌 <b style="color:var(--accent)">*</b></label>
+              <input type="text" id="bridgeConnToken" placeholder="在远程 HA「用户资料 → 安全 → 长期访问令牌」中创建" autocomplete="off">
+              <div class="hint" style="margin-top:4px">令牌由远程 HA 生成，仅保存在本地数据库；保存后页面只显示 ***；编辑时留空表示保持原令牌不变</div>
+            </div>
+            <div class="full">
+              <label class="bridge-check"><input type="checkbox" id="bridgeConnSsl" checked> 验证 SSL 证书（自签名证书请取消勾选）</label>
+            </div>
+            <div class="full">
+              <label class="bridge-check"><input type="checkbox" id="bridgeConnEnabled" checked> 启用此连接（取消勾选则暂不连接远程 HA）</label>
+            </div>
+          </div>
+        </div>
+        <div class="bridge-form-footer">
+          <button class="btn-accent" type="button" onclick="cancelBridgeConnForm()">取消</button>
+          <button class="btn-green" type="button" id="bridgeConnSubmitBtn" onclick="addBridgeConnection()">添加连接</button>
         </div>
       </div>
     </div>
@@ -1709,52 +1926,57 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
     <div class="section" id="bridgeEntityCreateSection" style="display:none">
       <div class="eg-editor-card">
         <h4 class="eg-editor-title">📋 添加桥接实体</h4>
-        <div class="form-grid">
-          <div>
-            <label>选择连接</label>
-            <select id="bridgeEntityConnId">
-              <option value="">请先添加连接…</option>
-            </select>
-          </div>
-          <div class="full">
-            <label>实体 ID（每行一个）</label>
-            <textarea id="bridgeEntityIds" rows="4" placeholder="switch.fan&#10;light.bedroom&#10;climate.ac&#10;sensor.temp" style="max-width:500px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:8px 10px;font-size:13px;resize:vertical"></textarea>
+        <div class="bridge-form-section">
+          <div class="bridge-form-title">🔗 所属连接</div>
+          <div class="form-grid">
+            <div class="full">
+              <label>选择连接 <b style="color:var(--accent)">*</b></label>
+              <select id="bridgeEntityConnId">
+                <option value="">请先添加连接…</option>
+              </select>
+              <div class="hint" id="bridgeEntityConnHint" style="margin-top:4px"></div>
+            </div>
           </div>
         </div>
-        <div class="form-actions" style="margin-top:12px">
-          <button class="btn-green" onclick="addBridgeEntities()">添加桥接实体</button>
+        <div class="bridge-form-section">
+          <div class="bridge-form-title">📋 实体 ID 列表</div>
+          <div class="form-grid">
+            <div class="full">
+              <label>实体 ID（每行一个，也支持逗号分隔）</label>
+              <textarea id="bridgeEntityIds" rows="6" placeholder="switch.fan&#10;light.bedroom&#10;climate.ac&#10;sensor.temp"></textarea>
+              <div class="hint" style="margin-top:4px">实体 ID 需与远程 HA 完全一致（如 <code>switch.fan</code>）；重复添加会自动忽略</div>
+            </div>
+          </div>
+        </div>
+        <div class="bridge-form-footer">
+          <button class="btn-accent" type="button" onclick="cancelBridgeEntityForm()">取消</button>
+          <button class="btn-green" type="button" onclick="addBridgeEntities()">添加桥接实体</button>
         </div>
       </div>
     </div>
-
-    <div class="section">
-      <details class="eg-doc">
-        <summary>⚡ 操作 · 重新加载桥接</summary>
-        <div class="form-row" style="margin-bottom:0">
-          <button class="btn-accent" onclick="reloadBridge()">🔄 重新加载桥接（重载整个集成）</button>
-          <span class="hint">添加/删除桥接实体后必须重载，集成重启后实体才会出现</span>
-        </div>
-      </details>
-    </div>
   </div>
-
 
   <!-- 子面板: 虚拟设备 -->
   <div id="sub-virtual" class="sub-panel">
     <div class="section">
       <div class="eg-head">
-        <h3>🔮 虚拟设备 <span class="hint" id="vdListHint">加载中…</span></h3>
+        <h3>🔮 虚拟设备</h3>
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="loadVirtualDevices()">🔄 刷新</button>
+          <button class="btn-accent" id="vdBackupToggle" onclick="toggleCreateSection('vdBackupSection','vdBackupToggle','📦 备份迁移','✕ 收起迁移','')">📦 备份迁移</button>
           <button class="btn-green" id="vdCreateToggle" onclick="toggleVdCreate()">➕ 创建虚拟设备</button>
         </div>
+      </div>
+      <div class="hint" style="margin-top:6px;line-height:1.7">
+        无需重启 HA，即时创建完全功能的虚拟设备（开关 / 灯 / 风扇 / 空调 / 传感器等）；所有实体使用 RestoreEntity，重启后自动恢复状态。
+        <span id="vdListHint">加载中…</span>
       </div>
       <div id="virtualDeviceList">加载中...</div>
     </div>
 
     <div class="section" id="vdCreateSection" style="display:none">
       <div class="eg-editor-card">
-        <h4 class="eg-editor-title">✨ 创建虚拟设备</h4>
+        <h4 class="eg-editor-title" id="vdFormTitle">✨ 创建虚拟设备</h4>
         <div class="hint" style="margin-bottom:10px">
           无需重启 HA，即时创建完全功能的虚拟设备。所有实体均使用 RestoreEntity，重启后自动恢复状态。
         </div>
@@ -1792,32 +2014,55 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
             <label>实体名称（不填同设备名）</label>
             <input type="text" id="vdEntityName" style="width:100%">
           </div>
+          <div class="full">
+            <label>图标（可选，HA 实体图标）</label>
+            <input type="text" id="vdIcon" placeholder="mdi:lightbulb" data-icon-picker="1" style="width:100%">
+          </div>
         </div>
         <div id="vdExtraFields" style="display:none;margin-top:12px"></div>
         <div class="form-actions" style="margin-top:12px">
-          <button class="btn-green" onclick="createVirtualDevice()">✨ 立即创建</button>
+          <button class="btn-green" id="vdSubmitBtn" onclick="createVirtualDevice()">✨ 立即创建</button>
+          <button class="btn-accent" type="button" onclick="hdsCloseModalFor('vdCreateSection')">取消</button>
           <span class="hint" id="vdHint">创建后无需重启 HA，立即可用</span>
         </div>
       </div>
     </div>
 
-    <div class="section">
-      <details class="eg-doc">
-        <summary>📦 备份迁移 · 导出 / 导入（配置 + 当前状态）</summary>
-        <div class="hint" style="margin-bottom:10px">
+    <!-- 虚拟设备 备份迁移（弹出窗口） -->
+    <div class="section" id="vdBackupSection" style="display:none">
+      <div class="eg-editor-card">
+        <h4 class="eg-editor-title">📦 备份迁移 · 导出 / 导入（配置 + 当前状态）</h4>
+        <div class="hint" style="margin-bottom:10px;line-height:1.75">
           把全部虚拟设备<strong>配置 + 当前状态</strong>导出为 JSON 文件；换机器/复制数据库后导入，即可自动重建实体并恢复状态。
           导入跳过正在运行的相同实体（勾选「覆盖」则删除重建）。
         </div>
-        <div class="form-row" style="margin-bottom:0">
-          <button class="btn-green" onclick="exportVirtualDevices()">⬇️ 导出虚拟设备</button>
-          <button class="btn-accent" onclick="document.getElementById('vdImportFile').click()">⬆️ 导入虚拟设备</button>
-          <input type="file" id="vdImportFile" accept=".json,application/json" style="display:none" onchange="importVirtualDevices(this)">
-          <label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer">
-            <input type="checkbox" id="vdImportOverwrite" style="width:auto;accent-color:var(--accent)"> 覆盖已存在的同名设备
-          </label>
-          <span class="hint" id="vdImportResult"></span>
+        <div class="maint-card">
+          <div class="maint-card-head">
+            <span class="maint-card-tag">①</span>
+            <span class="maint-card-title">导出</span>
+            <span class="maint-card-note">虚拟设备配置 + 当前状态 → JSON</span>
+          </div>
+          <div class="maint-row">
+            <button class="btn-green" onclick="exportVirtualDevices()">⬇️ 导出虚拟设备</button>
+          </div>
         </div>
-      </details>
+        <div class="maint-card">
+          <div class="maint-card-head">
+            <span class="maint-card-tag">②</span>
+            <span class="maint-card-title">导入</span>
+            <span class="maint-card-note">JSON → 自动重建实体并恢复状态</span>
+          </div>
+          <div class="maint-row">
+            <button class="btn-accent" onclick="document.getElementById('vdImportFile').click()">⬆️ 导入虚拟设备</button>
+            <input type="file" id="vdImportFile" accept=".json,application/json" style="display:none" onchange="importVirtualDevices(this)">
+            <label><input type="checkbox" id="vdImportOverwrite" style="width:auto;accent-color:var(--accent)"> 覆盖已存在的同名设备</label>
+          </div>
+          <div class="hint" id="vdImportResult" style="margin-top:8px"></div>
+        </div>
+        <div class="bridge-form-footer" style="margin-top:12px">
+          <button class="btn-accent" type="button" onclick="hdsCloseModalFor('vdBackupSection')">关闭</button>
+        </div>
+      </div>
     </div>
 
     <!-- 虚拟灯光调光悬浮窗（独立于列表，刷新列表不会重建） -->
@@ -1829,11 +2074,16 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <div id="sub-helper" class="sub-panel">
     <div class="section">
       <div class="eg-head">
-        <h3>🧩 辅助元素 <span class="hint" id="helperListHint">加载中…</span></h3>
+        <h3>🧩 辅助元素</h3>
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="loadHelpers()">🔄 刷新</button>
+          <button class="btn-accent" id="helperBackupToggle" onclick="toggleCreateSection('helperBackupSection','helperBackupToggle','📦 备份迁移','✕ 收起迁移','helperScanIncludeBS')">📦 备份迁移</button>
           <button class="btn-green" id="helperCreateToggle" onclick="toggleHelperCreate()">➕ 新建辅助元素</button>
         </div>
+      </div>
+      <div class="hint" style="margin-top:6px;line-height:1.7">
+        在 HA 中即时创建本集成自管的辅助元素实体（RestoreEntity，重启自动恢复），支持本地 / 网络辅助元素，无需原生 HA「辅助元素」再导入。
+        <span id="helperListHint">加载中…</span>
       </div>
       <div id="helperList">加载中...</div>
     </div>
@@ -1876,7 +2126,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
             </div>
             <div>
               <label>图标 (mdi:xxx，可空)</label>
-              <input type="text" id="helperNewIcon" placeholder="mdi:lightbulb" style="width:100%">
+              <input type="text" id="helperNewIcon" placeholder="mdi:lightbulb" style="width:100%" data-icon-picker="1">
             </div>
           </div>
           <div id="helperNewExtraFields" style="display:none;margin-top:12px"></div>
@@ -1907,7 +2157,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
             </div>
             <div>
               <label>图标 (mdi:xxx，可空)</label>
-              <input type="text" id="helperNetIcon" placeholder="mdi:lightbulb" style="width:100%">
+              <input type="text" id="helperNetIcon" placeholder="mdi:lightbulb" style="width:100%" data-icon-picker="1">
             </div>
           </div>
           <div id="helperNetExtraFields" style="margin-top:12px"></div>
@@ -1917,11 +2167,12 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
               <div class="full">
                 <label>动作地址 URL</label>
                 <input type="text" id="helperNetUrl" placeholder="http://192.168.1.10:8080/control" style="width:100%">
+                <div class="hint">支持 HA Jinja2 表达式，例如 http://host/api/control/&#123;&#123; value &#125;&#125; 或带 &#123;&#123; now().strftime('%Y%m%d') &#125;&#125; 的日期路径。</div>
               </div>
               <div class="full">
                 <label>请求头（JSON 对象，可空）</label>
                 <textarea id="helperNetHeaders" rows="2" placeholder='{"Authorization": "Bearer xxx"}' style="width:100%"></textarea>
-                <div class="hint">编辑时原请求头的值显示为 ***，保持 *** 不改即沿用原值。</div>
+                <div class="hint">值支持 HA Jinja2 表达式（如 <code>"X-Token": "&#123;&#123; now().timestamp() | int &#125;&#125;"</code>）；编辑时原请求头的值显示为 ***，保持 *** 不改即沿用原值。</div>
               </div>
               <div>
                 <label>超时（秒）</label>
@@ -1939,15 +2190,21 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           <details class="hds-helper-block hds-helper-fold">
             <summary class="hds-helper-block-title">📨 ② 请求体与响应成功判定</summary>
             <div class="hint" style="margin:0 0 0">
-              每个动作单独配置：① 发送给外部接口的 JSON 请求体；② 用返回的响应 JSON 判断操作是否成功
-              （节点路径 + 字段 + 期望值，相等且 HTTP 2xx 才算成功；不满足会回滚状态）；③ 可选从响应回写状态。
-              请求体仅支持 &#123;&#123; value &#125;&#125; 值占位符。
+              每个动作单独配置：① 发送给外部接口的 POST 请求体（可选不发送；支持 JSON / 表单 / 纯文本 / 自定义 Content-Type）；② 用返回结果判断操作是否成功（JSON 字段 / HTTP 2xx / 响应文本匹配；不满足会回滚状态）；③ 可选从响应回写状态（JSON 路径 / 整段文本 / 正则）。<br>
+              <b>URL、请求头、请求体均支持 HA 的 Jinja2 表达式</b>（<code>&#123;&#123; ... &#125;&#125;</code> 与 <code>&#123;&#37; if ... &#37;&#125;</code> 等，如
+              <code>&#123;&#123; now().strftime('%Y%m%d') &#125;&#125;</code>、<code>&#123;&#37; if is_on &#37;&#125;...&#123;&#37; else &#37;&#125;...&#123;&#37; endif &#37;&#125;</code>）。
+              可用变量：<code>value</code>（开关为 on/off、按钮为 press、数值为数字、下拉/文本为字符串）、
+              <code>value_json</code>（已带引号的 JSON 值，可直写 <code>&#123;&#123; value_json &#125;&#125;</code>）、<code>is_on</code>（开关布尔）、
+              <code>date</code>（YYYY-MM-DD）、<code>time</code>（HH:MM:SS）、<code>datetime</code>、<code>timestamp</code>（秒）、
+              <code>timestamp_ms</code>（毫秒）、<code>entity_id</code>、<code>entity_name</code>、<code>domain</code>，
+              以及 HA 的全部模板函数/变量（如 <code>now()</code>、<code>timedelta</code>、<code>states()</code>）。保存前会预渲染校验语法与 JSON 合法性。<br>
+              网络下拉（select）会按上方「选项」自动为每个选项生成一张卡片，可分别设置该选项自己的请求体、响应成功判定与状态回写；留空的选项使用默认请求体。
             </div>
             <div id="helperNetActionCards" style="margin-top:10px"></div>
             <div id="helperNetValueSection" style="margin-top:10px;display:none">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
-                <b style="font-size:12px;color:var(--text2)">特定值单独请求体（可选，命中当值时优先使用）</b>
-                <button type="button" class="btn-accent" style="font-size:11px;padding:2px 8px" onclick="addHelperNetValueEntry()">＋ 特定值</button>
+                <b id="helperNetValueTitle" style="font-size:12px;color:var(--text2)">特定值单独请求体（可选，命中当值时优先使用）</b>
+                <button type="button" id="helperNetValueAddBtn" class="btn-accent" style="font-size:11px;padding:2px 8px" onclick="addHelperNetValueEntry()">＋ 特定值</button>
               </div>
               <div id="helperNetValueEntries"></div>
             </div>
@@ -1959,7 +2216,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
                 <input type="checkbox" id="helperNetPollEnabled"> 定时 GET 同步外部状态
               </label>
               <div>
-                <label>轮询地址（留空=同动作地址）</label>
+                <label>轮询地址（留空=同动作地址，支持 Jinja2）</label>
                 <input type="text" id="helperNetPollUrl" placeholder="留空沿用动作地址" style="width:100%">
               </div>
               <div>
@@ -1967,7 +2224,15 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
                 <input type="number" id="helperNetPollInterval" value="30" min="10" style="width:100%">
               </div>
               <div>
-                <label>状态 JSON 路径</label>
+                <label>状态解析方式</label>
+                <select id="helperNetPollSource" onchange="onHelperNetPollSourceChange()" style="width:100%">
+                  <option value="json">JSON 路径</option>
+                  <option value="text">整段响应文本</option>
+                  <option value="regex">正则（第一个捕获组）</option>
+                </select>
+              </div>
+              <div id="helperNetPollPathWrap">
+                <label id="helperNetPollPathLabel">状态 JSON 路径</label>
                 <input type="text" id="helperNetPollPath" placeholder="data.state" style="width:100%">
               </div>
               <div>
@@ -1985,12 +2250,13 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
       </div>
     </div>
 
-    <div class="section">
-      <details class="eg-doc">
-        <summary>📦 备份迁移 · 扫描 / 导出 / 导入（跨机器迁移）</summary>
-        <div class="hint" style="line-height:1.75">
+    <!-- 辅助元素 备份迁移（弹出窗口） -->
+    <div class="section" id="helperBackupSection" style="display:none">
+      <div class="eg-editor-card">
+        <h4 class="eg-editor-title">📦 备份迁移 · 扫描 / 导出 / 导入</h4>
+        <div class="hint" style="line-height:1.75;margin-bottom:10px">
           导入/导出均为 JSON；导入后转换为本集成自管实体，无需重启，状态自动回填并在重启后保持。
-          <details style="display:inline"><summary style="cursor:pointer;color:var(--accent)">域前缀映射与导出说明</summary>
+          <details style="margin-top:4px"><summary style="cursor:pointer;color:var(--accent)">域前缀映射与导出说明</summary>
             <div style="margin-top:4px">
               · 导出：扫描 HA 原生辅助元素（<code>input_boolean/input_number/input_select/input_text/input_button/counter</code>），连同参数与当前状态生成 JSON。<br>
               · 导入域变化：<code>input_boolean→switch</code>、<code>input_number/counter→number</code>、
@@ -2009,6 +2275,8 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           <div class="maint-row">
             <button class="btn-green" onclick="scanNativeHelpers()">🔍 扫描并导出辅助元素</button>
             <button class="btn-accent" onclick="exportImportedHelpers()">⬇️ 导出已导入的辅助元素</button>
+          </div>
+          <div class="maint-row">
             <label><input type="checkbox" id="helperScanIncludeBS" style="width:auto;accent-color:var(--accent)">
               含 binary_sensor（可能混入真实传感器）</label>
             <label style="margin-left:10px"><input type="checkbox" id="helperExportIncludeSecrets" style="width:auto;accent-color:var(--accent)">
@@ -2029,10 +2297,13 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
             <input type="file" id="helperImportFile" accept=".json,application/json" style="display:none" onchange="importHelpers(this)">
             <label><input type="checkbox" id="helperImportOverwrite" style="width:auto;accent-color:var(--accent)">
               覆盖已存在的同名实体</label>
-            <span class="hint" id="helperImportResult" style="margin-left:auto"></span>
           </div>
+          <div id="helperImportResult" class="hint" style="margin-top:8px"></div>
         </div>
-      </details>
+        <div class="bridge-form-footer" style="margin-top:12px">
+          <button class="btn-accent" type="button" onclick="hdsCloseModalFor('helperBackupSection')">关闭</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -2044,17 +2315,19 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="loadPowerMeters()">🔄 刷新</button>
           <button class="btn-green" id="pmCreateToggle" onclick="toggleCreateSection('pmCreateSection','pmCreateToggle','➕ 登记功率实体','✕ 收起登记','pmEntityId')">➕ 登记功率实体</button>
-          <button class="btn-green" id="pmQueryToggle" onclick="toggleCreateSection('pmQuerySection','pmQueryToggle','🔍 用电量查询','✕ 收起查询','pmQKind')">🔍 用电量查询</button>
+          <button class="btn-green" id="pmQueryToggle" onclick="openPowerQueryModal()">🔍 用电量查询</button>
+          <button class="btn-accent" id="pmTrashToggle" onclick="pmToggleTrash()">♻️ 回收站</button>
         </div>
       </div>
 
       <details class="eg-doc">
         <summary>说明 · ID 段与自动生成的用电实体</summary>
         <div class="hint">
-          登记功率实体后自动生成日 / 月 / 年用电量实体：
-          <code>sensor.ha_data_store_{ID段}_daily_ele</code>、
-          <code>..._monthly_ele</code>、<code>..._yearly_ele</code>。
-          取消登记只移入回收站，历史用电数据保留；重新登记同一实体会自动沿用原有 ID 段与历史数据。
+          登记后会为该功率实体创建 3 个用电量传感器：
+          <code>日用电量</code> = 今日 kWh（属性含每日明细）、<code>月用电量</code> / <code>年用电量</code> 由日数据聚合；
+          实体 ID 统一为 <code>sensor.ha_data_store_{ID段}_daily_ele</code> / <code>..._monthly_ele</code> / <code>..._yearly_ele</code>。
+          <br>ID 段同时用于关联历史日用电数据：重新登记同一功率实体时填相同 ID 段即可接续历史；
+          取消登记只移入回收站，数据不删除。
         </div>
       </details>
 
@@ -2064,35 +2337,49 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
     <div class="section" id="pmCreateSection" style="display:none">
       <div class="eg-editor-card">
         <h4 class="eg-editor-title">➕ 登记功率实体</h4>
-        <div class="form-grid">
-          <div>
-            <label>功率实体 ID</label>
-            <input type="text" id="pmEntityId" placeholder="sensor.xxx_power">
+        <input type="hidden" id="pmDailyEntityId" value="">
+        <div class="eg-form-section">
+          <h4 class="sep-title">📡 功率实体与设备</h4>
+          <div class="form-grid">
+            <div>
+              <label>功率实体 ID</label>
+              <input type="text" id="pmEntityId" placeholder="sensor.xxx_power">
+            </div>
+            <div>
+              <label>单位</label>
+              <select id="pmUnit">
+                <option value="W">W</option>
+                <option value="kW">kW</option>
+                <option value="Wh">Wh</option>
+                <option value="kWh">kWh</option>
+              </select>
+            </div>
+            <div>
+              <label>设备名称</label>
+              <input type="text" id="pmDeviceName" placeholder="客厅空调">
+            </div>
+            <div>
+              <label>房间</label>
+              <input type="text" id="pmRoom" placeholder="客厅">
+            </div>
           </div>
-          <div>
-            <label>ID 段（英文小写 / 数字 / 下划线）</label>
-            <input type="text" id="pmIdSlug" placeholder="如 ke_ting_ac" oninput="syncPmDailyEntityId()">
-          </div>
-          <div>
-            <label>设备名称</label>
-            <input type="text" id="pmDeviceName" placeholder="客厅空调">
-          </div>
-          <div>
-            <label>房间</label>
-            <input type="text" id="pmRoom" placeholder="客厅">
-          </div>
-          <div>
-            <label>单位</label>
-            <select id="pmUnit">
-              <option value="W">W</option>
-              <option value="kW">kW</option>
-              <option value="Wh">Wh</option>
-              <option value="kWh">kWh</option>
-            </select>
-          </div>
-          <div>
-            <label>日用电量实体（由 ID 段自动生成，只读）</label>
-            <input type="text" id="pmDailyEntityId" readonly style="color:var(--text2)">
+        </div>
+        <div class="eg-form-section">
+          <h4 class="sep-title">🆔 ID 段与自动生成的实体</h4>
+          <div class="form-grid">
+            <div class="full">
+              <label>ID 段（英文小写 / 数字 / 下划线）</label>
+              <input type="text" id="pmIdSlug" placeholder="如 ke_ting_ac" oninput="syncPmDailyEntityId()">
+              <div class="hint" style="margin-top:4px">用于生成日 / 月 / 年用电量实体 ID，同时关联历史日用电数据；重新登记同一功率实体时填相同 ID 段即可接续历史，留空会自动沿用该实体原有 ID 段。</div>
+            </div>
+            <div class="full">
+              <label>登记后将自动创建（只读预览）</label>
+              <div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;background:rgba(127,127,127,.04);font-size:12px;line-height:1.9">
+                <div><span class="hint">日用电量实体</span> <code id="pmPreviewDaily">填写 ID 段后显示</code></div>
+                <div><span class="hint">月用电量实体</span> <code id="pmPreviewMonthly">填写 ID 段后显示</code></div>
+                <div><span class="hint">年用电量实体</span> <code id="pmPreviewYearly">填写 ID 段后显示</code></div>
+              </div>
+            </div>
           </div>
         </div>
         <div class="form-actions" style="margin-top:12px">
@@ -2104,38 +2391,78 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
     <div class="section" id="pmQuerySection" style="display:none">
       <div class="eg-editor-card">
         <h4 class="eg-editor-title">🔍 用电量查询</h4>
-        <div class="form-grid">
-          <div>
-            <label>查询类型</label>
-            <select id="pmQKind" onchange="onPmQKindChange()">
-              <option value="daily">daily 按日</option>
-              <option value="monthly">monthly 按月</option>
-              <option value="yearly">yearly 按年</option>
-              <option value="range">range 起始日（其后 30 天）</option>
-              <option value="all">all 全部</option>
-            </select>
-          </div>
-          <div>
-            <label id="pmQDateLabel">日期</label>
-            <input type="text" id="pmQDate" placeholder="YYYY-MM-DD">
-          </div>
-          <div>
-            <label>房间（可空）</label>
-            <input type="text" id="pmQRoom" placeholder="客厅">
+        <div class="eg-form-section">
+          <h4 class="sep-title">🔎 查询条件</h4>
+          <div class="form-grid">
+            <div>
+              <label>查询类型</label>
+              <select id="pmQKind" onchange="onPmQKindChange()">
+                <option value="daily">按日（某天各设备）</option>
+                <option value="monthly">按月（当月每日）</option>
+                <option value="yearly">按年（当年每月）</option>
+                <option value="range">自定义区间（起止日期）</option>
+                <option value="all">全部记录</option>
+                <option value="latest">最新一条</option>
+              </select>
+            </div>
+            <div>
+              <label>功率实体（可空 = 全部）</label>
+              <select id="pmQEntity"></select>
+            </div>
+            <div>
+              <label>房间（可空 = 全部）</label>
+              <input type="text" id="pmQRoom" list="pmQRoomList" placeholder="如 客厅（可空）">
+              <datalist id="pmQRoomList"></datalist>
+            </div>
+            <div id="pmQDateWrap">
+              <label>日期</label>
+              <input type="date" id="pmQDate">
+            </div>
+            <div id="pmQMonthWrap" style="display:none">
+              <label>月份</label>
+              <input type="month" id="pmQMonth">
+            </div>
+            <div id="pmQYearWrap" style="display:none">
+              <label>年份</label>
+              <input type="number" id="pmQYear" min="2000" max="2100" step="1">
+            </div>
+            <div id="pmQRangeWrap" class="full" style="display:none">
+              <label>起止日期</label>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <input type="date" id="pmQStart" style="flex:1;min-width:140px">
+                <span class="hint">至</span>
+                <input type="date" id="pmQEnd" style="flex:1;min-width:140px">
+              </div>
+            </div>
+            <div class="full" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="hint">快捷：</span>
+              <span id="pmQPresets" style="display:flex;gap:6px;flex-wrap:wrap"></span>
+              <button class="btn-accent" type="button" onclick="queryPowerEnergy()" style="margin-left:auto">🔍 查询</button>
+            </div>
           </div>
         </div>
-        <div class="form-actions" style="margin-top:12px">
-          <button class="btn-accent" onclick="queryPowerEnergy()">🔍 查询</button>
+        <div class="eg-form-section">
+          <h4 class="sep-title">📊 查询结果</h4>
+          <div id="pmQuerySummary"></div>
+          <div id="pmQueryToolbar" style="display:none;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+            <button class="btn-blue" type="button" id="pmQViewDetail" onclick="pmSetQueryView('detail')">明细</button>
+            <button class="btn-blue" type="button" id="pmQViewEntity" onclick="pmSetQueryView('entity')">按设备汇总</button>
+            <button class="btn-blue" type="button" id="pmQViewDate" onclick="pmSetQueryView('date')">按日期汇总</button>
+            <button class="btn-accent" type="button" onclick="pmExportQueryCsv()" style="margin-left:auto">⬇ 导出 CSV</button>
+          </div>
+          <div id="pmQueryResult"><div class="hint">选择条件后点「🔍 查询」。</div></div>
         </div>
-        <div id="pmQueryResult" style="margin-top:10px"></div>
       </div>
     </div>
 
-    <div class="section">
-      <details class="eg-doc">
-        <summary>♻️ 回收站 · 已取消登记 / 孤儿电表</summary>
-        <div id="powerArchivedList">加载中...</div>
-      </details>
+    <div class="section" id="pmTrashSection" style="display:none">
+      <div class="eg-editor-card">
+        <h4 class="eg-editor-title">♻️ 回收站 <span class="hint" style="font-weight:400">已取消登记 / 孤儿电表</span></h4>
+        <div id="powerArchivedList"><div class="hint">加载中…</div></div>
+        <div class="bridge-form-footer" style="margin-top:12px">
+          <button class="btn-accent" type="button" onclick="hdsCloseModalFor('pmTrashSection')">关闭</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -2157,32 +2484,61 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <!-- 子面板: 媒体播放列表 -->
   <div id="sub-media" class="sub-panel">
     <div class="section">
-      <h3>🎵 媒体播放列表</h3>
-      <div class="hint">管理播放列表与歌曲。添加歌曲后点"🔄刷新"探测音乐文件标签/封面/歌词（同名 .lrc 文件自动读取）。</div>
-      <div class="form-grid" style="grid-template-columns:1fr auto">
-        <div>
-          <label>播放列表名称</label>
-          <input type="text" id="mediaPlaylistName" placeholder="如：我的歌单" style="width:100%">
-        </div>
-        <div style="display:flex;align-items:flex-end;gap:6px">
-          <button class="btn-green" onclick="addMediaPlaylist()">➕ 添加播放列表</button>
+      <div class="eg-head">
+        <h3>🎵 媒体播放列表</h3>
+        <div class="eg-head-actions">
+          <button class="btn-accent" onclick="loadMediaPlaylists()">🔄 刷新</button>
+          <button class="btn-green" id="mediaPlaylistCreateToggle" onclick="openMediaPlaylistModal()">➕ 新建播放列表</button>
         </div>
       </div>
-    </div>
-
-    <div class="section">
+      <div class="hint" style="margin-top:6px;line-height:1.7">
+        添加歌曲后点「🔄 刷新」探测音乐文件标签/封面/歌词（同名 .lrc 自动读取）；添加歌曲时可通过弹窗选择 <code>/media</code> 下的音乐文件。
+        <span id="mediaListHint">加载中…</span>
+      </div>
       <div id="mediaPlaylistContent"><div class="hint">加载中...</div></div>
     </div>
 
     <!-- 歌曲详情展开区（动态填充） -->
     <div id="mediaSongsSection" style="display:none"></div>
+
+    <!-- 新建 / 重命名播放列表弹窗（新建：顶部名称 + 下方直接选歌） -->
+    <div class="section" id="mediaPlaylistCreateSection" style="display:none">
+      <div class="eg-editor-card">
+        <h4 class="eg-editor-title" id="mediaPlaylistFormTitle">➕ 新建播放列表</h4>
+        <input type="hidden" id="mediaPlaylistEditId" value="">
+        <div class="form-grid">
+          <div>
+            <label>播放列表名称</label>
+            <input type="text" id="mediaPlaylistName" placeholder="如：我的歌单" style="width:100%">
+          </div>
+          <div id="mediaPlaylistOwnerWrap">
+            <label>归属（选择已有或输入新归属）</label>
+            <input type="text" id="mediaPlaylistOwner" list="mediaPlaylistOwnerList" value="default" placeholder="default" style="width:100%">
+            <datalist id="mediaPlaylistOwnerList"></datalist>
+            <div class="hint" style="margin-top:4px">可从已有归属中选择，也可直接输入新的归属名</div>
+          </div>
+        </div>
+        <div id="mediaPlaylistPickerBlock" style="margin-top:10px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <label style="font-size:12px;color:var(--accent);font-weight:600">🎵 选择歌曲（可多选 / 整夹添加）</label>
+            <span class="hint" id="mediaDraftSongHint" style="margin-left:auto">已选 0 首</span>
+            <button class="btn-accent" type="button" onclick="_mediaNewPlaylistClearSelected()">清空已选</button>
+          </div>
+          <div id="mediaPlaylistPickerHost"></div>
+        </div>
+        <div class="form-actions" style="margin-top:12px">
+          <button class="btn-green" id="mediaPlaylistSubmitBtn" onclick="addMediaPlaylist()">创建</button>
+          <button class="btn-accent" id="mediaPlaylistCancelBtn" style="display:none" onclick="closeMediaPlaylistModal()">取消</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- 子面板: 小爱对话 -->
   <div id="sub-xiaoai" class="sub-panel">
     <div class="section">
       <div class="eg-head">
-        <h3>💬 小爱对话 <span class="hint" id="xiaoaiListHint">加载中…</span></h3>
+        <h3>💬 小爱对话</h3>
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="loadXiaoaiConfigs()">🔄 刷新</button>
           <button class="btn-green" id="xiaoaiCreateToggle" onclick="toggleCreateSection('xiaoaiCreateSection','xiaoaiCreateToggle','➕ 添加小爱对话实体','✕ 收起添加','xiaoaiEntityId')">➕ 添加小爱对话实体</button>
@@ -2191,6 +2547,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
       <div class="hint" style="margin-top:6px;line-height:1.7">
         配置小爱音箱的对话 sensor 实体（如 <code>sensor.xiaomi_xxx_conversation</code>）。实体状态为用户说的话，
         <code>answers[0].tts.text</code> 为 AI 回复，<code>timestamp</code> 为对话时间。支持配置多个实体，用 entity_id 区分。
+        <span id="xiaoaiListHint">加载中…</span>
       </div>
       <div id="xiaoaiConfigList" style="margin-top:10px">加载中...</div>
     </div>
@@ -2220,21 +2577,19 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <div id="sub-printer" class="sub-panel">
     <div class="section">
       <div class="eg-head">
-        <h3>🖨️ 打印机配置 <span class="hint" id="printerListHint">加载中…</span></h3>
+        <h3>🖨️ 打印机配置</h3>
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="loadPrinterConfigs()">🔄 刷新</button>
           <button class="btn-green" id="printerCreateToggle" onclick="toggleCreateSection('printerCreateSection','printerCreateToggle','➕ 添加打印机配置','✕ 收起添加','printerName')">➕ 添加打印机配置</button>
         </div>
       </div>
 
-      <details class="eg-doc">
-        <summary>说明 · 统计数据实体与当日详细实体</summary>
-        <div class="hint">
-          配置打印机数据采集的两个实体：<strong>统计数据实体</strong>（状态为当前日期，<code>daylist</code> 属性为每日汇总）、
-          <strong>当日详细数据实体</strong>（状态为当日作业总数，<code>print/scan/copy/fax/jam_printer</code> 属性为当日作业明细）。
-          实体 <code>last_changed</code> 变化时自动写入，保存配置时会主动采集一次当前数据。支持配置多台打印机。
-        </div>
-      </details>
+      <div class="hint" style="margin-top:6px;line-height:1.7">
+        配置打印机数据采集的两个实体：<strong>统计数据实体</strong>（状态为当前日期，<code>daylist</code> 属性为每日汇总）、
+        <strong>当日详细数据实体</strong>（状态为当日作业总数，<code>print/scan/copy/fax/jam_printer</code> 属性为当日作业明细）。
+        实体 <code>last_changed</code> 变化时自动写入，保存配置时会主动采集一次当前数据。支持配置多台打印机。
+        <span id="printerListHint">加载中…</span>
+      </div>
 
       <div id="printerConfigList">加载中...</div>
     </div>
@@ -2242,7 +2597,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
     <div class="section" id="printerCreateSection" style="display:none">
       <div class="eg-editor-card">
         <h4 class="eg-editor-title">➕ 添加打印机配置</h4>
-        <div class="form-grid" style="grid-template-columns:1.2fr 1.4fr 1.4fr">
+        <div class="form-grid" style="grid-template-columns:1fr">
           <div>
             <label>打印机名称</label>
             <input type="text" id="printerName" placeholder="HP Printer">
@@ -2266,72 +2621,124 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <div id="sub-apisrc" class="sub-panel">
     <div class="section">
       <div class="eg-head">
-        <h3>🌐 网络 API → 实体 <span class="hint" id="apiSrcListHint">加载中…</span></h3>
+        <h3>🌐 网络 API → 实体</h3>
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="loadApiSources()">🔄 刷新</button>
-          <button class="btn-green" id="apiSrcCreateToggle" onclick="toggleCreateSection('apiSrcCreateSection','apiSrcCreateToggle','➕ 添加 API 源','✕ 收起添加','asUrl')">➕ 添加 API 源</button>
+          <button class="btn-green" id="apiSrcCreateToggle" onclick="toggleApiSourceForm()">➕ 添加 API 源</button>
         </div>
       </div>
-      <details class="eg-doc">
-        <summary>说明 · 请求与重试机制</summary>
-        <div class="hint">定时请求外部 API → 解析 JSON → 更新 HA 实体 · 失败自动重试 · 累计 5 次失败写入日志。</div>
-      </details>
+      <div class="hint" style="margin-top:6px;line-height:1.7">
+        定时请求外部 API → 解析 JSON → 更新 HA 实体 · 失败自动重试 · 累计 5 次失败写入日志。<br>
+        所有 API 源共用一个 HA 设备「网络API→实体」，每个 API 源在设备下对应一个传感器实体；列表中的「编辑」会复用本表单弹窗修改配置。
+        <span id="apiSrcListHint">加载中…</span>
+      </div>
       <div id="apiSrcList">加载中...</div>
     </div>
 
     <div class="section" id="apiSrcCreateSection" style="display:none">
       <div class="eg-editor-card">
-        <h4 class="eg-editor-title">➕ 添加 API 源</h4>
-        <h4 class="sep-title">基本信息</h4>
-        <div class="form-grid">
-          <div class="full">
-            <label>API URL</label>
-            <input type="text" id="asUrl" placeholder="http://192.168.1.100/api/data">
-          </div>
-          <div>
-            <label>名称</label>
-            <input type="text" id="asName" placeholder="天气API">
-          </div>
-          <div>
-            <label>请求方法</label>
-            <select id="asMethod">
-              <option value="GET">GET</option>
-              <option value="POST">POST</option>
-            </select>
-          </div>
-        </div>
-        <h4 class="sep-title" style="margin-top:12px">请求参数</h4>
-        <div class="form-grid" style="grid-template-columns:repeat(3, minmax(0, 1fr))">
-          <div>
-            <label>请求间隔（秒）</label>
-            <input type="number" id="asInterval" value="60" min="5">
-          </div>
-          <div>
-            <label>超时（秒）</label>
-            <input type="number" id="asTimeout" value="15" min="1">
-          </div>
-          <div>
-            <label>重试次数</label>
-            <input type="number" id="asRetries" value="5" min="1">
-          </div>
-          <div class="full">
-            <label>请求头（JSON 格式，选填）</label>
-            <input type="text" id="asHeaders" placeholder='{"Authorization": "Bearer xxx"}'>
+        <h4 class="eg-editor-title" id="apiSrcFormTitle">➕ 添加 API 源</h4>
+        <input type="hidden" id="asId" value="">
+        <div class="eg-form-section">
+          <h4 class="sep-title">🪪 基础信息</h4>
+          <div class="form-grid">
+            <div class="full">
+              <label>API URL</label>
+              <input type="text" id="asUrl" placeholder="http://192.168.1.100/api/data">
+            </div>
+            <div>
+              <label>名称</label>
+              <input type="text" id="asName" placeholder="天气API">
+            </div>
+            <div>
+              <label>请求方法</label>
+              <select id="asMethod">
+                <option value="GET">GET</option>
+                <option value="POST">POST</option>
+                <option value="PUT">PUT</option>
+                <option value="PATCH">PATCH</option>
+              </select>
+            </div>
           </div>
         </div>
-        <h4 class="sep-title" style="margin-top:12px">字段映射</h4>
-        <div class="form-grid">
-          <div>
-            <label>实体名称</label>
-            <input type="text" id="asPrefix" value="sensor.api_" placeholder="sensor.weather">
+        <div class="eg-form-section">
+          <h4 class="sep-title">⏱ 调度与重试</h4>
+          <div class="form-grid" style="grid-template-columns:repeat(3, minmax(0, 1fr))">
+            <div>
+              <label>请求间隔（秒）</label>
+              <input type="number" id="asInterval" value="60" min="5">
+            </div>
+            <div>
+              <label>超时（秒）</label>
+              <input type="number" id="asTimeout" value="15" min="1">
+            </div>
+            <div>
+              <label>重试次数</label>
+              <input type="number" id="asRetries" value="5" min="1">
+            </div>
           </div>
-          <div>
-            <label>状态字段（支持点号路径）</label>
-            <input type="text" id="asStateField" placeholder="data.temperature">
+        </div>
+        <div class="eg-form-section">
+          <h4 class="sep-title">📡 请求参数</h4>
+          <div class="form-grid" style="grid-template-columns:repeat(3, minmax(0, 1fr))">
+            <div class="full">
+              <label>请求头（JSON 格式，选填）</label>
+              <input type="text" id="asHeaders" placeholder='{"Authorization": "Bearer xxx"}'>
+            </div>
+            <div class="full">
+              <label>查询参数（JSON 对象，拼到 URL 查询串，选填）</label>
+              <textarea id="asParams" rows="2" placeholder='{"key": "xxx", "page": 1}'></textarea>
+            </div>
+            <div>
+              <label>请求体格式</label>
+              <select id="asBodyType" onchange="onApiBodyTypeChange()">
+                <option value="json">JSON（application/json）</option>
+                <option value="form">表单（x-www-form-urlencoded）</option>
+                <option value="text">纯文本</option>
+              </select>
+            </div>
+            <div class="full" style="grid-column: span 2">
+              <label>请求体（仅 POST / PUT / PATCH 生效，选填）</label>
+              <textarea id="asBody" rows="2" placeholder='{"user": "me"}'></textarea>
+              <div class="hint" id="asBodyHint" style="margin-top:4px">JSON 格式：填合法 JSON；表单格式：填 JSON 对象或 a=1&amp;b=2；纯文本：原样发送。</div>
+            </div>
+          </div>
+        </div>
+        <div class="eg-form-section">
+          <h4 class="sep-title">🎯 实体与响应映射</h4>
+          <div class="form-grid">
+            <div class="full">
+              <label>实体 ID（共用设备「网络API→实体」下的传感器）</label>
+              <input type="text" id="asPrefix" value="sensor.api_" placeholder="sensor.my_api">
+              <div class="hint" style="margin-top:4px">同类 API 源共用一个 HA 设备「网络API→实体」（不会每个源单独建设备）；即使首次请求失败实体也会立即可见（unavailable）。</div>
+            </div>
+            <div>
+              <label>图标（选填，留空使用默认 mdi:api）</label>
+              <input type="text" id="asIcon" placeholder="mdi:api" data-icon-picker="1">
+            </div>
+            <div>
+              <label>单位（选填，如 元 / kWh / 个）</label>
+              <input type="text" id="asUnit" placeholder="如 元">
+            </div>
+            <div class="full">
+              <label>状态字段（支持点号路径；可点选响应字段或选快捷方式）</label>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <input type="text" id="asStateField" placeholder="如 data.0.title / data.$count；留空自动（列表取条数、对象取 data 内容）" style="flex:1;min-width:220px">
+                <select id="asStatePreset" onchange="onApiStatePresetChange()" style="width:190px">
+                  <option value="">快捷：字段路径 / 自动</option>
+                  <option value="$count">数据条数（$count）</option>
+                  <option value="$json">完整 JSON（$json）</option>
+                </select>
+                <button class="btn-accent" type="button" id="asPreviewBtn" onclick="previewApiResponse()">🔍 预览响应 / 点选字段</button>
+              </div>
+              <div class="hint" id="asStateHint" style="margin-top:4px">留空：列表或 data 数组取条数、对象取 data 值；<code>$count</code> 数据条数、<code>$json</code> 完整 JSON；也可点「预览响应」后直接点击响应体里的字段填入（数组首条用 <code>data.0.title</code>，某字段条数用 <code>data.$count</code>）。</div>
+              <div class="hint" id="asPreviewStatus" style="margin-top:4px;display:none"></div>
+            </div>
           </div>
         </div>
         <div class="form-actions" style="margin-top:12px">
-          <button class="btn-green" onclick="addApiSource()">添加 API 源</button>
+          <button class="btn-green" id="asSubmitBtn" onclick="addApiSource()">添加 API 源</button>
+          <button class="btn-accent" id="asCancelEditBtn" style="display:none" onclick="cancelApiSourceEdit()">取消编辑</button>
         </div>
       </div>
     </div>
@@ -2351,7 +2758,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
       </div>
     </div>
 
-    <div class="section">
+    <div class="section" id="recentExcludeSection">
       <div class="eg-head">
         <h3>🚫 排除项 <span class="hint">不参与统计的实体</span></h3>
         <div class="eg-head-actions">
@@ -2364,7 +2771,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
         <div class="full">
           <label>手动输入（逗号或换行分隔，支持一次粘贴多个）</label>
           <textarea id="recentExcludeText" rows="2" placeholder="light.keting_dadeng, switch.xxx"></textarea>
-          <div class="hint" style="margin-top:4px">修改后需点「保存排除项」才写入数据库（保存后传感器立即刷新）</div>
+          <div class="hint" style="margin-top:4px">修改后需点「保存排除项」才写入数据库（保存后传感器立即刷新）；下方「🔎 从设备实体中选择」点「排除」会同步更新上方列表，记得点「保存排除项」。</div>
         </div>
       </div>
     </div>
@@ -2391,24 +2798,21 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <div id="sub-onthisday" class="sub-panel">
     <div class="section">
       <div class="eg-head">
-        <h3>📜 历史今日 <span class="hint">排除实体 · 不参与统计的 entity_id</span></h3>
+        <h3>📜 历史今日</h3>
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="loadOtdExclude()">🔄 刷新</button>
           <button class="btn-green" onclick="saveOtdExclude()">💾 保存排除实体</button>
         </div>
       </div>
-      <details class="eg-doc">
-        <summary>说明 · 传感器与 API 共用配置</summary>
-        <div class="hint" style="line-height:1.8">
+      <div class="hint" style="margin-top:6px;line-height:1.7">
         「历史今日」传感器（<code>sensor.ha_data_store_today_in_history</code>）与
         API（<code>/api/ha_data_store/onthisday</code>）的共用配置。<br>
         时间范围由 HA 实体 <code>text.ha_data_store_today_in_history_set</code> 控制：
         写法 <code>&lt;时间&gt;,&lt;前后分钟&gt;</code>，如 <code>01,80</code>（01:00 前后 80 分钟）、
         <code>now,60</code>（此刻前后 60 分钟），<b>留空 = 全部数据</b>。<br>
-        本页的<b>排除实体</b>用于剔除不参与统计的实体，同时作用于传感器与 API 的
+        本页的<b>排除实体</b>（不参与统计的 entity_id）用于剔除不参与统计的实体，同时作用于传感器与 API 的
         <b>全部数据源</b>（通讯 / 设备 / 环境）。
-        </div>
-      </details>
+      </div>
       <div id="otdExcludeList" style="margin-bottom:10px"></div>
       <div class="form-grid">
         <div class="full">
@@ -2453,17 +2857,14 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
         </div>
       </div>
 
-      <details class="eg-doc">
-        <summary>说明 · 指标定义与对外接口</summary>
-        <div class="hint">
-          一条指标 = <b>源表 + 值列/表达式 + 聚合方式 + 默认分组 + 默认过滤</b>，由通用引擎编译为参数化 SQL 执行。
-          对外接口：<code>/query?type=metrics_catalog</code>（目录）、
-          <code>/query?type=metrics_query&amp;metric_id=xxx</code>（执行，支持 start/end/date/month/year/days、
-          entities、room、group_by、agg、order、filters、limit/offset、detail）。
-          内置指标在 HA 启动时自动同步（<b>不覆盖</b>你的改动）；新增属性类型 / 结构变更后可点
-          「🔄 同步内置」补齐。
-        </div>
-      </details>
+      <div class="hint" style="margin-top:6px;line-height:1.7">
+        一条指标 = <b>源表 + 值列/表达式 + 聚合方式 + 默认分组 + 默认过滤</b>，由通用引擎编译为参数化 SQL 执行。
+        对外接口：<code>/query?type=metrics_catalog</code>（目录）、
+        <code>/query?type=metrics_query&amp;metric_id=xxx</code>（执行，支持 start/end/date/month/year/days、
+        entities、room、group_by、agg、order、filters、limit/offset、detail）。
+        内置指标在 HA 启动时自动同步（<b>不覆盖</b>你的改动）；新增属性类型 / 结构变更后可点
+        「🔄 同步内置」补齐。
+      </div>
 
       <div class="form-grid" style="padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:rgba(127,127,127,.04);margin-bottom:10px">
         <div>
@@ -2545,7 +2946,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           </div>
           <div>
             <label>图标</label>
-            <input type="text" id="mIcon" placeholder="mdi:thermometer">
+            <input type="text" id="mIcon" placeholder="mdi:thermometer" data-icon-picker="1">
           </div>
           <div>
             <label>排序值（越小越靠前）</label>
@@ -2651,29 +3052,27 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <div id="sub-dailystats" class="sub-panel">
     <div class="section">
       <div class="eg-head">
-        <h3>📆 日积月累 <span class="hint" id="dsListHint"></span></h3>
+        <h3>📆 日积月累</h3>
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="loadDailyStats()">🔄 刷新</button>
           <button class="btn-green" id="dsCreateToggle" onclick="dsNew()">➕ 新建统计</button>
         </div>
       </div>
-      <details class="eg-doc">
-        <summary>说明 · 统计口径与注意事项</summary>
-        <div class="hint" style="line-height:1.8">
-          选定源实体后，后端只在该实体「开启 ↔ 关闭」判定翻转时记录一次会话（开/关时间、时长、可选使用量），
-          并生成一个传感器 <code>sensor.hds_ds_&lt;stat_id&gt;</code>。状态可选
-          「今日开关次数（默认）/ 今日使用量 / 今日开启时长 / 当前状态」；
-          属性 <code>daylist</code> 全量列出每天的时段与逐段会话，
-          <code>monthlist</code> / <code>yearlist</code> 按需生成。<br>
-          判定口径：非 <code>off</code> / 非 <code>unavailable</code> / 非 <code>unknown</code> 即视为开启
-          （空调非 off 即开、窗帘 open/opening 为开、媒体 standby 为关）；数值型实体只有字面量 on/off 才判定。<br>
-          保存即建实体、删除即移除，<b>无需重启 HA</b>；零配置时不会出现任何实体和设备。<br>
-          ⚠ 生成的实体<b>状态属性较大</b>（<code>daylist</code> 不裁剪、<code>sessions</code> 逐段展开）：
-          四组大属性已登记 <code>_unrecorded_attributes</code>（不进 recorder 历史），
-          如需进一步控制库体积，可在 <code>configuration.yaml</code> 的
-          <code>recorder.exclude.entity_globs</code> 里加 <code>sensor.hds_ds_*</code>（排除后不影响采集与统计）。
-        </div>
-      </details>
+      <div class="hint" style="margin-top:6px;line-height:1.7">
+        选定源实体后，后端只在该实体「开启 ↔ 关闭」判定翻转时记录一次会话（开/关时间、时长、可选使用量），
+        并生成一个传感器 <code>sensor.hds_ds_&lt;stat_id&gt;</code>。状态可选
+        「今日开关次数（默认）/ 今日使用量 / 今日开启时长 / 当前状态」；
+        属性 <code>daylist</code> 全量列出每天的时段与逐段会话，
+        <code>monthlist</code> / <code>yearlist</code> 按需生成。<br>
+        判定口径：非 <code>off</code> / 非 <code>unavailable</code> / 非 <code>unknown</code> 即视为开启
+        （空调非 off 即开、窗帘 open/opening 为开、媒体 standby 为关）；数值型实体只有字面量 on/off 才判定。<br>
+        保存即建实体、删除即移除，<b>无需重启 HA</b>；零配置时不会出现任何实体和设备。<br>
+        ⚠ 生成的实体<b>状态属性较大</b>（<code>daylist</code> 不裁剪、<code>sessions</code> 逐段展开）：
+        四组大属性已登记 <code>_unrecorded_attributes</code>（不进 recorder 历史），
+        如需进一步控制库体积，可在 <code>configuration.yaml</code> 的
+        <code>recorder.exclude.entity_globs</code> 里加 <code>sensor.hds_ds_*</code>（排除后不影响采集与统计）。
+        <span id="dsListHint"></span>
+      </div>
       <div id="dsListWrap" style="margin-top:10px">加载中...</div>
     </div>
     <div class="section" id="dsEditWrap" style="display:none">
@@ -2692,7 +3091,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           </div>
           <div>
             <label>图标（可选）</label>
-            <input type="text" id="dsIcon" placeholder="mdi:calendar-clock">
+            <input type="text" id="dsIcon" placeholder="mdi:calendar-clock" data-icon-picker="1">
           </div>
           <div class="full">
             <label>实体 ID（自动生成，可改）</label>
@@ -2795,26 +3194,24 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <div id="sub-groups" class="sub-panel">
     <div class="section">
       <div class="eg-head">
-        <h3>🧩 实体编组 <span class="hint" id="egListHint"></span></h3>
+        <h3>🧩 实体编组</h3>
         <div class="eg-head-actions">
           <button class="btn-accent" onclick="loadEntityGroups()">🔄 刷新</button>
           <button class="btn-green" id="egCreateToggle" onclick="egNew()">➕ 新建编组</button>
         </div>
       </div>
 
-      <details class="eg-doc">
-        <summary>说明 · 类型与实体域映射</summary>
-        <div class="hint">
-          把一组实体当成一个设备控制：编组状态按成员汇总，开关按成员所在域分派服务
-          （映射见 <code>const.py</code> 的 <code>ENTITY_GROUP_DOMAIN_SERVICE_MAP</code>）。
-          每个启用编组会投影成一个实体，<b>实体域完全由「类型」决定</b>（与成员域无关）：
-          lights/light → <code>light.hds_eg_*</code>、curtain → <code>cover.hds_eg_*</code>、
-          media → <code>media_player.hds_eg_*</code>、ac → <code>climate.hds_eg_*</code>，
-          socket / mixed（混编）/ device → 聚合开关 <code>switch.hds_eg_*</code>；
-          改类型后旧实体自动删除、按新域重建。目录见
-          <code>sensor.ha_data_store_entity_groups</code>。
-        </div>
-      </details>
+      <div class="hint" style="margin-top:6px;line-height:1.7">
+        把一组实体当成一个设备控制：编组状态按成员汇总，开关按成员所在域分派服务
+        （映射见 <code>const.py</code> 的 <code>ENTITY_GROUP_DOMAIN_SERVICE_MAP</code>）。
+        每个启用编组会投影成一个实体，<b>实体域完全由「类型」决定</b>（与成员域无关）：
+        lights/light → <code>light.hds_eg_*</code>、curtain → <code>cover.hds_eg_*</code>、
+        media → <code>media_player.hds_eg_*</code>、ac → <code>climate.hds_eg_*</code>，
+        socket / mixed（混编）/ device → 聚合开关 <code>switch.hds_eg_*</code>；
+        改类型后旧实体自动删除、按新域重建。目录见
+        <code>sensor.ha_data_store_entity_groups</code>。
+        <span id="egListHint"></span>
+      </div>
 
       <div id="egListWrap">加载中...</div>
     </div>
@@ -2851,7 +3248,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           </div>
           <div>
             <label>图标（可选）</label>
-            <input type="text" id="egIcon" placeholder="mdi:lightbulb-group">
+            <input type="text" id="egIcon" placeholder="mdi:lightbulb-group" data-icon-picker="1">
           </div>
           <div>
             <label>启用</label>
@@ -2883,34 +3280,24 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
   <div id="sub-footprint" class="sub-panel">
     <div class="section">
       <div class="eg-head">
-        <h3>👣 一生足迹 <span class="hint" style="font-weight:400;font-size:12px">保存后即时生效，无需重启 HA</span></h3>
+        <h3>👣 一生足迹</h3>
         <div class="eg-head-actions">
           <button class="btn-green" id="fpCreateToggle" onclick="fpToggleEditor()">➕ 新建配置</button>
+          <button class="btn-accent" id="fpMaintToggle" onclick="toggleCreateSection('fpMaintSection','fpMaintToggle','🔧 维护','✕ 收起维护','')">🔧 维护</button>
+          <button class="btn-accent" id="fpFilesToggle" onclick="fpToggleFiles()">📜 导入记录</button>
           <button class="btn-accent" onclick="fpLoadConfigs()">🔄 刷新</button>
           <button class="btn-accent" onclick="fpScanAll()">📥 立即扫描全部</button>
         </div>
       </div>
-      <details class="eg-doc">
-        <summary>说明 · 文件格式与里程口径</summary>
-        <div class="hint" style="line-height:1.8">
-        · 文件格式：每行 <code>时间戳,经度,纬度,海拔,精度</code>（只取前 5 列，其余忽略），逗号分隔；
-        时间统一由时间戳换算成本地日期（HA 时区）。<br>
-        · 监控目录只允许 <b>config 目录内</b>的相对路径（含一层子目录，便于接文件上传接口
-        <code>?dir=足迹</code>）；文件默认解析成功后<b>删除</b>。<br>
-        · 每个配置生成 <code>sensor.hds_&lt;id&gt;</code>，显示「查询日期」实体
-        <code>date.hds_footprint_date</code> 所指那天的里程（km，1 位小数）。<br>
-        · <b>里程口径</b>：当天<b>起点 → 终点</b>的直线距离，只算一次（不是逐段累加，来回/绕圈不重复计入）。<br>
-        · 也可直接 POST：<code>POST /api/ha_data_store/footprint/points</code>（单点或
-        <code>{"points":[...]}</code>，≤1000 点/次）。
-        </div>
-      </details>
+      <div class="hint" style="margin-top:6px;line-height:1.7">
+        文件每行 <code>时间戳,经度,纬度,海拔,精度</code>；监控目录限 config 目录内，解析成功后删除文件；也可直接 POST 点数据。当天里程按起点 → 终点直线距离统计。
+      </div>
       <div class="row" style="margin:10px 0">
         <span class="hint" id="fpListHint"></span>
       </div>
       <div id="fpListWrap"></div>
       <div class="hint" style="margin-top:6px">
-        点数据里的 user 来自「文件所属配置的 user」或「POST 的 user」；
-        配置里的 user 若显示 0 点，说明数据写到了别的 user 上，对应的传感器会一直是 0。
+        数据按 user 归属；配置显示 0 点说明数据写到了别的 user。
       </div>
     </div>
 
@@ -3002,12 +3389,17 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
               <b>线速度</b>：5 点中位数平滑 + 连续 ≥90 秒的段按「段均速」分类，能压掉单点毛刺；<br>
               <b>点速度</b>：每个点按自己的速度分类，更灵敏但会有跳变。
             </div></div>
-          <div class="full"><label>地铁补全数据文件（可多个）</label>
-            <textarea id="fpSubwayFile" rows="3" placeholder="留空 = 内置 data/西安地铁.geojson&#10;多个文件用换行或逗号分隔，例如：&#10;/config/data/西安地铁.geojson,/config/data/南京地铁.geojson"></textarea>
-            <div style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap">
-              <button class="btn-accent" style="padding:3px 10px;font-size:12px" onclick="fpCheckSubwayFiles()">🔍 检查文件</button>
-              <span class="hint">支持 .geojson / .json；必须是 HA 容器内可读的绝对路径</span>
+          <div class="full">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px">
+              <label style="margin:0">地铁补全数据文件（可多个）</label>
+              <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
+                <button class="btn-accent" style="padding:2px 8px;font-size:11px" onclick="fpPickSubwayFiles()">📁 选择文件</button>
+                <button class="btn-accent" style="padding:2px 8px;font-size:11px" onclick="fpCheckSubwayFiles()">🔍 检查</button>
+              </div>
             </div>
+            <input type="hidden" id="fpSubwayFile" value="">
+            <div id="fpSubwayFileList" class="fp-file-list"><div class="hint" style="margin:0">留空 = 内置 data/西安地铁.geojson</div></div>
+            <div class="hint" style="margin-top:4px">支持 .geojson / .json；必须是 HA 容器内可读的绝对路径</div>
             <div id="fpSubwayCheckHint" class="hint" style="margin-top:6px;line-height:1.8"></div></div>
         </div>
       </div>
@@ -3019,19 +3411,85 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
       </div>
     </div>
 
-    <div class="section">
-      <h3>📜 导入记录
-        <button class="btn-accent" style="float:right;padding:3px 12px;font-weight:400" onclick="fpLoadFiles()">刷新</button>
-      </h3>
-      <div id="fpFilesWrap"><div class="hint">点右上「刷新」加载最近 100 条</div></div>
+    <div class="section" id="fpFilesSection" style="display:none">
+      <div class="eg-editor-card">
+        <h4 class="eg-editor-title">📜 导入记录 <span class="hint" style="font-weight:400">最近 100 条文件导入记录</span></h4>
+        <div id="fpFilesWrap"><div class="hint">点「刷新」加载最近 100 条</div></div>
+        <div class="bridge-form-footer" style="margin-top:12px">
+          <button class="btn-accent" type="button" onclick="fpLoadFiles()">🔄 刷新</button>
+          <button class="btn-accent" type="button" onclick="hdsCloseModalFor('fpFilesSection')">关闭</button>
+        </div>
+      </div>
     </div>
 
-    <details class="section" id="fpMaintSection">
-      <summary><div class="eg-head"><h3>🔧 维护</h3></div></summary>
+    <div class="section" id="fpAutoSettingsSection">
+      <h3>⚙️ 自动计算设置</h3>
+      <div class="fp-mcard">
+        <div class="fp-mcard-title">仅控制自动触发（文件扫描 / POST / 实体监听 / 定时重算 / 启动自愈）</div>
+        <div class="hint" style="margin:0 0 10px;line-height:1.75">
+          手动「🔧 维护」里的重算 / 补全 / 回填按钮始终按点击执行，不受这里开关限制。<br>
+          自动计算摘要写入 HA 系统日志，搜索关键词 <code>[footprint] 自动重算</code>。
+        </div>
+        <div class="fp-mgroup-title">① 足迹点字段（写入 / 重算时）</div>
+        <div class="fp-auto-grid">
+          <label class="fp-auto-item" title="新点写入/重算时自动解析省/市/区县（regions.csv）">
+            <span class="fp-auto-head"><input type="checkbox" id="fpAutoRegion" checked> 自动计算行政区（省/市/区县）</span>
+            <span class="fp-auto-desc">写入/重算时用 regions.csv 解析；关闭后新点省市县为空，<span class="fp-auto-dep">城市日表/城市汇总将无法按地区归类</span>。</span>
+          </label>
+          <label class="fp-auto-item" title="自动补全为空的点速度（已有值不覆盖）">
+            <span class="fp-auto-head"><input type="checkbox" id="fpAutoSpeed" checked> 自动补全速度</span>
+            <span class="fp-auto-desc">只补空值，不覆盖已有/手工值；关闭后新点速度为空的保持为空。</span>
+          </label>
+          <label class="fp-auto-item" title="自动补全为空的交通工具（手工标注和地铁补全点不动）">
+            <span class="fp-auto-head"><input type="checkbox" id="fpAutoTransport" checked> 自动补全交通工具</span>
+            <span class="fp-auto-desc">只补空值（手工标注/地铁补点不动）；<span class="fp-auto-dep">依赖速度数据</span>，速度关闭时分类可能不完整。</span>
+          </label>
+        </div>
+        <div class="fp-mgroup-title">② 派生统计表（依赖足迹点数据）</div>
+        <div class="fp-auto-grid">
+          <label class="fp-auto-item" title="自动重建日汇总 footprint_daily（里程/点数/时长等）">
+            <span class="fp-auto-head"><input type="checkbox" id="fpAutoDaily" checked> 自动重算日汇总</span>
+            <span class="fp-auto-desc">重建 footprint_daily（里程/点数/时长/regions）；关闭后统计不更新，需到「重算与修复」手动处理。</span>
+          </label>
+          <label class="fp-auto-item" title="自动重建城市日表 footprint_city_daily（城×区县 点数/距离）">
+            <span class="fp-auto-head"><input type="checkbox" id="fpAutoCityDaily" checked> 自动重算城市日表</span>
+            <span class="fp-auto-desc">重建 footprint_city_daily（城市×区县 点数/距离）；<span class="fp-auto-dep">依赖行政区字段</span>，行政区关闭时省市县可能为空。</span>
+          </label>
+        </div>
+        <div class="fp-mgroup-title">③ 新足迹数据 → 自动回填健康 / 通讯 / 账单</div>
+        <div class="fp-auto-grid">
+          <label class="fp-auto-item" title="足迹新增点后，延迟指定时间自动回填三类数据（覆盖「业务数据先到、足迹后到」造成的缺失）">
+            <span class="fp-auto-head"><input type="checkbox" id="fpAutoBackfill" checked> 新足迹数据后自动回填</span>
+            <span class="fp-auto-desc">足迹新增点（文件导入 / POST / 实体监听 / 地铁补点）后，延迟指定时间用足迹坐标回填健康 <code>ph_samples</code> / <code>ph_workouts</code>、通讯、账单的缺失坐标与省市县；期间再来新足迹数据会重新计时。健康只回填开了「自动回填坐标」的用户（默认开）。</span>
+          </label>
+          <div class="fp-auto-item" title="新足迹数据到达后再等多久触发回填（等待当天数据上传完成）">
+            <span class="fp-auto-head">回填延迟（分钟）
+              <input type="number" id="fpAutoBackfillDelay" min="1" max="120" step="1" value="5" style="width:64px;flex:none;margin-left:4px"> 分钟
+            </span>
+            <span class="fp-auto-desc">默认 5 分钟（新足迹数据到达后等这段时间再回填，等待期间数据上传完成）；范围 1~120 分钟，期间有新数据会重新计时。</span>
+          </div>
+        </div>
+        <div class="fp-mactions">
+          <button class="btn-green" onclick="fpSaveMaintSetting()">💾 保存设置</button>
+          <span class="hint" id="fpMaintSettingHint">加载中…</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="section" id="fpMaintSection" style="display:none">
+      <div class="eg-editor-card">
+      <h4 class="eg-editor-title">🔧 维护 <span class="hint" style="font-weight:400">重算与修复 / 位置回填 / 轨迹补全 / 分析物化</span></h4>
+
+      <div class="fp-mtabs" id="fpMaintTabs">
+        <button type="button" class="fp-mtab-btn active" data-fp-mtab-btn="repair" onclick="fpSwitchMaintTab('repair')">🔁 重算与修复</button>
+        <button type="button" class="fp-mtab-btn" data-fp-mtab-btn="geo" onclick="fpSwitchMaintTab('geo')">📍 位置回填</button>
+        <button type="button" class="fp-mtab-btn" data-fp-mtab-btn="subway" onclick="fpSwitchMaintTab('subway')">🚇 轨迹补全</button>
+        <button type="button" class="fp-mtab-btn" data-fp-mtab-btn="analysis" onclick="fpSwitchMaintTab('analysis')">🗺 分析物化</button>
+      </div>
 
       <!-- ① 重算与补全 -->
-      <div class="fp-mcard">
-        <div class="fp-mcard-title">🔁 重算与补全（速度 / 交通工具 / 日汇总）</div>
+      <div class="fp-mcard fp-tab-active" data-fp-mtab="repair">
+        <div class="fp-mcard-title">🔁 重算与补全（速度 / 交通工具 / 日汇总 / 城市日表）</div>
         <div class="fp-mgrid">
           <label class="fp-mfield"><span>user（留空=全部）</span>
             <input type="text" id="fpRecalcUser" placeholder="爸爸"></label>
@@ -3050,8 +3508,30 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
         </div>
       </div>
 
+      <!-- ①-1 行政区归属 -->
+      <div class="fp-mcard fp-tab-active" data-fp-mtab="repair">
+        <div class="fp-mcard-title">🗺 行政区归属（regions.csv · 省 / 市 / 区县）</div>
+        <div class="fp-mgrid">
+          <label class="fp-mfield"><span>user（留空=全部）</span>
+            <input type="text" id="fpRegionUser" placeholder="爸爸"></label>
+          <label class="fp-mfield"><span>开始日期（留空=全部）</span>
+            <input type="date" id="fpRegionStart"></label>
+          <label class="fp-mfield"><span>结束日期</span>
+            <input type="date" id="fpRegionEnd"></label>
+          <label class="fp-mfield fp-mcheck" title="把省市县为空的点重置为待查（包括历史上匹配不到的点）">
+            <span>&nbsp;</span>
+            <span class="fp-mcheck-line"><input type="checkbox" id="fpRegionRecheckEmpty"> 重查省市县为空的点</span></label>
+        </div>
+        <div class="fp-mactions">
+          <button class="btn-accent" onclick="fpLoadRegionStatus()">🔍 查看状态</button>
+          <button class="btn-green" onclick="fpFillRegions()">🗺 补全待查行政区</button>
+          <button class="btn-accent" onclick="fpRebuildRegionsCache()">♻ 重建缓存并补全</button>
+          <span class="hint" id="fpRegionHint">点「查看状态」检查 regions.csv 与待补点数</span>
+        </div>
+      </div>
+
       <!-- ①-2 到访城市汇总（足迹 + 通讯） -->
-      <div class="fp-mcard">
+      <div class="fp-mcard" data-fp-mtab="analysis">
         <div class="fp-mcard-title">🌆 到访城市汇总（足迹距离/时长 + 通讯发生地/归属地 + 账单发生地）</div>
         <div class="fp-mgrid">
           <label class="fp-mfield"><span>user（留空=全部）</span>
@@ -3067,7 +3547,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
       </div>
 
       <!-- ② 回填坐标 -->
-      <div class="fp-mcard">
+      <div class="fp-mcard" data-fp-mtab="geo">
         <div class="fp-mcard-title">📍 回填坐标 / 省市县（用一生足迹给通讯 / 账单 / 健康补真实位置）</div>
         <div class="fp-backfill-form">
         <div class="fp-backfill-rows">
@@ -3081,7 +3561,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
             <span class="fp-check-group">
               <label><input type="checkbox" id="fpBackfillTypeComm" checked> 通讯</label>
               <label><input type="checkbox" id="fpBackfillTypeBill" checked> 账单</label>
-              <label><input type="checkbox" id="fpBackfillTypeHealth"> 健康</label>
+              <label><input type="checkbox" id="fpBackfillTypeHealth"> 健康（ph_samples / ph_workouts）</label>
               <label class="fp-check-include"><input type="checkbox" id="fpBackfillIncludeUnassigned" disabled> 包含未归属（仅“不看人”）</label>
             </span></div>
           <div class="fp-mfield"><span>匹配模式</span>
@@ -3117,7 +3597,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           <button class="btn-accent" onclick="fpBackfillCoords(true)">🔍 预览</button>
           <button class="btn-green" onclick="fpBackfillCoords(false)">📍 开始回填</button>
         </div>
-        <div class="hint" id="fpBackfillHint" style="margin-top:6px">先预览再执行；同人优先模式下，目标人没有可用点才用来源池兜底。账单会写坐标 + 省 / 市 / 区县（区县存 <code>location</code> 列）；通讯/健康会写坐标与省/市/区县。</div>
+        <div class="hint" id="fpBackfillHint" style="margin-top:6px">先预览再执行；同人优先模式下，目标人没有可用点才用来源池兜底。账单会写坐标 + 省 / 市 / 区县（区县存 <code>location</code> 列）；通讯会写坐标与省/市/区县；健康会写 <code>ph_samples</code> 的坐标/省市区县及 <code>ph_workouts</code> 的起终点位置。<br>新足迹数据到达后也会<b>延迟自动回填</b>（健康 / 通讯 / 账单，只补空缺），开关与延迟时间在上方「⚙️ 自动计算设置 → ③ 新足迹数据 → 自动回填健康 / 通讯 / 账单」中设置。</div>
         </div>
         <div style="margin-top:14px">
           <button id="fpBackfillJobsToggle" class="btn-accent" onclick="fpToggleBackfillJobs()"
@@ -3127,7 +3607,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
       </div>
 
       <!-- ③ 常去地点 -->
-      <div class="fp-mcard">
+      <div class="fp-mcard" data-fp-mtab="analysis">
         <div class="fp-mcard-title">📍 常去地点（家 / 公司）</div>
         <div class="fp-mgrid">
           <label class="fp-mfield"><span>user（留空=全部）</span>
@@ -3161,7 +3641,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
       </div>
 
       <!-- ④ 地铁补全 -->
-      <div class="fp-mcard">
+      <div class="fp-mcard" data-fp-mtab="subway">
         <div class="fp-mcard-title">🧩 地铁补全</div>
         <div class="fp-mgrid">
           <label class="fp-mfield"><span>user（留空=全部）</span>
@@ -3180,7 +3660,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
       </div>
 
       <!-- ⑤ 地铁线路数据（Overpass 下载） -->
-      <div class="fp-mcard">
+      <div class="fp-mcard" data-fp-mtab="subway">
         <div class="fp-mcard-title">🛰️ 地铁线路数据（Overpass 下载）</div>
         <div class="row" style="flex-wrap:wrap">
           <select id="fpCitySelect" style="width:150px" onchange="fpCityChanged()">
@@ -3233,22 +3713,11 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
           选城市或手填 bbox → 生成 Overpass Turbo 链接 → 运行后「导出 → GeoJSON」→ 放到下面提示的位置。
         </div>
       </div>
-
-      <!-- ⑥ POST 用法说明 -->
-      <details class="fp-mcard fp-mdetails">
-        <summary>📮 POST 提交点数据（curl 示例）</summary>
-        <div class="hint" style="margin-top:8px;word-break:break-all;line-height:1.9">
-          需先在配置里勾选「允许 POST」，未配置的 user 一律 <code>403</code>：<br>
-          <code>curl -X POST "http://HA:8123/api/ha_data_store/footprint/points?key=KEY" \<br>
-          &nbsp;&nbsp;-H "Content-Type: application/json" \<br>
-          &nbsp;&nbsp;-d '{"user":"爸爸","ts":1795968002,"lon":109.000373,"lat":34.306824,"alt":432.3,"acc":5.1}'</code><br>
-          批量：<code>-d '{"points":[{...},{...}]}'</code>（≤1000 点/次）；可选字段
-          <code>speed</code>（km/h）、<code>transport</code>（walk/car/subway…），
-          提交后不会被重算覆盖。<br>
-          返回：<code>{"success":true,"inserted":1,"duplicates":0,"dates":["2026-11-30"]}</code>
-        </div>
-      </details>
-    </details>
+      <div class="bridge-form-footer" style="margin-top:12px">
+        <button class="btn-accent" type="button" onclick="hdsCloseModalFor('fpMaintSection')">关闭</button>
+      </div>
+      </div>
+    </div>
   </div>
   <!-- /子面板: 一生足迹 -->
 
@@ -3840,9 +4309,9 @@ sensor.xxx"></textarea>
           <option value="fp_city_stats">🏙 城市到访明细（按日/月/年 · 时长/次数）</option>
         </optgroup>
         <optgroup label="🔗 通讯、足迹、账单综合查询">
-          <option value="mix_overview">📊 概览（单日全量：里程/时长/城市/通讯/账单/流量/小时/交通）</option>
-          <option value="mix_drill">📈 下钻（年/月/日/时 · 各类合计 + 地点）</option>
-          <option value="mix_periods">🗓 有数据日期（年/月/日 · 有无足迹/通讯/账单 + 合计）</option>
+          <option value="mix_overview">📊 概览（全部/单日全量：里程/时长/城市/通讯/账单/流量/小时/交通）</option>
+          <option value="mix_drill">📈 下钻（全部/年/月/日/时 · 各类合计 + 地点）</option>
+          <option value="mix_periods">🗓 有数据日期（年/月/日 · 有无足迹/通讯/账单 + 合计 · 支持自定义时间段）</option>
           <option value="mix_city">🏙 城市汇总（省/市/县 · 三类数据 · 可筛选指定城市）</option>
         </optgroup>
         <optgroup label="👣 一生足迹 · 分析">
@@ -4012,7 +4481,7 @@ sensor.xxx"></textarea>
         <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" value="humidity" onchange="generateApiUrl()"> 湿度</label>
         <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" value="pm25" onchange="generateApiUrl()"> PM2.5</label>
         <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" value="co2" onchange="generateApiUrl()"> CO₂</label>
-        <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" value="power" onchange="generateApiUrl()"> 功率</label>
+        <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" value="power" onchange="generateApiUrl()"> 功率 / 用电量</label>
         <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" value="sensor" onchange="generateApiUrl()"> 传感器</label>
       </div>
     </div>
@@ -4964,47 +5433,55 @@ sensor.xxx"></textarea>
     </div>
     <div id="apiMixRow" class="full" style="display:none">
       <div class="sep-title">🔗 通讯、足迹、账单综合查询（mix_*）</div>
-      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end">
-        <div style="flex:0 0 110px">
-          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">user（留空=全部）</div>
-          <input id="apiMixUser" type="text" placeholder="pobaby" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" oninput="generateApiUrl()">
+      <div class="mix-param-grid">
+        <div class="mix-field">
+          <div class="mix-label">user（留空=全部人员）</div>
+          <input id="apiMixUser" type="text" placeholder="如 pobaby" oninput="generateApiUrl()">
         </div>
-        <div style="flex:0 0 120px" data-mix="overview">
-          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">date（概览）</div>
-          <input id="apiMixDate" type="date" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" onchange="generateApiUrl()">
-        </div>
-        <div style="flex:0 0 110px" data-mix="overview,drill,periods">
-          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">level</div>
-          <select id="apiMixLevel" onchange="generateApiUrl()" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px">
-            <option value="day">day</option>
-            <option value="year">year</option>
-            <option value="month">month</option>
-            <option value="hour">hour（仅 drill）</option>
+        <div class="mix-field" data-mix="overview,drill,periods">
+          <div class="mix-label">粒度 level</div>
+          <select id="apiMixLevel" onchange="onApiMixLevelChange()">
+            <option value="all">all（全部数据）</option>
+            <option value="year">year（年）</option>
+            <option value="month">month（月）</option>
+            <option value="day">day（日）</option>
+            <option value="hour">hour（时，仅 drill）</option>
           </select>
         </div>
-        <div style="flex:0 0 90px" data-mix="overview,drill">
-          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">year</div>
-          <input id="apiMixYear" type="number" min="2000" max="2099" placeholder="2026" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" oninput="generateApiUrl()">
+        <div class="mix-field" data-mix="overview">
+          <div class="mix-label">date（概览 · day）</div>
+          <input id="apiMixDate" type="date" onchange="generateApiUrl()">
         </div>
-        <div style="flex:0 0 120px" data-mix="overview,drill">
-          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">month</div>
-          <input id="apiMixMonth" type="month" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" onchange="generateApiUrl()">
+        <div class="mix-field" data-mix="overview,drill">
+          <div class="mix-label">year（年）</div>
+          <input id="apiMixYear" type="number" min="2000" max="2099" placeholder="2026" oninput="generateApiUrl()">
         </div>
-        <div style="flex:0 0 130px" data-mix="drill">
-          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">date（drill）</div>
-          <input id="apiMixDrillDate" type="date" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" onchange="generateApiUrl()">
+        <div class="mix-field" data-mix="overview,drill">
+          <div class="mix-label">month（月 · YYYY-MM）</div>
+          <input id="apiMixMonth" type="month" onchange="generateApiUrl()">
         </div>
-        <div style="flex:0 0 72px" data-mix="drill">
-          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">hour</div>
-          <input id="apiMixHour" type="text" placeholder="08" maxlength="2" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" oninput="generateApiUrl()">
+        <div class="mix-field" data-mix="drill">
+          <div class="mix-label">date（日 · YYYY-MM-DD）</div>
+          <input id="apiMixDrillDate" type="date" onchange="generateApiUrl()">
         </div>
-        <div style="flex:0 0 130px" data-mix="periods">
-          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">start</div>
-          <input id="apiMixStart" type="date" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" onchange="generateApiUrl()">
+        <div class="mix-field" data-mix="drill">
+          <div class="mix-label">hour（时 · YYYY-MM-DD HH）</div>
+          <input id="apiMixHour" type="text" placeholder="如 2026-12-28 08" oninput="generateApiUrl()">
         </div>
-        <div style="flex:0 0 130px" data-mix="periods">
-          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">end</div>
-          <input id="apiMixEnd" type="date" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" onchange="generateApiUrl()">
+        <div class="mix-field" data-mix="periods">
+          <div class="mix-label">时间范围</div>
+          <select id="apiMixPeriodsRange" onchange="onApiMixLevelChange()">
+            <option value="all">全部时间</option>
+            <option value="custom">自定义时间段</option>
+          </select>
+        </div>
+        <div class="mix-field" data-mix="periods">
+          <div class="mix-label">开始日期 start（自定义时间段）</div>
+          <input id="apiMixStart" type="date" onchange="generateApiUrl()">
+        </div>
+        <div class="mix-field" data-mix="periods">
+          <div class="mix-label">结束日期 end（自定义时间段）</div>
+          <input id="apiMixEnd" type="date" onchange="generateApiUrl()">
         </div>
         <!-- 城市汇总：独立子块，level → 下级展开层 联动 -->
         <div class="mix-city-box" data-mix="city">
@@ -6237,8 +6714,10 @@ sensor.xxx"></textarea>
     </div>
   </div>
 </div>
+<script src="/api/ha_data_store/db_viewer_static/js/db_viewer_icons.js?v=__HDS_ASSET_VER__"></script>
 <script src="/api/ha_data_store/db_viewer_static/js/db_viewer.js?v=__HDS_ASSET_VER__"></script>
 <script src="/api/ha_data_store/db_viewer_static/js/db_viewer_db.js?v=__HDS_ASSET_VER__"></script>
+<script src="/api/ha_data_store/db_viewer_static/js/db_viewer_calc.js?v=__HDS_ASSET_VER__"></script>
 <script src="/api/ha_data_store/db_viewer_static/js/db_viewer_monitor.js?v=__HDS_ASSET_VER__"></script>
 <script src="/api/ha_data_store/db_viewer_static/js/db_viewer_config.js?v=__HDS_ASSET_VER__"></script>
 <script src="/api/ha_data_store/db_viewer_static/js/db_viewer_devices.js?v=__HDS_ASSET_VER__"></script>

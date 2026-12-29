@@ -14,7 +14,6 @@ from __future__ import annotations
 import logging
 
 from homeassistant.components.number import NumberEntity, NumberMode
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -111,11 +110,6 @@ async def async_setup_entry(hass, entry, async_add_entities: AddEntitiesCallback
         _LOGGER.error("[bridge] number: %s", e)
         be = []
     if be:
-        reg = er.async_get(hass)
-        for eid, ent in be:
-            reg.async_get_or_create(domain="number", platform=DOMAIN,
-                                    unique_id=ent.unique_id,
-                                    suggested_object_id=eid.split(".", 1)[1])
         rb = hass.data.setdefault(DOMAIN, {}).setdefault("bridge_entity_instances", {})
         for eid, ent in be:
             rb[eid] = ent

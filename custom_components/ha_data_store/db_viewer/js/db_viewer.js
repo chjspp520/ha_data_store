@@ -213,6 +213,88 @@ const HdsBoot = {
 window.HdsBoot = HdsBoot;
 
 // ==============================
+//  总开关状态提示条（读取权限接口的 switches，关闭时在页面顶部提示并可跳转）
+// ==============================
+const HdsSwitchBar = (function () {
+  let _cache = null;
+  let _ts = 0;
+  let _loading = null;
+  function _esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  async function load(force) {
+    if (!force && _cache && Date.now() - _ts < 8000) return _cache;
+    if (_loading) return _loading;
+    _loading = (async function () {
+      try {
+        const r = await fetch('/api/ha_data_store/admin/permissions?noCache=1');
+        const j = await r.json();
+        if (j && j.success && Array.isArray(j.switches)) {
+          const m = {};
+          j.switches.forEach(function (s) { if (s && s.key) m[s.key] = s; });
+          _cache = m;
+          _ts = Date.now();
+          return m;
+        }
+      } catch (e) { /* 无管理会话等情况下静默隐藏提示条 */ }
+      return _cache;
+    })();
+    try { return await _loading; } finally { _loading = null; }
+  }
+  function goPermissions() {
+    try {
+      if (typeof switchTab === 'function') switchTab('api');
+      if (typeof switchApiSubTab === 'function') switchApiSubTab('keys');
+      setTimeout(function () {
+        const el = document.getElementById('permSwitches');
+        if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }, 120);
+    } catch (e) {}
+  }
+  async function refresh(tab, sub) {
+    const box = document.getElementById('hdsGlobalSwitchBanner');
+    if (!box) return;
+    let keys = [];
+    if (tab === 'manage') keys = ['api_enabled', 'db_edit_enabled'];
+    else if (tab === 'monitor' || tab === 'api') keys = ['api_enabled'];
+    else if (tab === 'backup') keys = ['api_enabled', 'db_edit_enabled'];
+    if (tab === 'manage' && sub === 'push') keys = ['api_enabled', 'db_edit_enabled', 'push_control_enabled'];
+    if (!keys.length) { box.style.display = 'none'; box.innerHTML = ''; return; }
+    const map = await load(false);
+    if (!map) { box.style.display = 'none'; return; }
+    const off = keys.filter(function (k) { return map[k] && map[k].state === false; });
+    if (!off.length) { box.style.display = 'none'; box.innerHTML = ''; return; }
+    box.style.display = '';
+    box.innerHTML = '⚠ 以下总开关未开启：<b>'
+      + off.map(function (k) { return _esc(map[k].name || k); }).join('、')
+      + '</b><span class="hds-switch-banner-note">关闭时相关读写接口会返回 403 / 被拒绝</span>'
+      + '<button type="button" class="btn-accent hds-switch-banner-btn" onclick="HdsSwitchBar.goPermissions()">去开启</button>';
+  }
+  return {
+    load: load,
+    refresh: refresh,
+    goPermissions: goPermissions,
+    clear: function () { _cache = null; _ts = 0; },
+  };
+})();
+// 首屏默认 tab 是系统监控；等其它脚本就绪后再刷新一次总开关提示条
+(function () {
+  const run = function () {
+    setTimeout(function () {
+      try {
+        const active = document.querySelector('.tab-btn.active');
+        const m = active && /switchTab\('([^']+)'\)/.exec(active.getAttribute('onclick') || '');
+        HdsSwitchBar.refresh(m ? m[1] : 'monitor', window.__HDS_CURRENT_SUBTAB__ || '');
+      } catch (e) {}
+    }, 400);
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run);
+  else run();
+})();
+
+// ==============================
 //  Tab 切换
 // ==============================
 function switchTab(name) {
@@ -232,6 +314,9 @@ function switchTab(name) {
   if (name === 'backup') bkLoad();
   // 打开 API 工具时刷新「实体→网络」分组（新增/删除目标后无需重载页面）
   if (name === 'api' && typeof pushLoadIntoApi === 'function') pushLoadIntoApi();
+  if (window.HdsSwitchBar) {
+    try { HdsSwitchBar.refresh(name, window.__HDS_CURRENT_SUBTAB__ || ''); } catch (e) {}
+  }
 }
 
 // ==============================
@@ -406,6 +491,7 @@ const HdsModal = (() => {
     const onKey = function (e) {
       if (e.key !== 'Escape') return;
       if (document.querySelector('.hds-dlg-mask')) return;  // 让 HdsDialog 自己处理 Esc
+      if (document.querySelector('.hds-ipick-mask')) return;  // 图标选择器优先处理 Esc
       e.preventDefault();
       e.stopPropagation();
       close();
@@ -1413,12 +1499,14 @@ function renderEgParams(qt) {
       el.oninput = generateApiUrl;
     }
     el.setAttribute('data-name', sp.name);
+    if (sp.name === 'icon') el.setAttribute('data-icon-picker', '1');
     el.style.cssText = 'width:100%;padding:6px;font-size:12px;background:#0d1117;'
       + 'color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box;font-family:inherit';
     wrap.appendChild(label);
     wrap.appendChild(el);
     box.appendChild(wrap);
   });
+  if (window.HdsIconPicker) window.HdsIconPicker.enhance(box);
   generateApiUrl();
 }
 

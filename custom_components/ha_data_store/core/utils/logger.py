@@ -36,6 +36,17 @@ from datetime import datetime, timedelta
 
 _LOGGER = logging.getLogger(__name__)
 
+# 日志查看页按行倒序渲染：任何一条记录（含异常堆栈、用户数据里的换行）都必须压成单行，
+# 否则一条记录会被拆散倒置、甚至可被伪造为多条日志。这里在落盘前统一净化。
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def sanitize_log_line(text: str) -> str:
+    """把日志文本压成单行：换行替换为 ' | '，剔除除制表符外的控制字符。"""
+    s = str(text if text is not None else "")
+    s = s.replace("\r\n", " | ").replace("\n", " | ").replace("\r", " | ")
+    return _CTRL_CHARS_RE.sub("", s)
+
 
 # =========================================================================== #
 #  按天切文件的 handler（只在 QueueListener 的后台线程里被调用）                    #
@@ -101,7 +112,7 @@ class _DailyFileHandler(logging.Handler):
     # ---- 对外 ---- #
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            line = self.format(record) + "\n"
+            line = sanitize_log_line(self.format(record)) + "\n"
             with self._lock:
                 self._open_today()
                 if self._stream is not None:

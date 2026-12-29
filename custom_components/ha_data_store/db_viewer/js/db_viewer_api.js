@@ -2380,10 +2380,49 @@ function toggleMixRebuildDays() {
   if (d) d.style.display = (mode && mode.value === 'days') ? '' : 'none';
 }
 
+async function loadCommAutoSetting() {
+  const chk = document.getElementById('commAutoDaily');
+  const hint = document.getElementById('commAutoHint');
+  if (!chk) return;
+  try {
+    const resp = await fetch(BASE_PATH + '/api/ha_data_store/comm/settings');
+    const j = await resp.json();
+    if (!j || !j.success) { if (hint) hint.textContent = '读取失败：' + ((j && j.error) || resp.status); return; }
+    chk.checked = !!j.auto_daily_refresh;
+    if (hint) hint.textContent = j.auto_daily_refresh
+      ? '当前：开启（通讯写入后自动刷新日表）'
+      : '当前：关闭（新数据仅写源表，需手动回填）';
+  } catch (e) {
+    if (hint) hint.textContent = '读取失败：' + e;
+  }
+}
+
+async function saveCommAutoSetting() {
+  const chk = document.getElementById('commAutoDaily');
+  const hint = document.getElementById('commAutoHint');
+  const enabled = !!(chk && chk.checked);
+  try {
+    const resp = await fetch(BASE_PATH + '/api/ha_data_store/comm/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto_daily_refresh: enabled }),
+    });
+    const j = await resp.json();
+    if (j && j.success) {
+      if (hint) hint.textContent = j.message || (enabled ? '已开启自动刷新' : '已关闭自动刷新');
+      if (typeof showToast === 'function') showToast(j.message || '已保存', true);
+    } else if (hint) {
+      hint.textContent = '保存失败：' + ((j && j.error) || resp.status);
+    }
+  } catch (e) {
+    if (hint) hint.textContent = '保存失败：' + e;
+  }
+}
+
 async function mixRebuildDaily() {
   const v = (id) => { const e = document.getElementById(id); return e ? String(e.value || '').trim() : ''; };
   const out = document.getElementById('mixRebuildResult');
-  const body = { source: v('mixRebuildSource') || 'comm' };
+  const srcEl = document.getElementById('mixRebuildSource');
+  const body = { source: srcEl ? (srcEl.value || 'comm') : 'comm' };
   const mode = v('mixRebuildMode');
   if (mode === 'range') { body.start = v('mixRebuildStart'); body.end = v('mixRebuildEnd'); }
   if (mode === 'days') { body.days = v('mixRebuildDays'); }
@@ -2602,19 +2641,36 @@ function _apiUrl_mix(qt) {
   if (which === 'overview') {
     const ovLevel = mVal('apiMixLevel') || 'day';
     mpush('level', ovLevel);
-    mpush('date', mVal('apiMixDate'));
-    if (ovLevel === 'year') mpush('year', mVal('apiMixYear'));
-    if (ovLevel === 'month') mpush('month', mVal('apiMixMonth'));
+    if (ovLevel === 'day') mpush('date', mVal('apiMixDate'));
+    else if (ovLevel === 'year') mpush('year', mVal('apiMixYear'));
+    else if (ovLevel === 'month') mpush('month', mVal('apiMixMonth'));
   } else if (which === 'drill') {
-    mpush('level', mVal('apiMixLevel') || 'day');
-    mpush('year', mVal('apiMixYear'));
-    mpush('month', mVal('apiMixMonth'));
-    mpush('date', mVal('apiMixDrillDate'));
-    mpush('hour', mVal('apiMixHour'));
+    const dlLevel = mVal('apiMixLevel') || 'all';
+    mpush('level', dlLevel);
+    if (dlLevel === 'year') {
+      mpush('year', mVal('apiMixYear'));
+    } else if (dlLevel === 'month') {
+      mpush('month', mVal('apiMixMonth'));
+    } else if (dlLevel === 'day') {
+      mpush('date', mVal('apiMixDrillDate'));
+    } else if (dlLevel === 'hour') {
+      // hour 输入格式 YYYY-MM-DD HH：拆成 date + hour 两个接口参数（指定日期的指定小时）
+      const hv = mVal('apiMixHour');
+      const hm = hv.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{1,2})$/);
+      if (hm) {
+        mpush('date', hm[1]);
+        mpush('hour', hm[2].padStart(2, '0'));
+      } else if (hv) {
+        mpush('hour', hv);
+      }
+    }
   } else if (which === 'periods') {
-    mpush('level', mVal('apiMixLevel') || 'day');
-    mpush('start', mVal('apiMixStart'));
-    mpush('end', mVal('apiMixEnd'));
+    mpush('level', mVal('apiMixLevel') || 'year');
+    const periodRange = mVal('apiMixPeriodsRange') || 'all';
+    if (periodRange === 'custom') {
+      mpush('start', mVal('apiMixStart'));
+      mpush('end', mVal('apiMixEnd'));
+    }
   } else if (which === 'city') {
     mpush('level', mVal('apiMixCityLevel') || 'city');
     mpush('sub_level', mVal('apiMixCitySubLevel'));
@@ -2870,16 +2926,74 @@ function _apiUrl_bill(qt) {
   return;
 }
 
+function _apiMixSyncLevelOptions(which) {
+  const sel = document.getElementById('apiMixLevel');
+  if (!sel) return;
+  const allowed = which === 'drill' ? ['all', 'year', 'month', 'day', 'hour']
+    : (which === 'overview' ? ['all', 'day', 'month', 'year'] : ['year', 'month', 'day']);
+  Array.prototype.forEach.call(sel.options, function (opt) {
+    const ok = allowed.indexOf(opt.value) >= 0;
+    opt.hidden = !ok;
+    opt.disabled = !ok;
+  });
+  if (allowed.indexOf(sel.value) < 0) {
+    sel.value = which === 'periods' ? 'year' : (which === 'drill' ? 'all' : 'day');
+  }
+}
+
+function _apiMixSyncFieldVisibility(which) {
+  const lv = ((document.getElementById('apiMixLevel') || {}).value) || 'day';
+  const vis = {
+    apiMixDate: false, apiMixYear: false, apiMixMonth: false,
+    apiMixDrillDate: false, apiMixHour: false,
+    apiMixStart: false, apiMixEnd: false
+  };
+  if (which === 'drill') {
+    // 每一级只显示自己的选择框：all 无 / year 年 / month 月（YYYY-MM 已含年）/ day 日 / hour 时
+    vis.apiMixYear = lv === 'year';
+    vis.apiMixMonth = lv === 'month';
+    vis.apiMixDrillDate = lv === 'day';
+    vis.apiMixHour = lv === 'hour';
+  } else if (which === 'overview') {
+    vis.apiMixDate = lv === 'day';
+    vis.apiMixYear = lv === 'year';
+    vis.apiMixMonth = lv === 'month';
+  } else if (which === 'periods') {
+    const rm = ((document.getElementById('apiMixPeriodsRange') || {}).value) || 'all';
+    vis.apiMixStart = rm === 'custom';
+    vis.apiMixEnd = rm === 'custom';
+  }
+  Object.keys(vis).forEach(function (id) {
+    const inp = document.getElementById(id);
+    if (!inp) return;
+    const wrap = inp.closest('[data-mix]') || inp.parentElement;
+    if (wrap) wrap.style.display = vis[id] ? '' : 'none';
+  });
+}
+
+function onApiMixLevelChange() {
+  const qt = (document.getElementById('apiQueryType') || {}).value || '';
+  const which = qt.indexOf('mix_') === 0 ? qt.slice(4) : '';
+  if (which === 'overview' || which === 'drill' || which === 'periods') {
+    _apiMixSyncFieldVisibility(which);
+  }
+  generateApiUrl();
+}
+
 function _apiType_mix(qt) {
 const _elMixRow = document.getElementById('apiMixRow');
   apiHideAllParamRows();
   if (_elMixRow) {
     _elMixRow.style.display = '';
-    const which = qt.slice(4); // overview / drill / periods
+    const which = qt.slice(4); // overview / drill / periods / city
     _elMixRow.querySelectorAll('[data-mix]').forEach(function (node) {
       const scopes = String(node.getAttribute('data-mix') || '').split(',');
       node.style.display = (scopes.indexOf(which) >= 0 || scopes.indexOf('all') >= 0) ? '' : 'none';
     });
+    if (which === 'overview' || which === 'drill' || which === 'periods') {
+      _apiMixSyncLevelOptions(which);
+      _apiMixSyncFieldVisibility(which);
+    }
   }
   generateApiUrl();
   return;

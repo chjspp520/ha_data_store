@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, Event, callback
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.event import async_track_time_interval, async_track_time_change
@@ -62,12 +63,14 @@ from .features.device.collector import (
 from .features.environment.collector import (
     _async_env_poll,
 )
+from .core.utils.entity_bridge import (
+    _extract_nested_value,
+    _set_bridge_entity_sync,
+)
 from .features.attribute.collector import (
     _async_attr_event,
     _async_attr_poll,
     _ensure_all_comm_tables,
-    _extract_nested_value,
-    _set_bridge_entity_sync,
 )
 
 from .const import (
@@ -141,6 +144,27 @@ from .core.utils.db_index import ensure_time_index, ensure_open_rows_index, ensu
 from .core.utils.db_util import open_db, retry_on_locked
 
 _LOGGER = logging.getLogger(__name__)
+
+# 卸载/HA 停止时需要撤销的定时器与事件监听句柄（存于 hass.data[DOMAIN]）
+_HDS_TIMER_CANCEL_KEYS = (
+    "cancel_bus_listener", "cancel_auto_trigger_listener",
+    "cancel_script_started_listener", "cancel_vacuum_listener",
+    "cancel_media_queue_listener", "cancel_env_poll", "cancel_attr_poll",
+    "cancel_device_kwh", "cancel_file_src", "cancel_api_src",
+    "cancel_helper_net_poll", "cancel_midnight_split",
+    "cancel_correction_scan", "cancel_daily_summary", "cancel_backup_tick",
+)
+
+
+def _hds_is_stopping(hass: HomeAssistant) -> bool:
+    """集成正在卸载/HA 正在停止：此时不再发起新的 executor/网络任务，避免
+    \"Executor shutdown has been called\" 等关机噪音错误。"""
+    try:
+        if getattr(hass, "is_stopping", False):
+            return True
+        return bool(hass.data.get(DOMAIN, {}).get("_hds_stopping", False))
+    except Exception:  # noqa: BLE001
+        return False
 
 PLATFORMS: list[str] = [
     "switch", "sensor", "button",
@@ -339,6 +363,7 @@ def _migrate_push_targets_drop_unique(conn: sqlite3.Connection) -> None:
 def _init_database(db_path: str) -> None:
     conn = open_db(db_path, timeout=30)
     local_logger = get_logger()
+    _t0 = time.time()
     try:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
@@ -361,6 +386,9 @@ def _init_database(db_path: str) -> None:
                 room             TEXT NOT NULL DEFAULT '',
                 attr_type        TEXT NOT NULL DEFAULT '',
                 collect_mode     TEXT NOT NULL DEFAULT '{COLLECT_MODE_POLL}',
+                collect_time     TEXT NOT NULL DEFAULT '',
+                collect_weekdays TEXT NOT NULL DEFAULT '',
+                collect_on_start INTEGER NOT NULL DEFAULT 0,
                 field_mapping    TEXT NOT NULL DEFAULT '',
                 field_types      TEXT NOT NULL DEFAULT '',
                 array_path       TEXT NOT NULL DEFAULT '',
@@ -412,7 +440,11 @@ def _init_database(db_path: str) -> None:
                 -- on/off 分两列（与 on_power/off_power、on_time/off_time 同风格），
                 -- 一条记录能同时看到「开机时是什么值」和「关机时是什么值」。
                 on_entity_state  TEXT NOT NULL DEFAULT '',
-                off_entity_state TEXT NOT NULL DEFAULT ''
+                off_entity_state TEXT NOT NULL DEFAULT '',
+                -- 设备类型（大 / 小）：code 对应 device_types 表；空串 = 未分类
+                device_type      TEXT NOT NULL DEFAULT '',
+                device_subtype   TEXT NOT NULL DEFAULT '',
+                device_icon      TEXT NOT NULL DEFAULT ''
             );
             """
         )
@@ -466,6 +498,12 @@ def _init_database(db_path: str) -> None:
                 conn.execute(
                     f"ALTER TABLE {TABLE_DEVICE_HISTORY} "
                     f"ADD COLUMN {_es_col} TEXT NOT NULL DEFAULT ''"
+                )
+        for _dt_col in ("device_type", "device_subtype", "device_icon"):
+            if _dt_col not in existing_cols:
+                conn.execute(
+                    f"ALTER TABLE {TABLE_DEVICE_HISTORY} "
+                    f"ADD COLUMN {_dt_col} TEXT NOT NULL DEFAULT ''"
                 )
         if "entity_state" in existing_cols:
             # 早期版本用过单列 entity_state（关机时覆盖开机值）→ 拆成双列后废弃
@@ -629,6 +667,8 @@ def _init_database(db_path: str) -> None:
                 state_field    TEXT NOT NULL DEFAULT '',
                 entity_prefix  TEXT NOT NULL DEFAULT 'sensor.file_',
                 poll_interval  INTEGER NOT NULL DEFAULT 10,
+                icon           TEXT NOT NULL DEFAULT '',
+                unit           TEXT NOT NULL DEFAULT '',
                 enabled        INTEGER NOT NULL DEFAULT 1,
                 last_mtime     REAL NOT NULL DEFAULT 0,
                 device_id      TEXT NOT NULL DEFAULT '',
@@ -652,6 +692,11 @@ def _init_database(db_path: str) -> None:
                 timeout        INTEGER NOT NULL DEFAULT 15,
                 max_retries    INTEGER NOT NULL DEFAULT 5,
                 headers_json   TEXT NOT NULL DEFAULT '',
+                params_json    TEXT NOT NULL DEFAULT '',
+                body_json      TEXT NOT NULL DEFAULT '',
+                body_type      TEXT NOT NULL DEFAULT 'json',
+                icon           TEXT NOT NULL DEFAULT '',
+                unit           TEXT NOT NULL DEFAULT '',
                 enabled        INTEGER NOT NULL DEFAULT 1,
                 fail_count     INTEGER NOT NULL DEFAULT 0,
                 device_id      TEXT NOT NULL DEFAULT '',
@@ -1026,9 +1071,19 @@ def _init_database(db_path: str) -> None:
         # 23) 设备类 UI 表单扩展列（兼容旧批量配置）
         from .features.device.device_ui_config import ensure_device_ui_cols
         ensure_device_ui_cols(conn)
+        # 23.1) 设备类型字典（大/小类型）建表 + 内置种子 + 中文值迁移
+        from .features.device.device_types import (
+            ensure_device_type_columns,
+            ensure_device_types,
+            migrate_legacy_codes_to_names,
+        )
+        ensure_device_types(conn)
+        ensure_device_type_columns(conn)
+        migrate_legacy_codes_to_names(conn)
         conn.commit()
         if local_logger:
-            local_logger.info("[db] 数据库初始化完成 path=%s", db_path)
+            local_logger.info("[db] 数据库初始化完成 path=%s cost=%.2fs",
+                              db_path, time.time() - _t0)
             # 启动快照：把当前生效的两份信任目录写进本地日志，开机即可核对
             try:
                 from .core.api_base import get_custom_fs_roots, get_notification_asset_dirs
@@ -1098,6 +1153,9 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
                 "room TEXT NOT NULL DEFAULT ''",
                 "attr_type TEXT NOT NULL DEFAULT ''",
                 f"collect_mode TEXT NOT NULL DEFAULT '{COLLECT_MODE_POLL}'",
+                "collect_time TEXT NOT NULL DEFAULT ''",
+                "collect_weekdays TEXT NOT NULL DEFAULT ''",
+                "collect_on_start INTEGER NOT NULL DEFAULT 0",
                 "field_mapping TEXT NOT NULL DEFAULT ''",
                 "field_types TEXT NOT NULL DEFAULT ''",
                 "array_path TEXT NOT NULL DEFAULT ''",
@@ -1122,6 +1180,7 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
                 if c in ["entity_id", "enabled", "category", "metric_type", "collect_interval",
                           "round_minute", "power_entity", "power_rating", "friendly_name",
                           "device_name", "room", "attr_type", "collect_mode",
+                          "collect_time", "collect_weekdays", "collect_on_start",
                           "field_mapping", "field_types", "array_path",
                           "key_field", "compare_limit", "decimal_places",
                           "autofill", "created_at", "updated_at"]:
@@ -1206,6 +1265,10 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
             ("decimal_places", "INTEGER NOT NULL DEFAULT -2"),
             # 实体级「自动回填」开关：1=采集时自动补归属地/运营商/姓名/坐标，0=不补
             ("autofill", "INTEGER NOT NULL DEFAULT 1"),
+            # 每日指定时间采集（collect_mode=daily）
+            ("collect_time", "TEXT NOT NULL DEFAULT ''"),
+            ("collect_weekdays", "TEXT NOT NULL DEFAULT ''"),
+            ("collect_on_start", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if _col not in ec_columns:
                 conn.execute(
@@ -1271,12 +1334,26 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
         for tbl in (TABLE_FILE_SOURCE_CONFIGS, TABLE_API_SOURCE_CONFIGS):
             try:
                 tbl_columns = [row[1] for row in conn.execute(f"PRAGMA table_info({tbl})")]
-                for col, dtype in ("device_id", "TEXT NOT NULL DEFAULT ''"), ("name", "TEXT NOT NULL DEFAULT ''"):
+                for col, dtype in ("device_id", "TEXT NOT NULL DEFAULT ''"), ("name", "TEXT NOT NULL DEFAULT ''"), ("icon", "TEXT NOT NULL DEFAULT ''"), ("unit", "TEXT NOT NULL DEFAULT ''"):
                     if col not in tbl_columns:
                         conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {dtype}")
                 conn.commit()
             except Exception as exc:
                 _LOGGER.debug("__init__.py:1233 忽略异常: %s", exc)
+
+        # api_source 表：补充请求参数 / 请求体 / 请求体格式列
+        try:
+            as_columns = [row[1] for row in conn.execute(f"PRAGMA table_info({TABLE_API_SOURCE_CONFIGS})")]
+            for col, dtype in (
+                ("params_json", "TEXT NOT NULL DEFAULT ''"),
+                ("body_json", "TEXT NOT NULL DEFAULT ''"),
+                ("body_type", "TEXT NOT NULL DEFAULT 'json'"),
+            ):
+                if col not in as_columns:
+                    conn.execute(f"ALTER TABLE {TABLE_API_SOURCE_CONFIGS} ADD COLUMN {col} {dtype}")
+            conn.commit()
+        except Exception as exc:
+            _LOGGER.debug("__init__.py: api_source 补充请求参数列失败: %s", exc)
 
         # 迁移旧 environment_history 表数据到新的分指标表
         _migrate_env_table(conn)
@@ -1719,6 +1796,8 @@ def _migrate_env_table(conn: sqlite3.Connection) -> None:
 
 # =========================================================================== #
 async def _async_state_changed(hass: HomeAssistant, db_path: str, event: Event) -> None:
+    if _hds_is_stopping(hass):
+        return
     entity_id = event.data.get("entity_id")
     old_state = event.data.get("old_state")
     new_state = event.data.get("new_state")
@@ -1830,6 +1909,9 @@ async def _async_state_changed(hass: HomeAssistant, db_path: str, event: Event) 
     off_src_entity = _src("off_state_source_entity")
     off_delay_sec = _delay("off_state_delay_sec")
     room = info.get("room", "")
+    device_type = str(info.get("device_type", "") or "")
+    device_subtype = str(info.get("device_subtype", "") or "")
+    device_icon = str(info.get("device_icon", "") or "")
     tz = _get_timezone(hass)
     # ★ 时间权威源统一为实体 last_changed（与前端 user_actions.ts 同源）：
     #   避免事件处理延迟（_get_entity_info executor 查询等）导致 on/off 时间比
@@ -1920,6 +2002,7 @@ async def _async_state_changed(hass: HomeAssistant, db_path: str, event: Event) 
                 _insert_device_change_record, db_path, entity_id, name,
                 now_str, _pw, room, _sa,
                 (str(new_state_val) if record_entity_state else ""),
+                device_type, device_subtype, device_icon,
             )
             # 来源实体延迟回填：on/off 两列各用自己的来源，属性快照用 attr 组
             if _chg_id:
@@ -2028,6 +2111,7 @@ async def _async_state_changed(hass: HomeAssistant, db_path: str, event: Event) 
                 _insert_device_on_record, db_path, entity_id, name, now_str, on_power, room,
                 pending_json_path, init_state_attr, ha_context_id,
                 (str(new_state_val) if record_entity_state else ""),
+                device_type, device_subtype, device_icon,
             )
             # 来源实体延迟回填：开机值用 on 组配置，属性快照用 attr 组配置
             if _record_id:
@@ -2135,6 +2219,9 @@ def _register_api_views(hass: HomeAssistant, db_path: str) -> None:
         DBViewerView,
         DBViewerDataView,
         DBViewerUpdateView,
+        DBViewerBatchUpdateView,
+        DBViewerCalcBackupView,
+        DBViewerCalcLogSqlView,
         DBViewerSQLView,
         LogDataView,
         EntityMonitorView,
@@ -2187,6 +2274,8 @@ def _register_api_views(hass: HomeAssistant, db_path: str) -> None:
         HelperView,
         PowerEnergyView,
         DeviceCleanView,
+        DeviceTypesView,
+        DeviceTypesBackfillView,
         HealthAddView,
         HealthTypesView,
         HealthDeleteView,
@@ -2234,6 +2323,9 @@ def _register_api_views(hass: HomeAssistant, db_path: str) -> None:
     )
     hass.http.register_view(EntityConfigView(db_path))
     hass.http.register_view(EntityConfigListView(db_path))
+    # 设备类型字典（大/小类型）与历史回填
+    hass.http.register_view(DeviceTypesView(db_path))
+    hass.http.register_view(DeviceTypesBackfillView(db_path))
     hass.http.register_view(CustomRoutesView(db_path))
     hass.http.register_view(CustomRoutesListView(db_path))
     hass.http.register_view(DynamicRouterView(db_path, hass))
@@ -2241,6 +2333,9 @@ def _register_api_views(hass: HomeAssistant, db_path: str) -> None:
     hass.http.register_view(DBViewerView(db_path))
     hass.http.register_view(DBViewerDataView(db_path))
     hass.http.register_view(DBViewerUpdateView(db_path))
+    hass.http.register_view(DBViewerBatchUpdateView(db_path))
+    hass.http.register_view(DBViewerCalcBackupView(db_path))
+    hass.http.register_view(DBViewerCalcLogSqlView(db_path))
     hass.http.register_view(DBViewerSQLView(db_path))
     # 近期使用设备：排除项配置（api_settings.recent_exclude_entities）+ 实体唯一值
     hass.http.register_view(RecentExcludeView(db_path))
@@ -2838,6 +2933,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     import json as _json
     _mq_logger = get_logger()
 
+    from .core.utils.media_queue import is_track_finished as _mq_finished
+
     async def _handle_media_queue_event(event) -> None:
         """监听 media_player 状态变化，自动推进播放队列。"""
         entity_id = event.data.get("entity_id", "")
@@ -2847,107 +2944,150 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         new_state = event.data.get("new_state")
         if not new_state or not old_state:
             return
-        # 日志：仅记录有意义的状态变化（playing→playing 不记录，减少日志量）
-        if old_state.state != new_state.state:
-            if _mq_logger:
-                _mq_logger.info("[media_queue] 事件收到 entity=%s %s→%s", entity_id, old_state.state, new_state.state)
-        # 只处理从 playing 变为 idle/paused 的情况
-        if old_state.state != "playing" or new_state.state not in ("idle", "paused"):
+        if old_state.state != "playing":
             return
-        # 查询该实体是否有活跃队列（先查队列再决定是否切歌，有活跃队列就切）
-        import sqlite3
-        # sqlite 操作放 executor 避免阻塞事件循环
-        def _query_and_update():
-            conn = open_db(db_path, timeout=30)
-            try:
-                row = conn.execute(
-                    f"SELECT * FROM {TABLE_MEDIA_QUEUE} WHERE entity_id = ? AND is_active = 1",
-                    (entity_id,),
-                ).fetchone()
-                if not row:
-                    return None  # 无活跃队列，不处理
-                tracks = _json.loads(row[2]) if isinstance(row[2], str) else []
-                cur_idx = int(row[3])
+        if new_state.state not in ("idle", "paused", "off", "on", "standby"):
+            return
+        if _mq_logger and old_state.state != new_state.state:
+            _mq_logger.info("[media_queue] 事件收到 entity=%s %s→%s", entity_id, old_state.state, new_state.state)
+        if not _mq_finished(old_state.state, old_state.attributes or {}, new_state.state):
+            if _mq_logger:
                 old_attrs = old_state.attributes or {}
-                old_pos = old_attrs.get("media_position", 0) or 0
-                old_dur = old_attrs.get("media_duration", 0) or 0
+                _mq_logger.info(
+                    "[media_queue] 非播完状态变化，忽略 entity=%s %s→%s pos=%s dur=%s",
+                    entity_id, old_state.state, new_state.state,
+                    old_attrs.get("media_position"), old_attrs.get("media_duration"),
+                )
+            return
+        # 同一实体加锁：避免短时间内多个 state_changed 并发推进导致跳歌/重复切歌
+        locks = hass.data.setdefault(DOMAIN, {}).setdefault("_media_queue_locks", {})
+        lock = locks.get(entity_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[entity_id] = lock
+        async with lock:
+            def _read_queue():
+                conn = open_db(db_path, timeout=30)
+                try:
+                    row = conn.execute(
+                        f"SELECT tracks, current_index FROM {TABLE_MEDIA_QUEUE} "
+                        f"WHERE entity_id = ? AND is_active = 1",
+                        (entity_id,),
+                    ).fetchone()
+                    if not row:
+                        return None
+                    try:
+                        tracks = _json.loads(row[0]) if isinstance(row[0], str) else []
+                    except Exception:  # noqa: BLE001
+                        tracks = []
+                    if not isinstance(tracks, list):
+                        tracks = []
+                    try:
+                        cur_idx = int(row[1])
+                    except (TypeError, ValueError):
+                        cur_idx = 0
+                    return {"tracks": tracks, "cur_idx": cur_idx}
+                finally:
+                    conn.close()
+
+            try:
+                state = await hass.async_add_executor_job(_read_queue)
+                if not state:
+                    return
+                tracks = state["tracks"]
+                cur_idx = state["cur_idx"]
                 if _mq_logger:
-                    _mq_logger.info("[media_queue] 状态变化 entity=%s %s→%s pos=%s dur=%s cur_idx=%d tracks=%d",
-                             entity_id, old_state.state, new_state.state, old_pos, old_dur, cur_idx, len(tracks))
-                next_idx = cur_idx + 1
-                if next_idx >= len(tracks):
-                    # 播完，停止队列
-                    conn.execute(
-                        f"UPDATE {TABLE_MEDIA_QUEUE} SET is_active = 0, updated_at = ? WHERE entity_id = ?",
-                        (__import__('datetime').datetime.now().strftime("%Y-%m-%d %H:%M:%S"), entity_id),
+                    _mq_logger.info(
+                        "[media_queue] 状态变化 entity=%s %s→%s cur_idx=%d tracks=%d",
+                        entity_id, old_state.state, new_state.state, cur_idx, len(tracks),
                     )
-                    conn.commit()
+                played = False
+                chosen_idx = None
+                chosen_track = None
+                # 从下一首开始扫描：跳过缺 media_content_id 或不是对象的坏数据，play_media 失败也继续尝试后面的
+                for idx in range(max(cur_idx + 1, 0), len(tracks)):
+                    tr = tracks[idx]
+                    if not isinstance(tr, dict):
+                        continue
+                    mid = str(tr.get("media_content_id") or tr.get("url") or "").strip()
+                    if not mid:
+                        if _mq_logger:
+                            _mq_logger.warning("[media_queue] 跳过无 media_content_id 的曲目 entity=%s idx=%d", entity_id, idx)
+                        continue
+                    mtype = str(tr.get("media_type") or "music")
+                    try:
+                        await hass.services.async_call(
+                            "media_player", "play_media",
+                            {"entity_id": entity_id, "media_content_id": mid,
+                             "media_content_type": mtype},
+                            blocking=True,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        if _mq_logger:
+                            _mq_logger.warning(
+                                "[media_queue] play_media 失败，尝试下一首 entity=%s idx=%d: %s",
+                                entity_id, idx, exc)
+                        continue
+                    played = True
+                    chosen_idx = idx
+                    chosen_track = tr
+                    break
+
+                def _commit():
+                    conn = open_db(db_path, timeout=30)
+                    try:
+                        now = __import__('datetime').datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        if not played:
+                            conn.execute(
+                                f"UPDATE {TABLE_MEDIA_QUEUE} SET is_active = 0, updated_at = ? WHERE entity_id = ?",
+                                (now, entity_id),
+                            )
+                            conn.execute(
+                                f"DELETE FROM {TABLE_MEDIA_NOW_PLAYING} WHERE entity_id = ?",
+                                (entity_id,),
+                            )
+                            conn.commit()
+                            return {"completed": True}
+                        conn.execute(
+                            f"UPDATE {TABLE_MEDIA_QUEUE} SET current_index = ?, updated_at = ? WHERE entity_id = ?",
+                            (chosen_idx, now, entity_id),
+                        )
+                        song_id = chosen_track.get("id")
+                        if song_id:
+                            np_row = conn.execute(
+                                f"SELECT user, playlist_id FROM {TABLE_MEDIA_NOW_PLAYING} WHERE entity_id = ?",
+                                (entity_id,),
+                            ).fetchone()
+                            np_user = (np_row[0] if np_row and np_row[0] else "")
+                            np_playlist_id = np_row[1] if np_row else None
+                            conn.execute(
+                                f"INSERT OR REPLACE INTO {TABLE_MEDIA_NOW_PLAYING} "
+                                f"(entity_id, song_id, playlist_id, user, updated_at) "
+                                f"VALUES (?, ?, ?, ?, ?)",
+                                (entity_id, song_id, np_playlist_id, np_user, now),
+                            )
+                        conn.commit()
+                        return {
+                            "next_idx": chosen_idx, "cur_idx": cur_idx,
+                            "title": chosen_track.get("title", ""), "song_id": song_id,
+                        }
+                    finally:
+                        conn.close()
+
+                result = await hass.async_add_executor_job(_commit)
+                if result.get("completed"):
                     if _mq_logger:
                         _mq_logger.info("[media_queue] 列表播放完成 entity=%s 共%d首", entity_id, len(tracks))
-                    return "completed"
-                next_track = tracks[next_idx]
-                media_id = next_track.get("media_content_id") or next_track.get("url", "")
-                if not media_id:
-                    if _mq_logger:
-                        _mq_logger.warning("[media_queue] 下一首无 media_content_id entity=%s idx=%d", entity_id, next_idx)
-                    return None
-                # 更新索引
-                now = __import__('datetime').datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                conn.execute(
-                    f"UPDATE {TABLE_MEDIA_QUEUE} SET current_index = ?, updated_at = ? WHERE entity_id = ?",
-                    (next_idx, now, entity_id),
-                )
-                conn.commit()
-                # 读取原 now_playing 记录的 user 和 playlist_id（用于切歌后保留上下文）
-                np_row = conn.execute(
-                    f"SELECT user, playlist_id FROM {TABLE_MEDIA_NOW_PLAYING} WHERE entity_id = ?",
-                    (entity_id,),
-                ).fetchone()
-                np_user = np_row[0] if np_row else ""
-                np_playlist_id = np_row[1] if np_row else None
-                return {"media_id": media_id, "media_type": next_track.get("media_type", "music"),
-                        "title": next_track.get("title", ""), "next_idx": next_idx, "cur_idx": cur_idx,
-                        "song_id": next_track.get("id"), "user": np_user, "playlist_id": np_playlist_id}
-            finally:
-                conn.close()
-        try:
-            result = await hass.async_add_executor_job(_query_and_update)
-            if not result:
-                return
-            if result == "completed":
-                return
-            # 在事件循环线程中调用 HA 服务（异步）
-            await hass.services.async_call(
-                "media_player", "play_media",
-                {"entity_id": entity_id, "media_content_id": result["media_id"],
-                 "media_content_type": result["media_type"]},
-            )
-            # 同步更新 now_playing 表（后端切歌后记录新歌曲，保留原 user 和 playlist_id）
-            if result.get("song_id"):
-                _np_song_id = result["song_id"]
-                _np_user = result.get("user", "")
-                _np_playlist_id = result.get("playlist_id")
-                def _update_now_playing():
-                    import sqlite3 as _sql3
-                    _now = __import__('datetime').datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    _conn = _sql3.connect(db_path)
-                    try:
-                        _conn.execute(
-                            f"INSERT OR REPLACE INTO {TABLE_MEDIA_NOW_PLAYING} "
-                            f"(entity_id, song_id, playlist_id, user, updated_at) "
-                            f"VALUES (?, ?, ?, ?, ?)",
-                            (entity_id, _np_song_id, _np_playlist_id, _np_user, _now),
-                        )
-                        _conn.commit()
-                    finally:
-                        _conn.close()
-                await hass.async_add_executor_job(_update_now_playing)
-            if _mq_logger:
-                _mq_logger.info("[media_queue] 自动切歌 entity=%s idx=%d->%d title=%s song_id=%s",
-                         entity_id, result["cur_idx"], result["next_idx"], result["title"], result.get("song_id"))
-        except Exception:
-            if _mq_logger:
-                _mq_logger.exception("[media_queue] 切歌处理异常 entity=%s", entity_id)
+                    return
+                if _mq_logger:
+                    _mq_logger.info(
+                        "[media_queue] 自动切歌 entity=%s idx=%d->%d title=%s song_id=%s",
+                        entity_id, result["cur_idx"], result["next_idx"],
+                        result["title"], result.get("song_id"),
+                    )
+            except Exception:
+                if _mq_logger:
+                    _mq_logger.exception("[media_queue] 切歌处理异常 entity=%s", entity_id)
 
     # 监听句柄必须留存：否则集成重载后旧监听器仍在，会重复推进播放队列（跳歌）
     hass.data[DOMAIN]["cancel_media_queue_listener"] = hass.bus.async_listen(
@@ -3165,6 +3305,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # 传感器类：每分钟轮询（错开秒数 second=5，避免与属性/kWh 任务在 :00 同帧叠加）
     async def _env_poll_callback(now=None) -> None:
+        if _hds_is_stopping(hass):
+            return
         try:
             await _async_env_poll(hass, db_path, now)
         except Exception:
@@ -3188,6 +3330,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN]["attr_enabled"] = True
 
     async def _attr_poll_callback(now=None) -> None:
+        if _hds_is_stopping(hass):
+            return
         try:
             await _async_attr_poll(hass, db_path, now)
         except Exception:
@@ -3202,6 +3346,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # now_kwh：每分钟更新一次配置了 power_entity 的设备的当前值
     async def _device_kwh_callback(now=None) -> None:
+        if _hds_is_stopping(hass):
+            return
         try:
             await _async_device_now_kwh_poll(hass, db_path, now)
         except Exception:
@@ -3216,6 +3362,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # 午夜拆分：每天 00:00 执行
     async def _midnight_split_callback(now=None) -> None:
+        if _hds_is_stopping(hass):
+            return
         try:
             await _async_midnight_split(hass, db_path)
         except Exception:
@@ -3230,6 +3378,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # 定时修正扫描：每 10 分钟检测今日数据中同一设备的多条未关闭记录并修正
     async def _correction_scan_callback(now=None) -> None:
+        if _hds_is_stopping(hass):
+            return
         try:
             await _async_correct_periodic_scan(hass, db_path)
         except Exception:
@@ -3244,6 +3394,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # 文件源：每 5 秒检查 mtime
     async def _file_source_callback(now=None) -> None:
+        if _hds_is_stopping(hass):
+            return
         try:
             await _async_file_source_poll(hass, db_path)
         except Exception:
@@ -3263,6 +3415,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # 立即触发首次文件源 / API 源刷新
     async def _bridge_startup_callback(now=None):
+        if _hds_is_stopping(hass):
+            return
         await _async_file_source_poll(hass, db_path)
         await _async_api_source_poll(hass, db_path)
     hass.async_create_task(_bridge_startup_callback())
@@ -3274,6 +3428,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # API 源：每 10 秒调度一次（各 API 按自己的 interval 运行）
     async def _api_source_callback(now=None) -> None:
+        if _hds_is_stopping(hass):
+            return
         try:
             await _async_api_source_poll(hass, db_path)
         except Exception:
@@ -3288,6 +3444,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # 辅助元素网络同步：每 5 秒调度一次（各实体按自己的 poll_interval 取状态）
     async def _helper_net_poll_callback(now=None) -> None:
+        if _hds_is_stopping(hass):
+            return
         try:
             from .features.helper_entities.http_helper import poll_due_helper_networks
             await poll_due_helper_networks(hass)
@@ -3305,6 +3463,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     from .features.backup import TICK_MINUTES as _backup_tick_minutes
 
     async def _backup_tick_callback(now=None) -> None:
+        if _hds_is_stopping(hass):
+            return
         try:
             from .features.backup import async_maybe_scheduled_backup
             await async_maybe_scheduled_backup(hass, db_path, hass.config.config_dir)
@@ -3317,6 +3477,42 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass, _backup_tick_callback, timedelta(minutes=_backup_tick_minutes),
     )
     hass.data[DOMAIN]["cancel_backup_tick"] = cancel_backup_tick
+
+    def _hds_on_hass_stop(_event) -> None:
+        """HA 停止时立即撤销本集成定时器/监听与足迹 tick。
+
+        否则 HA 默认线程池关闭后，残留的秒/分钟级回调仍会调用 executor，
+        产生 `RuntimeError: Executor shutdown has been called` 噪音错误。
+        """
+        data = hass.data.get(DOMAIN)
+        if not isinstance(data, dict):
+            return
+        data["_hds_stopping"] = True
+        for key in _HDS_TIMER_CANCEL_KEYS:
+            cancel = data.get(key)
+            if cancel:
+                try:
+                    cancel()
+                except Exception:  # noqa: BLE001
+                    pass
+        mgr = data.get("footprint_manager")
+        if mgr is not None:
+            try:
+                mgr.async_unload()
+            except Exception:  # noqa: BLE001
+                pass
+        watcher = data.get("footprint_entity_watcher")
+        if watcher is not None:
+            try:
+                watcher.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    try:
+        hass.data[DOMAIN]["cancel_hass_stop_listener"] = hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STOP, _hds_on_hass_stop)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("[HDS] 注册 HA 停止监听失败: %s", exc)
 
     _LOGGER.warning("[HDS] 监听已注册（白名单+环境轮询+属性轮询+文件源+API源+午夜拆分+整库备份）")
 
@@ -3425,10 +3621,38 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     #    此处是本次 setup 的最后一笔写入，不会被它们覆盖。
     async_set_manager_link(hass, entry.entry_id)
 
+    # 确保「设备桥接」共享设备存在并归属集成条目（无桥接实体时也在集成设备列表中可见；
+    # 桥接实体由各平台经 DeviceInfo 自动挂到该设备，并计入设备实体个数）
+    try:
+        from .features.bridge.bridge_entities import ensure_bridge_device
+        ensure_bridge_device(hass, entry.entry_id)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("[HDS] 初始化设备桥接设备失败: %s", exc)
+
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    # 标记卸载中：周期任务/事件监听立即停止调度（避免在卸载/关机窗口调用 executor）
+    try:
+        hass.data.setdefault(DOMAIN, {})["_hds_stopping"] = True
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 停止一生足迹管理器（扫描/脏日/回填定时器 + 实体数据源监听）
+    footprint_manager = hass.data.get(DOMAIN, {}).get("footprint_manager")
+    if footprint_manager is not None:
+        try:
+            footprint_manager.async_unload()
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("[footprint] 管理器停止异常", exc_info=True)
+    footprint_watcher = hass.data.get(DOMAIN, {}).get("footprint_entity_watcher")
+    if footprint_watcher is not None:
+        try:
+            footprint_watcher.stop()
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("[footprint] 实体数据源停止异常", exc_info=True)
+
     # 停止设备桥接
     bridge_manager = hass.data.get(DOMAIN, {}).get("bridge_manager")
     if bridge_manager:
@@ -3489,13 +3713,17 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _source_registry.clear()
     # 重载时必须逐个取消：async_track_* / bus 监听挂在 hass 上，不随 ConfigEntry 卸载而消失，
     # 漏掉的每一项都会在每次重载后多出一套（vacuum 监听、kWh 轮询、媒体队列监听）
-    for key in ("cancel_bus_listener", "cancel_auto_trigger_listener", "cancel_script_started_listener", "cancel_vacuum_listener", "cancel_media_queue_listener", "cancel_env_poll", "cancel_attr_poll", "cancel_device_kwh", "cancel_file_src", "cancel_api_src", "cancel_helper_net_poll", "cancel_midnight_split", "cancel_correction_scan", "cancel_daily_summary", "cancel_backup_tick"):
+    for key in _HDS_TIMER_CANCEL_KEYS + ("cancel_hass_stop_listener",):
         cancel = hass.data.get(DOMAIN, {}).get(key)
         if cancel:
             try:
                 cancel()
             except Exception:  # noqa: BLE001
                 _LOGGER.debug("[HDS] 取消监听/定时器失败 key=%s", key, exc_info=True)
+    try:
+        hass.data.get(DOMAIN, {}).pop("_media_queue_locks", None)
+    except Exception:  # noqa: BLE001
+        pass
 
     # 停止个人健康（移除动态实体/设备，取消 dispatcher）
     try:
