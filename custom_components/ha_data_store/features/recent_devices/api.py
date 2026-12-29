@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 
 from ...const import DOMAIN, TABLE_DEVICE_HISTORY
 from ...core.api_base import _BaseDBView
+from ...core.utils.logger import get_logger as _log_local
 from .recent_devices import get_exclude_entities, set_exclude_entities
 
 _LOGGER = logging.getLogger(__name__)
@@ -72,7 +73,9 @@ class RecentExcludeView(_BaseDBView):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("[recent] 排除项保存后刷新传感器失败: %s", exc)
 
-        _LOGGER.info("[recent] 近期使用设备排除项已保存: %d 个", len(items))
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[recent] POST 保存排除项 count=%d", len(items))
         return self.json({"success": True, "count": len(items), "exclude": items})
 
 

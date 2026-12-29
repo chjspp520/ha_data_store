@@ -36,6 +36,7 @@ from homeassistant.core import HomeAssistant
 
 from ...core.api_base import _BaseDBView, _parse_id_list, get_notification_asset_dirs
 from ...core.security import paths as _sec_paths
+from ...core.utils.logger import get_logger as _log_local
 from ...const import (
     DOMAIN,
     NOTIFICATION_ASSET_DENY_DIRS,
@@ -95,6 +96,8 @@ class NotificationsView(_BaseDBView):
         if (resp := self._check_api_enabled(request)):
             return resp
         hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
         manager = _notification_manager(hass)
         if manager is None:
             return self.json({"success": False, "error": "通知模块未就绪"}, status_code=503)
@@ -107,12 +110,21 @@ class NotificationsView(_BaseDBView):
         dry = str(request.query.get("dry", "")).lower() in ("1", "true", "yes") or bool(body.get("dry"))
         payload = body.get("payload") if isinstance(body.get("payload"), dict) else body
         result = await manager.send(payload, source={"type": "api"}, dry=dry)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[notify] POST 发送 title=%s category=%s level=%s dry=%s ok=%s",
+                     str(payload.get("title") or "")[:60],
+                     str(payload.get("category") or "-"),
+                     str(payload.get("level") or "-"),
+                     bool(dry), bool(result.get("success")))
         return self.json(result, status_code=200 if result.get("success") else 400)
 
     async def delete(self, request: web.Request) -> web.Response:
         if (resp := self._check_api_enabled(request)):
             return resp
         hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
         manager = _notification_manager(hass)
         if manager is None:
             return self.json({"success": False, "error": "通知模块未就绪"}, status_code=503)
@@ -121,6 +133,10 @@ class NotificationsView(_BaseDBView):
         ids = _parse_id_list(q.get("ids", ""))
         removed = await manager.remove(ids=ids, mode=mode)
         await manager.refresh_sensor()
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[notify] DELETE 批量删除 mode=%s ids=%s removed=%s",
+                     mode or "-", ids, removed)
         return self.json({"success": True, "removed": removed})
 
 
@@ -171,12 +187,17 @@ class NotificationItemView(_BaseDBView):
             else await manager.mark_unread(ids=[nid])
         )
         await manager.refresh_sensor()
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[notify] PUT 标记已读 id=%d read=%s changed=%s", nid, read, marked)
         return self.json({"success": True, "id": nid, "read": read, "changed": marked})
 
     async def delete(self, request: web.Request, notification_id: str = "") -> web.Response:
         if (resp := self._check_api_enabled(request)):
             return resp
         hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
         manager = _notification_manager(hass)
         if manager is None:
             return self.json({"success": False, "error": "通知模块未就绪"}, status_code=503)
@@ -184,6 +205,9 @@ class NotificationItemView(_BaseDBView):
             return self.json({"success": False, "error": "id 非法"}, status_code=400)
         removed = await manager.remove(ids=[int(notification_id)])
         await manager.refresh_sensor()
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[notify] DELETE 单条 id=%d removed=%s", int(notification_id), removed)
         return self.json({"success": True, "removed": removed})
 
 
@@ -221,6 +245,10 @@ class NotificationsMarkView(_BaseDBView):
             else await manager.mark_unread(ids=ids, all_=all_)
         )
         await manager.refresh_sensor()
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[notify] POST 批量标记 read=%s all=%s ids=%s marked=%s",
+                     read, all_, ids, marked)
         return self.json({"success": True, "marked": marked, "read": read})
 
 

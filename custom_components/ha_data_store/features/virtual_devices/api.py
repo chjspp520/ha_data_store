@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from aiohttp import web
@@ -12,6 +13,18 @@ from ...core.api_base import _BaseDBView, _safe_error
 from ...core.utils.logger import get_logger as _log_local
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _normalize_vd_icon(raw: Any) -> str:
+    """规范化虚拟设备图标（mdi:xxx）；空串表示不设置。"""
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if not val.startswith("mdi:"):
+        val = "mdi:" + val
+    if not re.fullmatch(r"mdi:[a-z0-9]+(?:-[a-z0-9]+)*", val):
+        raise ValueError("图标格式需为 mdi:xxx（小写字母、数字、连字符）")
+    return val
 
 
 class VirtualDeviceView(_BaseDBView):
@@ -34,6 +47,16 @@ class VirtualDeviceView(_BaseDBView):
             return check
 
         vd_list = hass.data.get(DOMAIN, {}).get("virtual_devices", [])
+        # 读取持久化配置（图标 + 类型专属参数，供列表显示与「编辑」回填）
+        saved_map: dict[str, dict] = {}
+        try:
+            from .virtual_devices import VirtualDeviceManager
+            entry_id = hass.data.get(DOMAIN, {}).get("entry_id", "")
+            mgr = VirtualDeviceManager(hass, entry_id)
+            saved_list = await hass.async_add_executor_job(mgr.load_from_db)
+            saved_map = {str(c.get("entity_id") or ""): c for c in saved_list}
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("[virtual] 读取虚拟设备配置失败: %s", exc)
         # 灯光调光相关属性（前端「🎛 调光」面板要读当前亮度/色温/颜色）
         light_keys = ("brightness", "color_mode", "color_temp_kelvin",
                       "min_color_temp_kelvin", "max_color_temp_kelvin",
@@ -42,11 +65,14 @@ class VirtualDeviceView(_BaseDBView):
         for d in vd_list:
             st = hass.states.get(d["entity_id"])
             attrs = dict(st.attributes) if st is not None else {}
+            cfg = saved_map.get(d["entity_id"]) or {}
             data.append({
                 "entity_id": d["entity_id"],
                 "device_type": d["device_type"],
                 "device_name": d["device_name"],
                 "entity_count": d["entity_count"],
+                "icon": cfg.get("icon") or d.get("icon") or "",
+                "config": cfg,
                 "state": st.state if st is not None else None,
                 "attributes": {k: attrs[k] for k in light_keys if attrs.get(k) is not None},
             })
@@ -68,6 +94,35 @@ class VirtualDeviceView(_BaseDBView):
         device_name = (body.get("device_name") or "").strip()
         entity_name = (body.get("entity_name") or "").strip()
 
+        # 编辑模式：action=update（不改 device_type / entity_id，重建并保留当前状态）
+        action = str(body.get("action") or "").strip().lower()
+        if action == "update":
+            if not entity_id:
+                return self.json({"success": False, "error": "entity_id 必填"}, status_code=400)
+            try:
+                icon = _normalize_vd_icon(body.get("icon"))
+                patch = {}
+                for k in ("device_name", "entity_name", "init_value", "unit", "min", "max",
+                          "step", "options", "supported_color_modes",
+                          "min_color_temp_kelvin", "max_color_temp_kelvin",
+                          "default_brightness", "default_color_temp_kelvin"):
+                    if k in body:
+                        patch[k] = body.get(k)
+                if "icon" in body:
+                    patch["icon"] = icon
+                from .virtual_devices import VirtualDeviceManager
+                entry_id = hass.data.get(DOMAIN, {}).get("entry_id", "")
+                mgr = VirtualDeviceManager(hass, entry_id)
+                result = mgr.update_device(entity_id, patch)
+                _lg = _log_local()
+                if _lg:
+                    _lg.info("[virtual] POST 更新虚拟设备 entity_id=%s", entity_id)
+                return self.json({"success": True, "data": result})
+            except ValueError as exc:
+                return self.json({"success": False, "error": _safe_error(exc)}, status_code=400)
+            except Exception as exc:
+                return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
+
         if not device_type or not entity_id:
             return self.json({"success": False, "error": "device_type 和 entity_id 必填"}, status_code=400)
         if not all(ord(c) < 128 for c in entity_id):
@@ -76,6 +131,11 @@ class VirtualDeviceView(_BaseDBView):
         valid_types = ["switch", "light", "climate", "cover", "fan", "lock", "sensor", "binary_sensor", "number", "select", "vacuum", "media", "speaker"]
         if device_type not in valid_types:
             return self.json({"success": False, "error": f"类型需为 {', '.join(valid_types)}"}, status_code=400)
+
+        try:
+            icon = _normalize_vd_icon(body.get("icon"))
+        except ValueError as exc:
+            return self.json({"success": False, "error": _safe_error(exc)}, status_code=400)
 
         domain = entity_id.split(".", 1)[0] if "." in entity_id else device_type
         if not entity_name:
@@ -88,6 +148,7 @@ class VirtualDeviceView(_BaseDBView):
             "entity_id": entity_id,
             "device_name": device_name,
             "entity_name": entity_name,
+            "icon": icon,
             "init_value": body.get("init_value"),
             "unit": body.get("unit"),
             "min": body.get("min"),
@@ -250,6 +311,27 @@ class VirtualDeviceStateView(_BaseDBView):
 
     _DOMAINS = ("light", "switch", "fan", "cover", "climate")
 
+    @staticmethod
+    async def _is_virtual_device(hass: HomeAssistant, entity_id: str) -> bool:
+        """判断 entity_id 是否属于已登记/运行中的虚拟设备（防止借本接口控制真实设备）。"""
+        if not entity_id:
+            return False
+        vd_list = hass.data.get(DOMAIN, {}).get("virtual_devices") or []
+        for d in vd_list:
+            if isinstance(d, dict) and str(d.get("entity_id") or "") == entity_id:
+                return True
+        try:
+            from .virtual_devices import VirtualDeviceManager
+            entry_id = hass.data.get(DOMAIN, {}).get("entry_id", "")
+            mgr = VirtualDeviceManager(hass, entry_id)
+            configured = await hass.async_add_executor_job(mgr.load_from_db)
+            for c in configured or []:
+                if isinstance(c, dict) and str(c.get("entity_id") or "") == entity_id:
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
     async def post(self, request: web.Request) -> web.Response:
         hass: HomeAssistant = request.app["hass"]
         check = self._check_api_enabled(request)
@@ -273,6 +355,14 @@ class VirtualDeviceStateView(_BaseDBView):
                 {"success": False,
                  "error": f"只支持 {', '.join(self._DOMAINS)} 域的实体，收到 {domain}"},
                 status_code=400,
+            )
+
+        # 只允许控制已登记的虚拟设备实体（真实设备不归本接口管，避免越权控制/绕过总开关）
+        if not await self._is_virtual_device(hass, entity_id):
+            return self.json(
+                {"success": False,
+                 "error": f"实体 {entity_id} 不是已登记的虚拟设备，拒绝控制"},
+                status_code=403,
             )
 
         action = str(body.get("action") or body.get("state") or "").strip().lower()

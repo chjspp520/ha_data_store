@@ -446,8 +446,56 @@ class TimerElvesAPIView(_BaseDBView):
             return self._fail(_safe_error(exc), 500)
 
 
+class TimerElvesSettingsView(_BaseDBView):
+    """定时精灵设置：历史保留天数（管理页同源或 API Key）。"""
+
+    url = "/api/ha_data_store/timer/settings"
+
+    perm_group = "db_edit"
+    name = "api:ha_data_store:timer_settings"
+
+    async def get(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_manage_or_api(request)):
+            return resp
+        from .timer_elves import get_history_retention_days
+        days = await self._exec_in_executor(hass, get_history_retention_days, self._db_path)
+        return self.json({"success": True, "retention_days": int(days)})
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_manage_or_api(request)):
+            return resp
+        try:
+            body = await request.json()
+        except Exception:
+            return self.json({"success": False, "error": "请求体需为 JSON"}, status_code=400)
+        if not isinstance(body, dict) or "retention_days" not in body:
+            return self.json({"success": False, "error": "缺少 retention_days"}, status_code=400)
+        try:
+            days = int(body.get("retention_days"))
+        except (TypeError, ValueError):
+            return self.json({"success": False, "error": "retention_days 必须是整数"}, status_code=400)
+        from .timer_elves import set_history_retention_days
+        from .timer_elves_const import HISTORY_RETENTION_MAX_DAYS
+        if days < 0 or days > HISTORY_RETENTION_MAX_DAYS:
+            return self.json(
+                {"success": False,
+                 "error": f"retention_days 需在 0~{HISTORY_RETENTION_MAX_DAYS} 之间"},
+                status_code=400)
+        saved = await self._exec_in_executor(
+            hass, set_history_retention_days, self._db_path, days)
+        _LOGGER.info("[timer_elves] 历史保留天数已设为 %s", saved)
+        return self.json({
+            "success": True,
+            "retention_days": saved,
+            "message": f"已保存：历史保留 {saved} 天" if saved else "已保存：不按天数清理历史",
+        })
+
+
 async def async_setup_timer_api(hass: HomeAssistant, db_path: str, coordinator) -> None:
     """注册定时精灵 HTTP API。"""
     view = TimerElvesAPIView(hass, db_path, coordinator)
     hass.http.register_view(view)
+    hass.http.register_view(TimerElvesSettingsView(db_path))
     _LOGGER.info("[timer_elves] API registered at %s", TimerElvesAPIView.url)

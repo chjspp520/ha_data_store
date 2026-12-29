@@ -43,6 +43,8 @@ from .timer_elves_const import (
     ATTR_ALL_TASK_LIST,
     MAX_HISTORY_RECORDS,
     TIMER_HISTORY_RETENTION_DAYS,
+    HISTORY_RETENTION_SETTING_KEY,
+    HISTORY_RETENTION_MAX_DAYS,
     TIMER_BRIEF_LIMIT,
     LATE_EXECUTE_MAX_SECONDS,
     DEFAULT_DEFAULT_ACTIONS,
@@ -52,6 +54,31 @@ from ...core.utils.db_util import open_db
 _LOGGER = logging.getLogger(__name__)
 
 TIMER_RESPONSE_EVENT = f"{TIMER_EVENT_PREFIX}_response"
+
+
+def get_history_retention_days(db_path: str) -> int:
+    """读取历史保留天数设置（api_settings），未设置/非法时回退默认 30 天。"""
+    try:
+        from ..settings.app_settings import get_value
+        raw = str(get_value(db_path, HISTORY_RETENTION_SETTING_KEY, "")).strip()
+        if raw == "":
+            return TIMER_HISTORY_RETENTION_DAYS
+        days = int(float(raw))
+    except Exception:  # noqa: BLE001
+        return TIMER_HISTORY_RETENTION_DAYS
+    return max(0, min(HISTORY_RETENTION_MAX_DAYS, days))
+
+
+def set_history_retention_days(db_path: str, days) -> int:
+    """保存历史保留天数设置（0 = 不按天数清理），返回限制后的值。"""
+    try:
+        val = int(days)
+    except (TypeError, ValueError):
+        val = TIMER_HISTORY_RETENTION_DAYS
+    val = max(0, min(HISTORY_RETENTION_MAX_DAYS, val))
+    from ..settings.app_settings import set_value
+    set_value(db_path, HISTORY_RETENTION_SETTING_KEY, str(val))
+    return val
 
 
 class RepeatType(Enum):
@@ -488,13 +515,19 @@ class TimerElvesCoordinator:
             return 0
 
     async def prune_history(
-        self, retention_days: int = TIMER_HISTORY_RETENTION_DAYS
+        self, retention_days: int | None = None
     ) -> dict:
         """定期清理历史，避免库与内存无限增长。
 
         ① 内存中非活跃任务超过 MAX_HISTORY_RECORDS 的部分 → 从内存与库中同时删除
         ② 库中非活跃且创建时间早于「保留天数」的行 → 删除（retention_days<=0 表示不按天数清理）
         """
+        if retention_days is None:
+            try:
+                retention_days = await self.hass.async_add_executor_job(
+                    get_history_retention_days, self.db_path)
+            except Exception:  # noqa: BLE001
+                retention_days = TIMER_HISTORY_RETENTION_DAYS
         trimmed = self._prune_memory()
         db_deleted = await self._delete_tasks_from_db(trimmed)
         db_purged = 0

@@ -1580,7 +1580,7 @@ class VirtualDeviceManager:
         import sqlite3, json
         now = __import__('datetime').datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         extra = {}
-        for k in ("init_value", "unit", "min", "max", "step", "options",
+        for k in ("icon", "init_value", "unit", "min", "max", "step", "options",
                   # 灯光调光参数
                   "supported_color_modes", "min_color_temp_kelvin",
                   "max_color_temp_kelvin", "default_brightness",
@@ -1711,6 +1711,15 @@ class VirtualDeviceManager:
             entity = entity_cls(entity_id, entity_name, device_info)
             entities = [entity]
 
+        # 自定义图标（mdi:xxx）：应用到该设备下所有实体
+        _icon = str(config.get("icon") or "").strip()
+        if _icon:
+            for _ent in list(entities) + list(extra_sensors):
+                try:
+                    _ent._attr_icon = _icon
+                except Exception:
+                    pass
+
         # 添加主设备实体到对应对平台
         add_cb = self._hass.data.get(DOMAIN, {}).get(f"async_add_{domain}")
         if add_cb:
@@ -1735,6 +1744,7 @@ class VirtualDeviceManager:
             "entity_id": entity_id,
             "device_type": device_type,
             "device_name": device_name,
+            "icon": _icon,
             "entity_count": len(entities),
             "entities": entities,
         })
@@ -1744,6 +1754,68 @@ class VirtualDeviceManager:
             "device_type": device_type,
             "device_name": device_name,
             "entity_count": len(entities),
+        }
+
+    def update_device(self, entity_id: str, patch: dict) -> dict:
+        """编辑虚拟设备：合并可编辑字段后重建实体，并尽量保留当前状态快照。"""
+        saved = self.load_from_db()
+        cfg = next((c for c in saved if str(c.get("entity_id") or "") == entity_id), None)
+        if not cfg:
+            item = self._find_inmem_item(entity_id)
+            if not item:
+                raise ValueError(f"未找到虚拟设备: {entity_id}")
+            cfg = {
+                "device_type": item.get("device_type"),
+                "entity_id": entity_id,
+                "device_name": item.get("device_name", ""),
+                "entity_name": item.get("device_name", ""),
+                "icon": item.get("icon", ""),
+            }
+        patch = patch or {}
+        for k in ("device_name", "entity_name"):
+            if k in patch and patch.get(k) is not None:
+                cfg[k] = str(patch.get(k) or "").strip()
+        for k in ("icon", "init_value", "unit", "min", "max", "step", "options",
+                  "supported_color_modes", "min_color_temp_kelvin",
+                  "max_color_temp_kelvin", "default_brightness",
+                  "default_color_temp_kelvin"):
+            if k in patch:
+                cfg[k] = patch.get(k)
+        if not cfg.get("device_name"):
+            cfg["device_name"] = cfg.get("entity_name") or entity_id
+        if not cfg.get("entity_name"):
+            cfg["entity_name"] = cfg["device_name"]
+
+        # 编辑前抓取各实体当前状态（重建后写回）
+        item = self._find_inmem_item(entity_id)
+        snap_map: dict[str, dict] = {}
+        for ent in (item or {}).get("entities") or []:
+            eid = getattr(ent, "entity_id", None)
+            if not eid:
+                continue
+            st = self._hass.states.get(eid)
+            if st is not None:
+                snap_map[eid] = {"state": st.state, "attributes": dict(st.attributes)}
+
+        self.delete_device(entity_id)
+        self.create_device(cfg)
+        new_item = self._find_inmem_item(cfg["entity_id"])
+        pending = []
+        if new_item and snap_map:
+            for ent in new_item.get("entities") or []:
+                eid = getattr(ent, "entity_id", None)
+                if eid and eid in snap_map:
+                    pending.append((ent, snap_map[eid]))
+        if pending:
+            try:
+                self._hass.async_create_task(self._flush_snapshots(pending))
+            except Exception:
+                _LOGGER.debug("[virtual] 编辑后回填状态任务创建失败", exc_info=True)
+        return {
+            "entity_id": cfg["entity_id"],
+            "device_type": cfg.get("device_type", ""),
+            "device_name": cfg.get("device_name", ""),
+            "entity_count": (new_item or {}).get("entity_count", 0),
         }
 
     def list_devices(self) -> list[dict]:

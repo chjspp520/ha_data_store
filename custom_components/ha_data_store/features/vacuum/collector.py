@@ -9,7 +9,7 @@ from homeassistant.core import HomeAssistant
 
 from ...const import TABLE_VACUUM_CONFIGS, TABLE_VACUUM_HISTORY, TABLE_VACUUM_TYPE_DEFS
 from ...core.utils.time_utils import _get_local_now_str, _get_timezone
-from ..attribute.collector import _extract_nested_value
+from ...core.utils.entity_bridge import _extract_nested_value
 from ...core.utils.db_util import open_db
 
 _LOGGER = logging.getLogger(__name__)

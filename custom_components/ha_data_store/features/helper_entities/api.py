@@ -17,6 +17,7 @@ from .http_helper import (
     redact_url,
     test_network_action,
     validate_network_endpoints,
+    validate_network_templates,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -142,6 +143,7 @@ def _helper_public_item(item: dict) -> dict:
         ent = ents[0]
         data["available"] = bool(getattr(ent, "_net_available", True))
         data["last_error"] = str(getattr(ent, "_net_last_error", "") or "")
+    return data
 
 
 class HelperScanView(_BaseDBView):
@@ -372,6 +374,10 @@ class HelperView(_BaseDBView):
                 err = await validate_network_endpoints(hass, config["network"])
                 if err:
                     return self.json({"success": False, "error": err}, status_code=400)
+                err = await validate_network_templates(
+                    hass, config["network"], source_type, entity_id)
+                if err:
+                    return self.json({"success": False, "error": err}, status_code=400)
             created = mgr.create_helper(config)
             _lg = _log_local()
             if _lg:
@@ -417,6 +423,10 @@ class HelperView(_BaseDBView):
             config = _build_helper_config(body, entity_id, source_type, old_cfg)
             if isinstance(config.get("network"), dict):
                 err = await validate_network_endpoints(hass, config["network"])
+                if err:
+                    return self.json({"success": False, "error": err}, status_code=400)
+                err = await validate_network_templates(
+                    hass, config["network"], source_type, entity_id)
                 if err:
                     return self.json({"success": False, "error": err}, status_code=400)
             mgr.update_helper(entity_id, config)

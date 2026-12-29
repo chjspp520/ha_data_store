@@ -26,22 +26,55 @@ _LOGGER = logging.getLogger(__name__)
 def resolve_media_path(hass: Any, media_content_id: str) -> str | None:
     """将 media_content_id 解析为本地文件绝对路径。
 
-    复用 virtual_devices.py 的解析逻辑：
-      media-source://media_source/local/xxx/yy.mp3 → xxx/yy.mp3
-    再在多个候选媒体目录下查找实际文件。
+    支持：
+      - 绝对路径或 file:// URI（限允许的根目录内，如 /media、/config、/share 等）
+      - media-source://media_source/local/xxx/yy.mp3（在 /media、config/media 下查找）
+      - /local/... 形态
     """
     if not media_content_id:
         return None
     try:
+        raw = str(media_content_id).strip()
+        # 绝对路径 / file:// URI：允许用户把音乐放在 /media 之外的目录（需在允许根目录内）
+        abs_candidate = raw
+        if raw.lower().startswith("file://"):
+            import urllib.parse as _up
+            abs_candidate = _up.unquote(_up.urlparse(raw).path)
+        if os.path.isabs(abs_candidate):
+            try:
+                from ...core.api_base import _get_allowed_fs_roots
+                config_dir = ""
+                db_path = ""
+                try:
+                    config_dir = hass.config.config_dir if hass is not None else ""
+                    if hass is not None:
+                        db_path = str((hass.data.get("ha_data_store") or {}).get("db_path") or "")
+                except Exception:  # noqa: BLE001
+                    pass
+                roots = _get_allowed_fs_roots(config_dir, db_path)
+                full_abs, err = _sec_paths.resolve_allowed_root(abs_candidate, roots)
+                if not err and os.path.isfile(full_abs):
+                    _LOGGER.info("[media_meta] 绝对路径解析成功: %s → %s",
+                                 media_content_id, full_abs)
+                    return full_abs
+                if not err:
+                    _LOGGER.warning("[media_meta] 绝对路径文件不存在: %s", media_content_id)
+                    return None
+                _LOGGER.warning("[media_meta] 绝对路径不允许访问: %s (%s)",
+                                media_content_id, err)
+                return None
+            except Exception:  # noqa: BLE001
+                _LOGGER.warning("[media_meta] 绝对路径解析异常: %s",
+                                media_content_id, exc_info=True)
+                return None
         # 兼容 media-source://media_source/local/... 与 /local/... 两种形态
-        raw = media_content_id
         if "/local/" in raw:
             path_part = raw.split("/local/", 1)[-1]
         elif "/media_source/local/" in raw:
             path_part = raw.split("/media_source/local/", 1)[-1]
         else:
-            # 退化：取最后一段路径
-            path_part = raw.rstrip("/").split("/")[-1]
+            # 非 media-source 的非绝对地址：按相对路径处理（在 media 目录下找）
+            path_part = raw.rstrip("/").lstrip("/")
         import urllib.parse
         path_part = urllib.parse.unquote(path_part)
         if not path_part:

@@ -6,7 +6,7 @@ footprint.py / footprint_dwell.py / footprint_metric.py 各管一段，
 聚合成 3 个接口：
 
   /api/ha_data_store/mix/overview?date=&user=     单日概览（概览页全部信息一次给全）
-  /api/ha_data_store/mix/drill?level=...&...      年/月/日/时 下钻 + 地点聚合
+  /api/ha_data_store/mix/drill?level=...&...      全部/年/月/日/时 下钻 + 地点聚合
   /api/ha_data_store/mix/periods?level=...&...    哪些年/月/日有数据 + 各自合计
 
 【口径铁律】（与 footprint_dwell.py / footprint_metric.py 保持一致）
@@ -41,6 +41,7 @@ from homeassistant.core import HomeAssistant
 from aiohttp import web
 
 from ...core.api_base import _BaseDBView
+from ...core.utils.logger import get_logger as _log_local
 from ...const import TABLE_FOOTPRINT_POINTS
 from ..footprint.footprint_dwell import BILL_TABLE, _columns, _has_table, _num
 
@@ -87,6 +88,16 @@ def _cols(conn: sqlite3.Connection, table: str) -> set[str]:
         return set()
 
 
+def _table_nonempty(conn: sqlite3.Connection, table: str) -> bool:
+    """表存在且至少有一行（避免日汇总表已建但未回填时误走空表）。"""
+    if not _has_table(conn, table):
+        return False
+    try:
+        return conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
+    except Exception:
+        return False
+
+
 def _sel(cols: set[str], *names: str) -> str:
     """只选真实存在的列（避免老库缺列导致 SQL 失败）。"""
     return ", ".join(n for n in names if n in cols)
@@ -94,6 +105,11 @@ def _sel(cols: set[str], *names: str) -> str:
 
 def _date_expr(col: str) -> str:
     return f"substr(CAST({col} AS TEXT), 1, 10)"
+
+
+def _day_str(value: Any) -> str:
+    """日期归一为 YYYY-MM-DD（兼容 YYYY/M/D 历史导入格式）。"""
+    return str(value or "").strip().replace("/", "-")[:10]
 
 
 def _haversine_m(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
@@ -157,9 +173,10 @@ def _resolve_comm_table(conn: sqlite3.Connection, requested: str = "") -> str:
 def mix_overview(db_path: str, date: str = "", user: str = "",
                  comm_table: str = "", level: str = "day",
                  year: str = "", month: str = "") -> dict:
-    """概览页全部信息，一次给全（支持 日/月/年 三种粒度）。
+    """概览页全部信息，一次给全（支持 全部/日/月/年 四种粒度）。
 
     参数（按 level 选一个时间范围）：
+      level=all   → 全部数据（忽略 date/month/year，可按 user 过滤足迹），地点=province（省），分桶=按年
       level=day   → date=YYYY-MM-DD（必填），地点=district（县区），分桶=24 小时
       level=month → month=YYYY-MM（必填），地点=city（市），分桶=当月每日
       level=year  → year=YYYY（必填），地点=province（省），分桶=当年每月
@@ -174,12 +191,18 @@ def mix_overview(db_path: str, date: str = "", user: str = "",
       hourly: series 的别名（仅 day 层级等价于 24 小时），
       transport:[{transport,label,km,points}]
     """
-    if level not in ("day", "month", "year"):
-        return {"success": False, "error": "level 只能是 day/month/year"}
-    place_field = {"day": "district", "month": "city", "year": "province"}[level]
+    if level not in ("all", "day", "month", "year"):
+        return {"success": False, "error": "level 只能是 all/day/month/year"}
+    place_field = {"all": "province", "day": "district", "month": "city", "year": "province"}[level]
 
     # 时间范围与分桶定义
-    if level == "day":
+    if level == "all":
+        date = month = year = ""
+        scope_key = "all"
+        prefix = ""
+        bucket_len = 4           # YYYY
+        bucket_kind = "year"
+    elif level == "day":
         if not date:
             return {"success": False, "error": "day 层级缺少 date"}
         scope_key = "date"
@@ -221,6 +244,8 @@ def mix_overview(db_path: str, date: str = "", user: str = "",
                     label = f"{key[11:13]}:00" if len(key) >= 13 else key
                 elif bucket_kind == "day":
                     label = f"{key[8:10]} 日" if len(key) >= 10 else key
+                elif bucket_kind == "year":
+                    label = f"{key[:4]} 年" if len(key) >= 4 else key
                 else:
                     label = f"{key[5:7]} 月" if len(key) >= 7 else key
                 buckets[key] = {
@@ -256,13 +281,17 @@ def mix_overview(db_path: str, date: str = "", user: str = "",
         fp = {"distance_km": 0.0, "moving_minutes": 0, "point_count": 0, "by_transport": {}}
         daily_rows = []
         if _has_table(conn, FOOTPRINT_DAILY):
-            if level == "day":
+            if level == "all":
+                where = "user = ?" if user else ""
+                args = (user,) if user else ()
+            elif level == "day":
                 where = "date = ?" + (" AND user = ?" if user else "")
                 args = (date, user) if user else (date,)
             else:
                 where = f"substr(date,1,{len(prefix)}) = ?" + (" AND user = ?" if user else "")
                 args = (prefix, user) if user else (prefix,)
-            rows = conn.execute(f"SELECT * FROM {FOOTPRINT_DAILY} WHERE {where}", args).fetchall()
+            _sql = f"SELECT * FROM {FOOTPRINT_DAILY}" + (f" WHERE {where}" if where else "")
+            rows = conn.execute(_sql, args).fetchall()
             daily_rows = [dict(r) for r in rows]
             for d in daily_rows:
                 fp["distance_km"] += _num(d.get("distance_m")) / 1000
@@ -287,7 +316,10 @@ def mix_overview(db_path: str, date: str = "", user: str = "",
         fp["point_count"] = 0
 
         if has_cd:
-            if level == "day":
+            if level == "all":
+                where = "user = ?" if user else ""
+                args = (user,) if user else ()
+            elif level == "day":
                 where = "date = ?" + (" AND user = ?" if user else "")
                 args = (date, user) if user else (date,)
             else:
@@ -295,7 +327,8 @@ def mix_overview(db_path: str, date: str = "", user: str = "",
                 args = (prefix, user) if user else (prefix,)
             select_cols = _sel(cd_cols, "date", "province", "city", "district",
                                "point_count", "distance_m")
-            for r in conn.execute(f"SELECT {select_cols} FROM {CD} WHERE {where}", args):
+            _sql = f"SELECT {select_cols} FROM {CD}" + (f" WHERE {where}" if where else "")
+            for r in conn.execute(_sql, args):
                 d = dict(r)
                 n = int(_num(d.get("point_count")))
                 meters = _num(d.get("distance_m"))
@@ -351,7 +384,7 @@ def mix_overview(db_path: str, date: str = "", user: str = "",
             "call_count": 0, "call_duration_sec": 0, "call_duration_text": "0m",
             "by_channel": {}, "by_place": {}
         }
-        _cd_comm = _has_table(conn, "footprint_comm_daily")
+        _cd_comm = _table_nonempty(conn, "footprint_comm_daily")
         if level != "day" and _cd_comm:
             c_cols = _cols(conn, "footprint_comm_daily")
             csel = _sel(c_cols, "date", place_field,
@@ -360,9 +393,15 @@ def mix_overview(db_path: str, date: str = "", user: str = "",
                         "call_transfer_count", "call_transfer_duration_sec",
                         "sms_send_count", "sms_recv_count", "wechat_count",
                         "other_count", "traffic_count", "traffic_mb")
-            cwhere = f"substr(date,1,{len(prefix)}) = ?"
-            cargs = [prefix]
-            for r in conn.execute(f"SELECT {csel} FROM footprint_comm_daily WHERE {cwhere}", cargs):
+            if level == "all":
+                cwhere = ""
+                cargs = []
+            else:
+                cwhere = f"substr(date,1,{len(prefix)}) = ?"
+                cargs = [prefix]
+            _sql = f"SELECT {csel} FROM footprint_comm_daily" + (
+                f" WHERE {cwhere}" if cwhere else "")
+            for r in conn.execute(_sql, cargs):
                 d = dict(r)
                 co = int(_num(d.get("call_out_count")))
                 ci = int(_num(d.get("call_in_count")))
@@ -412,13 +451,17 @@ def mix_overview(db_path: str, date: str = "", user: str = "",
         if (level == "day" or not _cd_comm) and comm and "time" in comm_cols:
             select_cols = _sel(comm_cols, "time", "channel", "msg_type", "duration",
                                "traffic_usage", "cost", place_field)
-            if level == "day":
+            if level == "all":
+                where = ""
+                args = []
+            elif level == "day":
                 where = f"{_date_expr('time')} = ?"
                 args = [date]
             else:
                 where = f"substr({_date_expr('time')},1,{len(prefix)}) = ?"
                 args = [prefix]
-            rows = conn.execute(f"SELECT {select_cols} FROM {comm} WHERE {where}", args).fetchall()
+            _sql = f"SELECT {select_cols} FROM {comm}" + (f" WHERE {where}" if where else "")
+            rows = conn.execute(_sql, args).fetchall()
             for r in rows:
                 d = dict(r)
                 kind = _category_of_channel(d.get("channel"))
@@ -484,15 +527,19 @@ def mix_overview(db_path: str, date: str = "", user: str = "",
         # ── ④ 账单（年/月走日汇总表，日层级走源表以保留小时拆分） ──
         bill_sum = {"count": 0, "expense": 0.0, "income": 0.0, "net": 0.0,
                     "by_source": {}, "by_place": {}}
-        _cd_bill = _has_table(conn, "footprint_bill_daily")
+        _cd_bill = _table_nonempty(conn, "footprint_bill_daily")
         if level != "day" and _cd_bill:
             b_cols = _cols(conn, "footprint_bill_daily")
             bplace = place_field if place_field in b_cols else "city"
             bsel = _sel(b_cols, "date", bplace, "count", "expense", "income", "none_amount", "other_amount")
-            for r in conn.execute(
-                f"SELECT {bsel} FROM footprint_bill_daily WHERE substr(date,1,{len(prefix)}) = ?",
-                (prefix,),
-            ):
+            if level == "all":
+                _bsql = f"SELECT {bsel} FROM footprint_bill_daily"
+                _bargs: tuple = ()
+            else:
+                _bsql = (f"SELECT {bsel} FROM footprint_bill_daily "
+                         f"WHERE substr(date,1,{len(prefix)}) = ?")
+                _bargs = (prefix,)
+            for r in conn.execute(_bsql, _bargs):
                 d = dict(r)
                 exp = float(_num(d.get("expense")))
                 inc = float(_num(d.get("income")))
@@ -523,13 +570,17 @@ def mix_overview(db_path: str, date: str = "", user: str = "",
                               "location" if place_field == "district" and "location" in bill_cols else
                               "city" if "city" in bill_cols else "province")
             select_cols = _sel(bill_cols, "bill_time", "source", "amount", "direction", bill_place_col)
-            if level == "day":
+            if level == "all":
+                where = ""
+                args = []
+            elif level == "day":
                 where = f"{_date_expr('bill_time')} = ?"
                 args = [date]
             else:
                 where = f"substr({_date_expr('bill_time')},1,{len(prefix)}) = ?"
                 args = [prefix]
-            rows = conn.execute(f"SELECT {select_cols} FROM {BILL_TABLE} WHERE {where}", args).fetchall()
+            _sql = f"SELECT {select_cols} FROM {BILL_TABLE}" + (f" WHERE {where}" if where else "")
+            rows = conn.execute(_sql, args).fetchall()
             for r in rows:
                 d = dict(r)
                 amt = _num(d.get("amount"))
@@ -652,11 +703,13 @@ def mix_overview(db_path: str, date: str = "", user: str = "",
             for k in ("amount", "expense", "income"):
                 s[k] = round(s[k], 2)
 
+        scope = {"date": str(date), "year": str(year), "month": str(month)}
+        scope[scope_key] = "all" if level == "all" else prefix
         return {
             "success": True,
             "level": level,
             "place_field": place_field,
-            "scope": {scope_key: prefix, "date": str(date), "year": str(year), "month": str(month)},
+            "scope": scope,
             "user": user or "all",
             "footprint": fp,
             "places": {"count": len(places), "cities": places},
@@ -670,8 +723,9 @@ def mix_overview(db_path: str, date: str = "", user: str = "",
         conn.close()
 
 def _place_column(level: str) -> str:
-    """地点口径：年=省、月=市、日/时=县（用户指定）。"""
+    """地点口径：全部/年/时=省、月=市、日=县（用户指定）。"""
     return {
+        "all": "province",
         "year": "province",
         "month": "city",
         "day": "district",
@@ -682,27 +736,31 @@ def _place_column(level: str) -> str:
 def mix_drill(db_path: str, level: str, year: str = "", month: str = "",
               date: str = "", hour: str = "", user: str = "",
               comm_table: str = "") -> dict:
-    """年月日 / 年月日时 的各类合计 + 地点。
+    """全部 / 年 / 月 / 日 / 时 的各类合计 + 地点。
 
     参数：
-      level = year | month | day | hour
+      level = all | year | month | day | hour
+      level=all 表示全部数据（不按时间过滤，忽略 year/month/date/hour；可传 user 指定人员）
       year  = 2026（level>=month 时用于缩小范围）
       month = 2026-12（level>=day 时）
       date  = 2026-12-22（level=hour 时）
       hour  = 08（level=hour 时可指定单小时）
-      user  = 用户
+      user  = 用户（足迹按 user 过滤；留空=全部）
 
     返回：
-      level, scope:{year,month,date,hour}, buckets:[{
+      level, scope:{year,month,date,hour}, place_field, buckets:[{
         key, label,
         footprint:{km, points},
         comm:{traffic_mb, traffic_text, sms_count, wechat_count, call_count, call_duration_sec},
         bill:{amount, count},
-        places:[{name, km, count}]     // 年时为省、月为市、日/时为县
+        places:[{name, km, count}]     // 全部/年时为省、月为市、日/时为县
       }], totals:{...}
     """
-    if level not in ("year", "month", "day", "hour"):
-        return {"success": False, "error": "level 只能是 year/month/day/hour"}
+    if level not in ("all", "year", "month", "day", "hour"):
+        return {"success": False, "error": "level 只能是 all/year/month/day/hour"}
+    if level == "all":
+        # 全部数据：不按时间过滤（只保留 user 人员过滤）
+        year = month = date = hour = ""
     conn = _conn(db_path)
     try:
         fp_cols = _cols(conn, TABLE_FOOTPRINT_POINTS)
@@ -728,8 +786,9 @@ def mix_drill(db_path: str, level: str, year: str = "", month: str = "",
             where_fp += " AND user = ?"
             range_args.append(user)
 
-        # 桶 key 长度：年4 月7 日10 时13
-        keylen = {"year": 4, "month": 7, "day": 10, "hour": 13}[level]
+        # 桶 key 长度：全部=单桶、年4 月7 日10 时13
+        keylen = {"all": 0, "year": 4, "month": 7, "day": 10, "hour": 13}[level]
+        all_mode = level == "all"
         place_col = _place_column(level)
 
         buckets: dict[str, dict] = {}
@@ -745,16 +804,22 @@ def mix_drill(db_path: str, level: str, year: str = "", month: str = "",
             })
 
         def bucket(key: str) -> dict:
-            key = str(key or "")
-            if len(key) > keylen:
-                key = key[:keylen]
+            if all_mode:
+                key = "all"
+            else:
+                key = str(key or "")
+                if len(key) > keylen:
+                    key = key[:keylen]
             if key not in buckets:
-                label = {
-                    "year": lambda k: f"{k} 年",
-                    "month": lambda k: f"{k[5:7]} 月",
-                    "day": lambda k: f"{k[8:10]} 日",
-                    "hour": lambda k: f"{k[11:13]}:00"
-                }[level](key)
+                if all_mode:
+                    label = "全部"
+                else:
+                    label = {
+                        "year": lambda k: f"{k} 年",
+                        "month": lambda k: f"{k[5:7]} 月",
+                        "day": lambda k: f"{k[8:10]} 日",
+                        "hour": lambda k: f"{k[11:13]}:00"
+                    }[level](key)
                 buckets[key] = {
                     "key": key, "label": label,
                     "footprint": {"km": 0.0, "points": 0, "meters": 0.0},
@@ -807,7 +872,7 @@ def mix_drill(db_path: str, level: str, year: str = "", month: str = "",
                     d = dict(r)
                     t = str(d.get("datetime") or "")
                     key = t[:keylen] if len(t) >= keylen else str(d.get("date") or "")[:keylen]
-                    if not key:
+                    if not key and not all_mode:
                         continue
                     b = bucket(key)
                     b["footprint"]["points"] += 1
@@ -845,7 +910,7 @@ def mix_drill(db_path: str, level: str, year: str = "", month: str = "",
             for r in conn.execute(sql, dargs):
                 d = dict(r)
                 key = str(d.get("date") or "")[:keylen]
-                if not key:
+                if not key and not all_mode:
                     continue
                 b = bucket(key)
                 n = int(_num(d.get("point_count")))
@@ -878,7 +943,7 @@ def mix_drill(db_path: str, level: str, year: str = "", month: str = "",
             for r in conn.execute(sql, cargs):
                 d = dict(r)
                 key = str(d.get("time") or "")[:keylen]
-                if not key:
+                if not key and not all_mode:
                     continue
                 b = bucket(key)
                 kind = _category_of_channel(d.get("channel"))
@@ -927,7 +992,7 @@ def mix_drill(db_path: str, level: str, year: str = "", month: str = "",
                 sql += " WHERE " + " AND ".join(bwhere)
             for r in conn.execute(sql, bargs):
                 key = str(r["bill_time"] or "")[:keylen]
-                if not key:
+                if not key and not all_mode:
                     continue
                 b = bucket(key)
                 b["bill"]["amount"] += _num(r["amount"])
@@ -1017,6 +1082,7 @@ def mix_drill(db_path: str, level: str, year: str = "", month: str = "",
             "success": True,
             "level": level,
             "scope": {"year": str(year), "month": str(month), "date": str(date), "hour": str(hour)},
+            "user": user or "all",
             "place_field": place_col,
             "buckets": out,
             "totals": totals
@@ -1034,7 +1100,7 @@ def mix_periods(db_path: str, level: str, user: str = "",
     """查询哪些年/月/日有数据，并给出各自合计。
 
     level = year | month | day
-    start / end 为 YYYY-MM-DD（可选，闭区间）
+    start / end 为 YYYY-MM-DD（可选，闭区间；用于自定义时间段筛选）
 
     返回 items:[{key,label,
                  has:{footprint,comm,bill},        // 三类是否各有数据
@@ -1085,7 +1151,8 @@ def mix_periods(db_path: str, level: str, user: str = "",
                 params.append(str(end))
             return " AND ".join(parts)
 
-        # 足迹：日表里程 + 点表点数
+        # 足迹：日表里程 + 点表点数 + city_daily 兜底（避免仅物化表有数据的年份漏掉）
+        seen_fp_days: set[str] = set()
         if _has_table(conn, FOOTPRINT_DAILY):
             args: list = []
             where = range_clause("date", args)
@@ -1096,35 +1163,69 @@ def mix_periods(db_path: str, level: str, user: str = "",
             if where:
                 sql += " WHERE " + where
             for r in conn.execute(sql, args):
-                s = slot(str(r["date"] or "")[:10])
+                day = _day_str(r["date"])
+                s = slot(day)
                 if s["key"]:
+                    seen_fp_days.add(day)
                     s["has"]["footprint"] = True
                     s["footprint_km"] += _num(r["distance_m"]) / 1000
 
         if "date" in fp_cols:
             args = []
-            where = range_clause("date", args)
+            p_date_expr = ("COALESCE(NULLIF(date,''), substr(datetime,1,10))"
+                           if "datetime" in fp_cols else "date")
+            where = range_clause(p_date_expr, args)
             if user and "user" in fp_cols:
                 where += (" AND " if where else "") + "user = ?"
                 args.append(user)
-            sql = f"SELECT date FROM {TABLE_FOOTPRINT_POINTS}"
+            sql = f"SELECT {p_date_expr} AS d FROM {TABLE_FOOTPRINT_POINTS}"
             if where:
                 sql += " WHERE " + where
             for r in conn.execute(sql, args):
-                s = slot(str(r["date"] or "")[:10])
+                day = _day_str(r["d"])
+                s = slot(day)
                 if s["key"]:
+                    seen_fp_days.add(day)
                     s["has"]["footprint"] = True
                     s["footprint_points"] += 1
+
+        # city_daily 兜底：仅统计日表/点表没有覆盖到的日期，避免重复累加
+        CD = "footprint_city_daily"
+        if _has_table(conn, CD):
+            cd_cols = _cols(conn, CD)
+            if "date" in cd_cols and "distance_m" in cd_cols:
+                args = []
+                where = range_clause("date", args)
+                if user and "user" in cd_cols:
+                    where += (" AND " if where else "") + "user = ?"
+                    args.append(user)
+                csel = _sel(cd_cols, "date", "point_count", "distance_m")
+                sql = f"SELECT {csel} FROM {CD}"
+                if where:
+                    sql += " WHERE " + where
+                for r in conn.execute(sql, args):
+                    d = dict(r)
+                    day = _day_str(d.get("date"))
+                    if not day or day in seen_fp_days:
+                        continue
+                    s = slot(day)
+                    if s["key"]:
+                        seen_fp_days.add(day)
+                        s["has"]["footprint"] = True
+                        s["footprint_km"] += _num(d.get("distance_m")) / 1000
+                        s["footprint_points"] += int(_num(d.get("point_count")))
 
         # 通讯
         if comm and "time" in comm_cols:
             args = []
-            where = range_clause("time", args)
-            sql = f"SELECT {_date_expr('time')} AS d, traffic_usage FROM {comm}"
+            c_time_expr = ("COALESCE(NULLIF(time,''), datetime)"
+                           if "datetime" in comm_cols else "time")
+            where = range_clause(c_time_expr, args)
+            sql = f"SELECT {_date_expr(c_time_expr)} AS d, traffic_usage FROM {comm}"
             if where:
                 sql += " WHERE " + where
             for r in conn.execute(sql, args):
-                s = slot(str(r["d"] or "")[:10])
+                s = slot(_day_str(r["d"]))
                 if s["key"]:
                     s["has"]["comm"] = True
                     s["comm_count"] += 1
@@ -1138,7 +1239,7 @@ def mix_periods(db_path: str, level: str, user: str = "",
             if where:
                 sql += " WHERE " + where
             for r in conn.execute(sql, args):
-                s = slot(str(r["d"] or "")[:10])
+                s = slot(_day_str(r["d"]))
                 if s["key"]:
                     s["has"]["bill"] = True
                     s["bill_count"] += 1
@@ -1191,7 +1292,7 @@ def mix_periods(db_path: str, level: str, user: str = "",
 # ============================================================
 
 class MixOverviewView(_BaseDBView):
-    """概览：足迹+通讯+账单+分时序列+交通，一次给全（日/月/年三种粒度）。"""
+    """概览：足迹+通讯+账单+分时序列+交通，一次给全（全部/日/月/年四种粒度）。"""
 
     url = "/api/ha_data_store/mix/overview"
 
@@ -1218,7 +1319,7 @@ class MixOverviewView(_BaseDBView):
 
 
 class MixDrillView(_BaseDBView):
-    """年/月/日/时下钻：各类合计 + 地点。"""
+    """全部/年/月/日/时下钻：各类合计 + 地点（level=all 为全部数据，可按 user 指定人员）。"""
 
     url = "/api/ha_data_store/mix/drill"
 
@@ -1629,6 +1730,10 @@ class MixRebuildView(_BaseDBView):
             return rebuild_all(self._db_path, source, start, end)
 
         data = await self._exec_in_executor(hass, _run)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[mix] POST 重建日汇总 source=%s start=%s end=%s days=%d",
+                     source, start or "-", end or "-", len(days))
         return self.json(data)
 
 

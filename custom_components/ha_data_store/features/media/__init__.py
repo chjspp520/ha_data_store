@@ -34,8 +34,10 @@ import logging
 _LOGGER = logging.getLogger(__name__)
 
 import json
+import os
 import sqlite3
 from datetime import datetime
+from urllib.parse import unquote
 
 from aiohttp import web
 from homeassistant.core import HomeAssistant
@@ -123,6 +125,8 @@ class MediaPlaylistView(_BaseDBView):
     async def post(self, request: web.Request) -> web.Response:
         hass: HomeAssistant = request.app["hass"]
         if (resp := self._check_api_enabled(request)):
+            return resp
+        if (resp := self._check_db_edit_enabled(hass)):
             return resp
         db_path = self._db_path
         try:
@@ -215,6 +219,8 @@ class MediaPlaylistItemView(_BaseDBView):
         hass: HomeAssistant = request.app["hass"]
         if (resp := self._check_api_enabled(request)):
             return resp
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
         db_path = self._db_path
         playlist_id = request.match_info["playlist_id"]
         refresh_meta = request.query.get("refresh_meta", "").strip().lower() in ("true", "1")
@@ -303,6 +309,8 @@ class MediaPlaylistItemView(_BaseDBView):
         hass: HomeAssistant = request.app["hass"]
         if (resp := self._check_api_enabled(request)):
             return resp
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
         db_path = self._db_path
         playlist_id = request.match_info["playlist_id"]
 
@@ -325,9 +333,11 @@ class MediaPlaylistItemView(_BaseDBView):
 
 
 class MediaSongsView(_BaseDBView):
-    """向播放列表添加歌曲。
+    """向播放列表添加歌曲（支持单首或批量 items/media_content_ids）。
     POST /api/ha_data_store/media/playlists/{playlist_id}/songs
     Body: { "media_content_id": "...", "media_type": "music", "sort_order": 0, "title": "..." }
+      或 { "items": [{"media_content_id": "...", "title": "..."}, ...] }
+      或 { "media_content_ids": ["...", "..."] }
     """
 
     url = "/api/ha_data_store/media/playlists/{playlist_id}/songs"
@@ -339,20 +349,59 @@ class MediaSongsView(_BaseDBView):
         hass: HomeAssistant = request.app["hass"]
         if (resp := self._check_api_enabled(request)):
             return resp
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
         db_path = self._db_path
         playlist_id = request.match_info["playlist_id"]
         try:
             body = await request.json()
         except Exception:
             return self.json({"success": False, "error": "请求体需为 JSON"}, status_code=400)
+        if not isinstance(body, dict):
+            return self.json({"success": False, "error": "请求体需为 JSON 对象"}, status_code=400)
 
-        media_content_id = (body.get("media_content_id") or "").strip()
-        if not media_content_id:
+        raw_items = body.get("items")
+        if isinstance(raw_items, list):
+            source_items = raw_items
+        elif isinstance(body.get("media_content_ids"), list):
+            source_items = [{"media_content_id": x} for x in body.get("media_content_ids") or []]
+        else:
+            source_items = [{
+                "media_content_id": body.get("media_content_id"),
+                "media_type": body.get("media_type", "music"),
+                "title": body.get("title", ""),
+                "sort_order": body.get("sort_order"),
+                "extra": body.get("extra", {}),
+            }]
+
+        items = []
+        for raw in source_items:
+            if isinstance(raw, str):
+                raw = {"media_content_id": raw}
+            if not isinstance(raw, dict):
+                continue
+            mid = str(raw.get("media_content_id") or "").strip()
+            if not mid:
+                continue
+            title = str(raw.get("title") or "").strip()
+            if not title:
+                try:
+                    base = unquote(mid.rstrip("/").split("/")[-1])
+                    title = os.path.splitext(base)[0]
+                except Exception:  # noqa: BLE001
+                    title = ""
+            extra_raw = raw.get("extra", {})
+            extra = (json.dumps(extra_raw, ensure_ascii=False)
+                     if isinstance(extra_raw, (dict, list)) else "{}")
+            items.append({
+                "media_content_id": mid,
+                "media_type": str(raw.get("media_type") or "music"),
+                "title": title,
+                "sort_order": raw.get("sort_order"),
+                "extra": extra,
+            })
+        if not items:
             return self.json({"success": False, "error": "media_content_id 必填"}, status_code=400)
-        media_type = body.get("media_type", "music")
-        title = body.get("title", "")
-        extra_raw = body.get("extra", {})
-        extra = json.dumps(extra_raw, ensure_ascii=False) if isinstance(extra_raw, (dict, list)) else "{}"
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         def _add():
@@ -364,24 +413,43 @@ class MediaSongsView(_BaseDBView):
                 ).fetchone()
                 if not row:
                     return {"success": False, "error": "播放列表不存在"}
-                # sort_order 未传则取当前最大值+1
-                sort_order = body.get("sort_order")
-                if sort_order is None:
-                    max_row = conn.execute(
-                        f"SELECT MAX(sort_order) FROM {TABLE_MEDIA_SONGS} WHERE playlist_id = ?",
-                        (playlist_id,),
-                    ).fetchone()
-                    sort_order = (max_row[0] or -1) + 1
-                cur = conn.execute(
-                    f"INSERT INTO {TABLE_MEDIA_SONGS} "
-                    f"(playlist_id, sort_order, media_content_id, media_type, title, "
-                    f"has_cover, has_lyrics, extra, created_at, updated_at) "
-                    f"VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)",
-                    (playlist_id, int(sort_order), media_content_id, media_type, title,
-                     extra, now, now),
-                )
+                max_row = conn.execute(
+                    f"SELECT MAX(sort_order) FROM {TABLE_MEDIA_SONGS} WHERE playlist_id = ?",
+                    (playlist_id,),
+                ).fetchone()
+                next_order = (max_row[0] if max_row and max_row[0] is not None else -1) + 1
+                ids = []
+                song_rows = []
+                for item in items:
+                    so = item.get("sort_order")
+                    if so is None:
+                        sort_order = next_order
+                    else:
+                        try:
+                            sort_order = int(so)
+                        except (TypeError, ValueError):
+                            sort_order = next_order
+                    next_order = max(next_order, sort_order + 1)
+                    cur = conn.execute(
+                        f"INSERT INTO {TABLE_MEDIA_SONGS} "
+                        f"(playlist_id, sort_order, media_content_id, media_type, title, "
+                        f"has_cover, has_lyrics, extra, created_at, updated_at) "
+                        f"VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)",
+                        (playlist_id, sort_order, item["media_content_id"],
+                         item["media_type"], item["title"], item["extra"], now, now),
+                    )
+                    ids.append(cur.lastrowid)
+                    song_rows.append({"id": cur.lastrowid, "sort_order": sort_order})
                 conn.commit()
-                return {"success": True, "id": cur.lastrowid, "sort_order": int(sort_order)}
+                return {
+                    "success": True,
+                    "count": len(ids),
+                    "ids": ids,
+                    "songs": song_rows,
+                    "id": ids[0] if len(ids) == 1 else None,
+                    "sort_order": song_rows[0]["sort_order"] if song_rows else 0,
+                    "message": f"已添加 {len(ids)} 首歌曲",
+                }
             except Exception as exc:
                 return {"success": False, "error": _safe_error(exc)}
             finally:
@@ -407,6 +475,8 @@ class MediaSongItemView(_BaseDBView):
     async def put(self, request: web.Request, song_id: str = "") -> web.Response:
         hass: HomeAssistant = request.app["hass"]
         if (resp := self._check_api_enabled(request)):
+            return resp
+        if (resp := self._check_db_edit_enabled(hass)):
             return resp
         db_path = self._db_path
         song_id = request.match_info["song_id"]
@@ -476,6 +546,8 @@ class MediaSongItemView(_BaseDBView):
     async def delete(self, request: web.Request, song_id: str = "") -> web.Response:
         hass: HomeAssistant = request.app["hass"]
         if (resp := self._check_api_enabled(request)):
+            return resp
+        if (resp := self._check_db_edit_enabled(hass)):
             return resp
         db_path = self._db_path
         song_id = request.match_info["song_id"]
@@ -640,25 +712,40 @@ class MediaQueueView(_BaseDBView):
             body = await request.json()
         except Exception:
             return self.json({"success": False, "error": "请求体需为 JSON"}, status_code=400)
+        if not isinstance(body, dict):
+            return self.json({"success": False, "error": "请求体需为 JSON 对象"}, status_code=400)
 
-        entity_id = (body.get("entity_id") or "").strip()
-        tracks = body.get("tracks", [])
-        current_index = int(body.get("current_index", 0))
-        is_active = 1 if body.get("is_active", True) else 0
-
+        entity_id = str(body.get("entity_id") or "").strip()
         if not entity_id:
             return self.json({"success": False, "error": "entity_id 必填"}, status_code=400)
+        tracks = body.get("tracks", [])
+        if tracks is None:
+            tracks = []
+        if not isinstance(tracks, list):
+            return self.json({"success": False, "error": "tracks 必须是数组"}, status_code=400)
+        try:
+            current_index = int(body.get("current_index", 0))
+        except (TypeError, ValueError):
+            return self.json({"success": False, "error": "current_index 必须是整数"}, status_code=400)
+        if tracks:
+            current_index = max(0, min(current_index, len(tracks) - 1))
+        else:
+            current_index = 0
+        is_active = 1 if body.get("is_active", True) else 0
 
         _mq_log = _log_local()
         if _mq_log:
             _mq_log.info("[media_queue] POST 设置队列 entity=%s tracks=%d current_index=%d is_active=%d",
-                     entity_id, len(tracks) if isinstance(tracks, list) else 0, current_index, is_active)
+                     entity_id, len(tracks), current_index, is_active)
 
         now = __import__('datetime').datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        tracks_json = json.dumps(tracks, ensure_ascii=False)
+        try:
+            tracks_json = json.dumps(tracks, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return self.json({"success": False, "error": "tracks 无法序列化为 JSON"}, status_code=400)
 
         def _save():
-            conn = sqlite3.connect(self._db_path)
+            conn = sqlite3.connect(self._db_path, timeout=30)
             try:
                 conn.execute(
                     f"INSERT OR REPLACE INTO {TABLE_MEDIA_QUEUE} "
@@ -666,6 +753,11 @@ class MediaQueueView(_BaseDBView):
                     f"VALUES (?, ?, ?, ?, ?, ?)",
                     (entity_id, tracks_json, current_index, is_active, now, now),
                 )
+                if not is_active:
+                    conn.execute(
+                        f"DELETE FROM {TABLE_MEDIA_NOW_PLAYING} WHERE entity_id = ?",
+                        (entity_id,),
+                    )
                 conn.commit()
                 return {"success": True, "message": "队列已设置"}
             finally:
@@ -690,11 +782,15 @@ class MediaQueueView(_BaseDBView):
             _mq_log.info("[media_queue] DELETE 停止队列 entity=%s", entity_id)
 
         def _stop():
-            conn = sqlite3.connect(self._db_path)
+            conn = sqlite3.connect(self._db_path, timeout=30)
             try:
                 conn.execute(
                     f"UPDATE {TABLE_MEDIA_QUEUE} SET is_active = 0, updated_at = ? WHERE entity_id = ?",
                     (__import__('datetime').datetime.now().strftime("%Y-%m-%d %H:%M:%S"), entity_id),
+                )
+                conn.execute(
+                    f"DELETE FROM {TABLE_MEDIA_NOW_PLAYING} WHERE entity_id = ?",
+                    (entity_id,),
                 )
                 conn.commit()
             finally:

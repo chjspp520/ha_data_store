@@ -142,6 +142,20 @@
   // ---------------------------------------------------------------- 面板
   function panelHTML() {
     return `
+      <div class="section" id="phAutoSettings">
+        <div class="eg-head">
+          <h3>⚙️ 自动计算设置 <span class="hint">健康坐标自动回填</span></h3>
+          <div class="eg-head-actions">
+            <button class="btn-accent" id="phMetricsToggle" onclick="HealthUI.toggleMetrics()">📊 指标字典</button>
+            <button class="btn-accent" id="phMaintToggle" onclick="HealthUI.toggleMaint()">🛠 数据维护</button>
+          </div>
+        </div>
+        <div class="hint" style="line-height:1.75;margin-bottom:8px">
+          只控制自动触发：健康数据上报后是否自动用「一生足迹」回填 <code>ph_samples</code> / <code>ph_workouts</code> 的坐标与省市区县（只补空缺，默认开启，<b>按用户独立设置</b>）。<br>
+          手动历史坐标回填请到「👣 一生足迹 → 维护 → 位置回填」（目标类型选「健康」）。
+        </div>
+        <div id="phAutoGeoList" class="mod-auto-grid"></div>
+      </div>
       <div class="section">
         <div class="eg-head">
           <h3>❤️ 个人健康用户</h3>
@@ -152,68 +166,67 @@
         <div class="hint">每个用户有独立上报地址；点「＋ 新增用户」直接在表格顶部加一行；出生日期必填，老用户为空请点「编辑」补全。点「编辑」「数据源」在该行下方展开，再点收起。</div>
         <div id="phUserList" style="margin-top:8px"></div>
       </div>
-      <div class="section">
-        <div class="eg-head">
-          <h3>📊 指标字典</h3>
-          <div class="eg-head-actions">
-            <button class="btn-green" onclick="HealthUI.startMetricCreate()">＋ 新增指标</button>
+      <div class="section" id="phMetricSection" style="display:none">
+        <div class="eg-editor-card">
+          <h4 class="eg-editor-title">📊 指标字典 <span class="hint" style="font-weight:400">编辑 / 阈值矩阵 / 新增指标</span></h4>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <span class="hint" style="margin:0">点「编辑」可改标题、单位、聚合方式、阈值矩阵；有样本的指标删除时只会停用。</span>
+            <button class="btn-green" style="margin-left:auto" onclick="HealthUI.startMetricCreate()">＋ 新增指标</button>
           </div>
-        </div>
-        <div class="hint">点「编辑」可改标题、单位、聚合方式、阈值矩阵；有样本的指标删除时只会停用。</div>
-        <div id="phMetricList" style="margin-top:8px"></div>
-        <div id="phMetricForm" style="display:none">
-          <div class="ph-msec">
-            <div class="ph-msec-title">基础信息</div>
-            <div class="ph-mgrid ph-mgrid-basic">
-              <div class="ph-mfield"><label>key</label><input id="phMKey" placeholder="custom_metric"></div>
-              <div class="ph-mfield"><label>标题</label><input id="phMTitle" placeholder="如：体重"></div>
-              <div class="ph-mfield"><label>单位</label><input id="phMUnit" placeholder="kg / 次"></div>
-              <div class="ph-mfield"><label>分类</label><select id="phMCategory">
-                <option value="activity">活动</option><option value="vitals">体征</option>
-                <option value="sleep">睡眠</option><option value="body">身体</option>
-                <option value="lifestyle">生活</option><option value="custom">其它</option>
-              </select></div>
-            </div>
-            <div class="ph-mgrid ph-mgrid-opts">
-              <div class="ph-mfield"><label>聚合方式（agg）</label><select id="phMAgg">
-                <option value="avg">avg · 平均</option><option value="sum">sum · 求和</option><option value="last">last · 最后一条</option>
-                <option value="min">min · 最小值</option><option value="max">max · 最大值</option><option value="count">count · 计数</option>
-                <option value="duration">duration · 时长</option><option value="bool_sum">bool_sum · 布尔累计</option>
-              </select></div>
-              <div class="ph-mfield"><label>小数位</label><input id="phMDecimals" type="number" min="0" max="4" value="0"></div>
-              <div class="ph-mfield"><label>图标</label><input id="phMIcon" placeholder="mdi:chart-line"></div>
-              <div class="ph-mfield"><label>颜色</label><input id="phMColor" type="color" value="#4CAF50"></div>
-              <div class="ph-mchecks">
-                <label><input type="checkbox" id="phMCard"> 首页</label>
-                <label><input type="checkbox" id="phMDerived"> 派生</label>
-              </div>
-            </div>
+          <div id="phMetricList"></div>
+          <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn-accent" onclick="HealthUI.dedupe()">清理重复样本</button>
+            <button class="btn-accent" type="button" style="margin-left:auto" onclick="HealthUI.toggleMetrics(false)">关闭</button>
           </div>
-          <div class="ph-msec">
-            <div class="ph-matrix-head">
-              <b>阈值矩阵</b>
-              <button class="btn-accent ph-maddref" onclick="HealthUI.addRefRow({})">＋ 阈值行</button>
-            </div>
-            <div class="ph-matrix-hint">年龄段按「年龄≥ / 年龄&lt;（岁）」匹配；0–121 表示全年龄。gender=* 通用，阶段仅给无生日老用户兜底。</div>
-            <div id="phRefRows"></div>
-          </div>
-          <div class="ph-mfoot">
-            <button class="btn-accent" onclick="HealthUI.closeMetricForm()">关闭</button>
-            <button class="btn-accent" onclick="HealthUI.saveMetricRefs()">保存阈值</button>
-            <button class="btn-green" onclick="HealthUI.saveMetric()">保存指标</button>
-          </div>
-        </div>
-        <div style="margin-top:8px">
-          <button class="btn-accent" onclick="HealthUI.rebuild()">重建日汇总</button>
-          <button class="btn-accent" onclick="HealthUI.dedupe()">清理重复样本</button>
         </div>
       </div>
-      <details class="section">
-        <summary>
-          <span class="eg-head">
-            <span style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;font-size:14px;color:var(--accent)">🛠 数据维护 <span class="hint">年龄回填 / 状态重算</span></span>
-          </span>
-        </summary>
+
+      <!-- 指标新增/编辑表单（独立隐藏区，点击「＋ 新增指标 / 编辑」由 HdsModal 弹窗打开） -->
+      <div id="phMetricForm" style="display:none">
+        <div class="ph-msec">
+          <div class="ph-msec-title">基础信息</div>
+          <div class="ph-mgrid ph-mgrid-basic">
+            <div class="ph-mfield"><label>key</label><input id="phMKey" placeholder="custom_metric"></div>
+            <div class="ph-mfield"><label>标题</label><input id="phMTitle" placeholder="如：体重"></div>
+            <div class="ph-mfield"><label>单位</label><input id="phMUnit" placeholder="kg / 次"></div>
+            <div class="ph-mfield"><label>分类</label><select id="phMCategory">
+              <option value="activity">活动</option><option value="vitals">体征</option>
+              <option value="sleep">睡眠</option><option value="body">身体</option>
+              <option value="lifestyle">生活</option><option value="custom">其它</option>
+            </select></div>
+          </div>
+          <div class="ph-mgrid ph-mgrid-opts">
+            <div class="ph-mfield"><label>聚合方式（agg）</label><select id="phMAgg">
+              <option value="avg">avg · 平均</option><option value="sum">sum · 求和</option><option value="last">last · 最后一条</option>
+              <option value="min">min · 最小值</option><option value="max">max · 最大值</option><option value="count">count · 计数</option>
+              <option value="duration">duration · 时长</option><option value="bool_sum">bool_sum · 布尔累计</option>
+            </select></div>
+            <div class="ph-mfield"><label>小数位</label><input id="phMDecimals" type="number" min="0" max="4" value="0"></div>
+            <div class="ph-mfield"><label>图标</label><input id="phMIcon" placeholder="mdi:chart-line" data-icon-picker="1"></div>
+            <div class="ph-mfield"><label>颜色</label><input id="phMColor" type="color" value="#4CAF50"></div>
+            <div class="ph-mchecks">
+              <label><input type="checkbox" id="phMCard"> 首页</label>
+              <label><input type="checkbox" id="phMDerived"> 派生</label>
+            </div>
+          </div>
+        </div>
+        <div class="ph-msec">
+          <div class="ph-matrix-head">
+            <b>阈值矩阵</b>
+            <button class="btn-accent ph-maddref" onclick="HealthUI.addRefRow({})">＋ 阈值行</button>
+          </div>
+          <div class="ph-matrix-hint">年龄段按「年龄≥ / 年龄&lt;（岁）」匹配；0–121 表示全年龄。gender=* 通用，阶段仅给无生日老用户兜底。</div>
+          <div id="phRefRows"></div>
+        </div>
+        <div class="ph-mfoot">
+          <button class="btn-accent" onclick="HealthUI.closeMetricForm()">关闭</button>
+          <button class="btn-accent" onclick="HealthUI.saveMetricRefs()">保存阈值</button>
+          <button class="btn-green" onclick="HealthUI.saveMetric()">保存指标</button>
+        </div>
+      </div>
+      <div class="section" id="phMaintSection" style="display:none">
+        <div class="eg-editor-card">
+        <h4 class="eg-editor-title">🛠 数据维护 <span class="hint" style="font-weight:400">年龄回填 / 状态重算</span></h4>
         <div class="hint">改阈值/出生日期不会自动重算。年龄维护会按出生日期 + 样本日期回填年龄并强制重写状态；「全部重算」逐行重写（结果相同也写），「重算待更新」只写指纹不一致的行。只更新年龄/状态列，不动原始数据。</div>
         <div class="form-grid" style="grid-template-columns:repeat(auto-fit, minmax(160px, 1fr));margin-top:10px;align-items:end">
           <div><label>开始</label><input id="phRbFrom" type="date"></div>
@@ -226,7 +239,12 @@
           </div>
         </div>
         <div id="phRbStatus" class="hint" style="margin-top:6px"></div>
-      </details>
+        <div class="bridge-form-footer" style="margin-top:12px">
+          <button class="btn-green" type="button" onclick="HealthUI.rebuild()">重建日汇总</button>
+          <button class="btn-accent" type="button" onclick="HealthUI.toggleMaint(false)">关闭</button>
+        </div>
+        </div>
+      </div>
       <details class="section">
         <summary>
           <span class="eg-head">
@@ -250,8 +268,43 @@
     await loadUserSourceCounts();
     renderUsers();
     renderPostExample();
+    renderAutoGeoList();
     if (typeof setSubTabBadge === "function") {
       try { setSubTabBadge("health", state.users.length); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function renderAutoGeoList() {
+    const box = document.getElementById("phAutoGeoList");
+    if (!box) return;
+    const users = state.users || [];
+    if (!users.length) {
+      box.innerHTML = '<span class="hint">暂无健康用户；创建用户后可为每个人单独设置是否自动回填坐标。</span>';
+      return;
+    }
+    box.innerHTML = users.map((u) => {
+      const pk = String(u.person_key || "");
+      const name = u.name || pk;
+      return `<label class="mod-auto-item" title="该用户健康上报后自动回填坐标与省市县">
+        <span class="mod-auto-head"><input type="checkbox" ${u.auto_geo ? "checked" : ""} onchange="HealthUI.toggleAutoGeo('${escJs(pk)}', this.checked)">
+          <span>${esc(name)}</span><span class="hint" style="margin:0;font-weight:400">（${esc(pk)}）</span>
+        </span>
+        <span class="mod-auto-desc">${u.auto_geo ? "已开启" : "已关闭"}：上报后自动回填 ph_samples / ph_workouts 的坐标与省市区县（仅补空缺）。</span>
+      </label>`;
+    }).join("");
+  }
+
+  async function toggleAutoGeo(person, enabled) {
+    if (!person) return;
+    try {
+      await ensurePageKey();
+      const j = await postJSON(`${API}/users`, { person_key: person, auto_geo: !!enabled });
+      toast(j.message || (j.success ? "自动回填坐标设置已保存" : (j.error || "保存失败")), !!j.success);
+      if (j.success) await loadUsers();
+      else renderAutoGeoList();
+    } catch (e) {
+      toast("保存失败：" + e, false);
+      renderAutoGeoList();
     }
   }
 
@@ -347,12 +400,19 @@
   // ---------------- 行内展开：用户编辑 / 数据源 ----------------
   function reportUrlHTML(u) {
     if (!u || !u.token) return "";
+    const sample = '[{"metric":"steps","ts":"2026-12-08 07:00:00","value":1}]';
     return `<div class="ph-report-url">
       <span class="ph-report-label">上报地址</span>
       <code>${esc(postUrlTemplate(u.token))}</code>
-      <button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="HealthUI.copyUrl('${escJs(u.token)}')">复制</button>
-      <button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="HealthUI.rotateToken('${escJs(u.person_key)}')">重置</button>
-    </div>`;
+      <button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="HealthUI.copyUrl('${escJs(u.token)}')">📋 复制地址</button>
+      <button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="HealthUI.rotateToken('${escJs(u.person_key)}')">🔄 重置 token</button>
+    </div>
+    <div class="ph-report-url" style="border-bottom:none;margin:-4px 0 4px;padding-bottom:4px">
+      <span class="ph-report-label">请求体示例</span>
+      <code>${esc(sample)}</code>
+      <button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="HealthUI.copyText('${escJs(sample)}')">📋 复制示例</button>
+    </div>
+    <div class="hint" style="margin:0 0 8px;line-height:1.7">把 <code>&lt;你的key&gt;</code> 替换为自己配置好权限的 API Key 即可上报；支持数组批量提交，<code>metric</code>、<code>ts</code>（无时区，日期与时间用空格，如 <code>2026-12-08 07:00:00</code>）、<code>value</code> 必填，可选 <code>unit</code> / <code>source</code>。</div>`;
   }
 
   function userFormHTML(u) {
@@ -595,14 +655,14 @@
     if (!u) { box.textContent = "创建用户后在这里显示上报地址。"; return; }
     const url = postUrlTemplate(u.token);
     const sample = [
-      { metric: "steps", start: "2026-12-08T06:53:00+08:00", end: "2026-12-08T06:53:00+08:00", value: 12, unit: "count" },
-      { metric: "weight", ts: "2026-12-08T07:10:00+08:00", value: 70.2, unit: "kg" },
+      { metric: "steps", start: "2026-12-08 06:53:00", end: "2026-12-08 06:53:00", value: 12, unit: "count" },
+      { metric: "weight", ts: "2026-12-08 07:10:00", value: 70.2, unit: "kg" },
     ];
     box.innerHTML = `<div style="font-size:12px;line-height:1.8">`
       + `用户：<b>${esc(u.name)}</b>（${esc(u.person_key)}）<br>`
       + `上报地址：<code>${esc(url)}</code> <button class="btn-accent" style="font-size:11px;padding:1px 6px" onclick="HealthUI.copyUrl('${escJs(u.token)}')">复制</button><br>`
       + '<span style="color:#e6a23c">使用前请把 <code>&lt;你的key&gt;</code> 替换为自己配置好权限的 API Key。</span><br>'
-      + `curl：<code>curl -X POST '${esc(url)}' -H 'Content-Type: application/json' -d '[{"metric":"steps","ts":"2026-12-08T07:00:00+08:00","value":1}]'</code>`
+      + `curl：<code>curl -X POST '${esc(url)}' -H 'Content-Type: application/json' -d '[{"metric":"steps","ts":"2026-12-08 07:00:00","value":1}]'</code>`
       + `</div><pre style="white-space:pre-wrap;margin:6px 0;background:#0d1117;padding:8px;border-radius:6px;font-size:11px">${esc(JSON.stringify(sample, null, 2))}</pre>`
       + `<div style="margin-top:6px"><button class="btn-green" onclick="HealthUI.testPost('${escJs(u.token)}')">测试上报</button></div>`;
   }
@@ -714,6 +774,12 @@
     copy(String(token));
   }
 
+  // 复制任意文本（如请求体示例）
+  function copyText(text) {
+    if (!text) return;
+    copy(String(text));
+  }
+
   async function rotateToken(personKey) {
     if (!await HdsDialog.confirm(`重置「${personKey}」的上报地址？旧地址会立即失效。`)) return;
     const j = await postJSON(`${API}/users/token`, { person: personKey });
@@ -728,10 +794,16 @@
     if (j.success) { invalidateUserCache(); state.editKey = ""; state.userEditorOpen = false; state.openSourcePerson = ""; await loadUsers(); }
   }
 
+  function phLocalTs(d) {
+    const p = (n) => String(n).padStart(2, "0");
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate())
+      + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+
   async function testPost(token) {
     const sample = [{
       metric: "steps",
-      ts: new Date().toISOString(),
+      ts: phLocalTs(new Date()),
       value: 1,
       unit: "count",
       source: "db_viewer_test",
@@ -742,6 +814,34 @@
   }
 
   // ---------------------------------------------------------------- 指标
+  // 📊 指标字典：整块以弹窗打开（顶部「📊 指标字典」按钮触发）
+  function toggleMetrics(show) {
+    const sec = document.getElementById("phMetricSection");
+    const btn = document.getElementById("phMetricsToggle");
+    if (!sec) return;
+    if (typeof HdsModal !== "undefined" && HdsModal) {
+      const willShow = (show === undefined) ? !HdsModal.hasNode(sec) : !!show;
+      if (!willShow) {
+        if (HdsModal.hasNode(sec)) HdsModal.close();
+        else sec.style.display = "none";
+        if (btn) btn.textContent = "📊 指标字典";
+        return;
+      }
+      sec.style.display = "";
+      if (btn) btn.textContent = "✕ 收起指标";
+      HdsModal.open({
+        title: "📊 指标字典",
+        width: 1100,
+        nodes: [sec],
+        onClose: function () { sec.style.display = "none"; if (btn) btn.textContent = "📊 指标字典"; },
+      });
+      return;
+    }
+    const willShow = (show === undefined) ? (sec.style.display === "none") : !!show;
+    sec.style.display = willShow ? "" : "none";
+    if (btn) btn.textContent = willShow ? "✕ 收起指标" : "📊 指标字典";
+  }
+
   function metricFormShow(show) {
     const box = document.getElementById("phMetricForm");
     if (!box) return;
@@ -753,11 +853,15 @@
       }
       const myKey = state.metricEditKey;
       const title = myKey ? ("编辑指标：" + myKey) : "新增指标";
+      // 若从「指标字典」弹窗里打开表单，关闭表单后自动回到指标字典弹窗
+      const metricsSec = document.getElementById("phMetricSection");
+      const reopenMetrics = !!(metricsSec && HdsModal.hasNode(metricsSec));
       box.style.display = "block";
       HdsModal.open({
         title: title, width: 920, nodes: [box],
         onClose: function () {
           if (state.metricEditKey === myKey) state.metricEditKey = "";
+          if (reopenMetrics) { try { toggleMetrics(true); } catch (e) { /* ignore */ } }
         },
       });
       return;
@@ -1507,6 +1611,36 @@
     document.head.appendChild(st);
   }
 
+  // 🛠 数据维护：弹窗展示（年龄回填 / 状态重算）
+  function toggleMaint(show) {
+    const sec = document.getElementById("phMaintSection");
+    const btn = document.getElementById("phMaintToggle");
+    if (!sec) return;
+    const openLabel = "🛠 数据维护";
+    const closeLabel = "✕ 收起维护";
+    if (typeof HdsModal !== "undefined" && HdsModal) {
+      const willShow = (show === undefined) ? !HdsModal.hasNode(sec) : !!show;
+      if (!willShow) {
+        if (HdsModal.hasNode(sec)) HdsModal.close();
+        else sec.style.display = "none";
+        if (btn) btn.textContent = openLabel;
+        return;
+      }
+      sec.style.display = "";
+      if (btn) btn.textContent = closeLabel;
+      HdsModal.open({
+        title: "🛠 数据维护",
+        width: 900,
+        nodes: [sec],
+        onClose: function () { sec.style.display = "none"; if (btn) btn.textContent = openLabel; },
+      });
+      return;
+    }
+    const willShow = (show === undefined) ? (sec.style.display === "none") : !!show;
+    sec.style.display = willShow ? "" : "none";
+    if (btn) btn.textContent = willShow ? closeLabel : openLabel;
+  }
+
   async function mount() {
     const panel = document.getElementById("sub-health");
     if (!panel) return;
@@ -1526,10 +1660,10 @@
 
   window.HealthUI = {
     mount, onTypeChange, generateUrl,
-    saveUser, startCreate, resetForm, editUser, selectUser, copyUrl, copyToken, rotateToken, deleteUser, testPost,
-    saveNewUser, cancelNewUser,
+    saveUser, startCreate, resetForm, editUser, selectUser, copyUrl, copyToken, copyText, rotateToken, deleteUser, testPost,
+    saveNewUser, cancelNewUser, toggleAutoGeo,
     editMetric, startMetricCreate, closeMetricForm, addRefRow, saveMetric, saveMetricRefs, deleteMetric,
-    rebuildStatus, maintainAges, showSources, onSourceModeChange, saveSource, deleteSource, editSource, cancelSourceEdit,
+    rebuildStatus, maintainAges, toggleMaint, toggleMetrics, showSources, onSourceModeChange, saveSource, deleteSource, editSource, cancelSourceEdit,
     loadReplaceRules, saveReplaceRules, restoreReplace,
     rebuild, dedupe,
   };

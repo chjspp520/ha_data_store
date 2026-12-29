@@ -7,6 +7,7 @@ from aiohttp import web
 from homeassistant.core import HomeAssistant
 
 from ...core.api_base import _BaseDBView, _safe_error
+from ...core.utils.logger import get_logger as _log_local
 from .metrics import (
     delete_metric_sync,
     get_schema_catalog_sync,
@@ -77,6 +78,11 @@ class MetricsListView(_BaseDBView):
         except Exception as exc:
             _LOGGER.exception("保存指标失败")
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[metrics] POST 保存指标 metric_id=%s name=%s",
+                     (metric or {}).get("metric_id", "") if isinstance(metric, dict) else "",
+                     (metric or {}).get("name", "") if isinstance(metric, dict) else "")
         return self.json({"success": True, "metric": metric})
 
     async def delete(self, request: web.Request) -> web.Response:
@@ -99,6 +105,9 @@ class MetricsListView(_BaseDBView):
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=400)
         if not ok:
             return self.json({"success": False, "error": f"指标不存在: {metric_id}"}, status_code=404)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[metrics] DELETE 删除指标 metric_id=%s", metric_id)
         return self.json({"success": True, "metric_id": metric_id})
 
 
@@ -214,4 +223,8 @@ class MetricsSyncView(_BaseDBView):
             _LOGGER.debug("http_api.py:9646 忽略异常: %s", exc)
         changed = await self._exec_in_executor(hass, sync_builtin_metrics_sync, db_path, reset)
         count = len(await self._exec_in_executor(hass, list_metrics_sync, db_path))
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[metrics] POST 同步内置指标 reset=%s changed=%d count=%d",
+                     bool(reset), changed, count)
         return self.json({"success": True, "changed": changed, "count": count})

@@ -1,17 +1,22 @@
 """辅助元素网络动作与状态同步。
 
 - 网络辅助元素（net_switch / net_number / net_select / net_button / net_text）
-  在用户操作实体时由集成向配置的 URL 发送 HTTP JSON 请求；
-- 每个请求体单独配置响应成功判定：从响应 JSON 的「节点 + 字段」取值，与期望值
-  （文本）比较，相等且 HTTP 2xx 才算操作成功；不满足则回滚乐观状态并记录 last_error；
-- 请求体只支持一个动态占位符 {{ value }}；开关 on/off、按钮按下分别独立请求体；
-  数值/下拉/文本除默认请求体外，还可按「特定值」单独配置请求体；
-- 可选从成功响应的 state_path 回写状态，或后台定时 GET 同步（连续失败达到阈值置 unavailable）；
+  在用户操作实体时由集成向配置的 URL 发送 HTTP POST 请求；
+- 请求体可选发送：支持 JSON / 表单（x-www-form-urlencoded）/ 纯文本 / 自定义 Content-Type，
+  每个动作（及特定值/下拉选项）可独立配置；
+- 每个请求体单独配置响应成功判定：JSON 节点字段、HTTP 2xx（可指定状态码）、响应文本
+  （等于/包含/正则）；不满足则回滚乐观状态并记录 last_error；
+- URL / 请求头值 / 请求体均支持 HA Jinja2 表达式（{{ ... }} / {% if %} 等）；
+  开关 on/off、按钮按下分别独立请求体；数值/下拉/文本除默认请求体外，还可按「特定值/选项」单独配置；
+- 可选从成功响应回写状态（JSON 路径 / 整段文本 / 正则），或后台定时 GET 同步
+  （连续失败达到阈值置 unavailable）；
 - 兼容上一版已保存配置（无 actions 的旧 network 结构会在读取时自动迁移）。
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import json
 import logging
 import math
@@ -47,16 +52,16 @@ NET_HELPER_DOMAINS: dict[str, str] = {
     "net_text": "text",
 }
 NET_SOURCE_TYPES = frozenset(NET_HELPER_DOMAINS)
-NET_TEMPLATE_VARS = frozenset({"value"})
+NET_TEMPLATE_VARS = frozenset({"value", "date", "time", "datetime", "timestamp", "timestamp_ms"})
 SECRET_MASK = "***"
 
 DEFAULT_SWITCH_ON_BODY = '{"state": "on"}'
 DEFAULT_SWITCH_OFF_BODY = '{"state": "off"}'
 DEFAULT_BUTTON_BODY = '{"action": "press"}'
 DEFAULT_BODY_TEMPLATES: dict[str, str] = {
-    "number": '{"value": {{ value }}}',
-    "select": '{"value": "{{ value }}"}',
-    "text": '{"value": "{{ value }}"}',
+    "number": '{"value": {{ value_json }}}',
+    "select": '{"value": {{ value_json }}}',
+    "text": '{"value": {{ value_json }}}',
 }
 
 DEFAULT_TIMEOUT = 10.0
@@ -69,7 +74,10 @@ DEFAULT_POLL_FAIL_THRESHOLD = 3
 MAX_BODY_LEN = 8000
 RESPONSE_MAX_BYTES = 64 * 1024
 HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
-_PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+CONTENT_TYPE_RE = re.compile(
+    r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+(?:\s*;\s*[^;\r\n]+)*$")
+STATE_SOURCES = frozenset({"json", "text", "regex"})
+TEXT_SUCCESS_OPS = frozenset({"equals", "contains", "regex"})
 _URL_SENSITIVE_RE = re.compile(r"([?&](?:key|token|access_token|secret|password|pwd)=)[^&]*", re.I)
 
 
@@ -125,6 +133,27 @@ def redact_url(url: str) -> str:
     return _URL_SENSITIVE_RE.sub(r"\1***", s)
 
 
+def _normalize_content_type(raw: Any) -> str:
+    """规范化动作请求的 Content-Type；空串表示自动（沿用全局请求头，否则 JSON）。"""
+    ct = str(raw or "").strip()
+    if not ct:
+        return ""
+    if len(ct) > 200 or ("\r" in ct) or ("\n" in ct) or not CONTENT_TYPE_RE.match(ct):
+        raise ValueError(
+            "Content-Type 格式非法（示例：application/json、"
+            "application/x-www-form-urlencoded、text/plain）")
+    return ct
+
+
+def _normalize_state_source(raw: Any, label: str = "状态回写") -> str:
+    src = str(raw or "json").strip().lower()
+    if src in ("", "none"):
+        src = "json"
+    if src not in STATE_SOURCES:
+        raise ValueError(f"{label}解析方式不支持（可选 json / text / regex）")
+    return src
+
+
 def _normalize_headers(raw: Any, existing: dict | None = None) -> dict[str, str]:
     if raw is None or raw == "":
         return {}
@@ -147,11 +176,11 @@ def _normalize_headers(raw: Any, existing: dict | None = None) -> dict[str, str]
         if not HEADER_NAME_RE.match(key):
             raise ValueError(f"请求头名称非法: {key}")
         sval = "" if v is None else str(v)
-        if ("\r" in sval) or ("\n" in sval):
+        if (("\r" in sval) or ("\n" in sval)) and not _is_template(sval):
             raise ValueError("请求头不能包含换行")
         if sval == SECRET_MASK and key in old:
             sval = str(old.get(key) or "")
-        out[key] = sval[:4096]
+        out[key] = sval[:8192]
     return out
 
 
@@ -208,13 +237,202 @@ def _template_value_for(domain: str, value: Any) -> Any:
     return "" if value is None else str(value)
 
 
-def _normalize_success(raw: Any, require: bool) -> dict[str, str] | None:
+def _time_context() -> dict[str, Any]:
+    """请求体模板的日期/时间变量（HA 本地时区；无 HA 环境退回系统本地时间）。"""
+    try:
+        from homeassistant.util import dt as dt_util
+        now = dt_util.now()
+    except Exception:  # noqa: BLE001
+        from datetime import datetime as _dt
+        now = _dt.now()
+    return {
+        "date": now.strftime("%Y-%m-%d"),
+        "time": now.strftime("%H:%M:%S"),
+        "datetime": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "timestamp": int(now.timestamp()),
+        "timestamp_ms": int(now.timestamp() * 1000),
+    }
+
+
+def _is_template(text: Any) -> bool:
+    s = str(text or "")
+    return ("{{" in s) or ("{%" in s)
+
+
+MAX_RENDERED_BODY_BYTES = 64 * 1024
+MAX_TEMPLATE_CACHE = 256
+
+
+def build_render_context(domain: str, value: Any, *, entity_id: str = "",
+                         entity_name: str = "") -> dict[str, Any]:
+    """Jinja2 模板上下文：value/is_on/value_json + 日期时间 + 实体信息。
+
+    value 保持现有语义：switch 为 "on"/"off" 字符串、button 为 "press"、
+    number 为数字、select/text 为字符串；is_on 仅 switch 有意义（布尔）。
+    """
+    ctx = _time_context()
+    val = _template_value_for(domain, value)
+    try:
+        value_json = json.dumps(val, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        value_json = json.dumps(str(val), ensure_ascii=False)
+    ctx.update({
+        "value": val,
+        "value_json": value_json,
+        "is_on": bool(value) if domain == "switch" else False,
+        "entity_id": entity_id or "",
+        "entity_name": entity_name or entity_id or "",
+        "domain": domain,
+    })
+    return ctx
+
+
+def _render_context(domain: str, value: Any) -> dict[str, Any]:
+    """兼容旧调用：无实体信息的基础上下文。"""
+    return build_render_context(domain, value)
+
+
+def _get_template(hass: Any, key: str, text: str):
+    cache = None
+    try:
+        from ...const import DOMAIN
+        cache = hass.data.setdefault(DOMAIN, {}).setdefault("_helper_net_tpl_cache", {})
+    except Exception:  # noqa: BLE001
+        cache = None
+    tpl = cache.get(key) if isinstance(cache, dict) else None
+    if tpl is not None:
+        return tpl, cache
+    try:
+        from homeassistant.helpers.template import Template
+        tpl = Template(text, hass=hass)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"模板编译失败：{_safe_error(exc)}") from exc
+    if isinstance(cache, dict):
+        if len(cache) >= MAX_TEMPLATE_CACHE:
+            cache.clear()
+        cache[key] = tpl
+    return tpl, cache
+
+
+async def render_template(hass: Any, template: Any, ctx: dict[str, Any]) -> str:
+    """用 HA Jinja2 渲染模板字符串（支持 {{ }} / {% if %} 等全部 HA 模板能力）。"""
+    if template is None:
+        return ""
+    text = str(template)
+    if not _is_template(text):
+        return text
+    key = hashlib.md5(text.encode("utf-8")).hexdigest()
+    cache = None
+    try:
+        tpl, cache = _get_template(hass, key, text)
+        res = tpl.async_render(ctx, parse_result=False)
+        if inspect.isawaitable(res):
+            res = await res
+        return "" if res is None else str(res)
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(cache, dict):
+            cache.pop(key, None)
+        if isinstance(exc, ValueError):
+            raise
+        raise ValueError(f"模板渲染失败：{_safe_error(exc)}") from exc
+
+
+async def render_headers(hass: Any, headers: dict | None, ctx: dict[str, Any]) -> dict[str, str]:
+    """渲染请求头值（每个值独立模板），并校验渲染结果不含换行。"""
+    out: dict[str, str] = {}
+    for key, raw_val in (headers or {}).items():
+        try:
+            rendered = await render_template(hass, str(raw_val or ""), ctx)
+        except ValueError as exc:
+            raise ValueError(f"请求头 {key} {exc}") from exc
+        sval = (rendered or "").strip()
+        if ("\r" in sval) or ("\n" in sval):
+            raise ValueError(f"请求头 {key} 渲染结果包含换行")
+        out[str(key)] = sval[:8192]
+    return out
+
+
+def _header_content_type(headers: dict | None) -> str:
+    for key, val in (headers or {}).items():
+        if str(key).lower() == "content-type":
+            return str(val or "").strip()
+    return ""
+
+
+def is_json_content_type(ct: Any) -> bool:
+    base = str(ct or "").split(";", 1)[0].strip().lower()
+    return base == "application/json" or base.endswith("+json")
+
+
+async def _render_http_action(hass: Any, cfg: dict, entry: dict,
+                              ctx: dict[str, Any]) -> tuple[str, dict[str, str], str | None]:
+    """渲染一次动作请求的 URL / 请求头 / 请求体（不发送）；返回 (url, headers, body)。
+
+    send_body=False 时 body 为 None（不发送请求体，也不自动附加 Content-Type）；
+    显式 content_type 覆盖全局请求头里的 Content-Type；JSON 请求体在发送前校验合法。
+    """
+    rendered_url = (await render_template(hass, cfg.get("url", ""), ctx)).strip()
+    if not rendered_url:
+        raise ValueError("动作地址渲染结果为空")
+    headers = dict(await render_headers(hass, cfg.get("headers") or {}, ctx))
+    if not _to_bool(entry.get("send_body"), True):
+        return rendered_url, headers, None
+    explicit_ct = str(entry.get("content_type") or "").strip()
+    if explicit_ct:
+        headers = {str(k): v for k, v in headers.items() if str(k).lower() != "content-type"}
+        headers["Content-Type"] = explicit_ct
+    body = await render_template(hass, entry.get("body"), ctx)
+    if len(body.encode("utf-8")) > MAX_RENDERED_BODY_BYTES:
+        raise ValueError("请求体渲染结果过长")
+    eff_ct = explicit_ct or _header_content_type(headers) or "application/json"
+    if is_json_content_type(eff_ct):
+        try:
+            json.loads(body or "")
+        except ValueError as exc:
+            raise ValueError(f"请求体渲染后不是合法 JSON：{_safe_error(exc)}") from exc
+    return rendered_url, headers, body
+
+
+def _normalize_success(raw: Any, require: bool) -> dict[str, Any] | None:
     if raw is None or raw == "":
         if require:
-            raise ValueError("请填写响应成功判定（节点路径 / 字段 / 期望值）")
+            raise ValueError("请选择响应成功判定（JSON 字段 / HTTP 2xx / 文本匹配）")
         return None
     if not isinstance(raw, dict):
-        raise ValueError("响应成功判定需为对象（节点路径 / 字段 / 期望值）")
+        raise ValueError("响应成功判定需为对象")
+    mode = str(raw.get("mode") or "json").strip().lower()
+    if mode == "http":
+        code_raw = raw.get("code")
+        if code_raw in (None, ""):
+            code = 0
+        else:
+            try:
+                code = int(str(code_raw).strip())
+            except (TypeError, ValueError) as exc:
+                raise ValueError("HTTP 状态码需为整数") from exc
+            if code != 0 and not (100 <= code <= 599):
+                raise ValueError("HTTP 状态码需在 100~599 之间")
+        return {"mode": "http", "code": code}
+    if mode == "text":
+        op = str(raw.get("op") or "contains").strip().lower()
+        if op not in TEXT_SUCCESS_OPS:
+            raise ValueError("文本判定方式不支持（可选 equals / contains / regex）")
+        value = raw.get("value")
+        if value is None:
+            value = raw.get("equals")
+        value = "" if value is None else str(value)
+        if not value:
+            if require:
+                raise ValueError("文本成功判定需填写期望文本")
+            return None
+        if op == "regex":
+            try:
+                re.compile(value)
+            except re.error as exc:
+                raise ValueError(f"成功判定正则表达式非法：{exc}") from exc
+        return {"mode": "text", "op": op, "value": value}
+    if mode != "json":
+        raise ValueError("响应成功判定方式不支持（可选 json / http / text）")
     node = str(raw.get("node") or "").strip()
     field = str(raw.get("field") or "").strip()
     if not field:
@@ -241,16 +459,30 @@ def _normalize_action_entry(raw: Any, label: str, require_success: bool) -> dict
     if body is None:
         body = ""
     body = str(body)
-    if not body.strip():
-        raise ValueError(f"{label}请求体不能为空")
+    send_body = _to_bool(raw.get("send_body"), True)
+    if send_body and not body.strip():
+        raise ValueError(f"{label}请求体不能为空（不发送请求体请关闭「发送请求体」）")
     if len(body) > MAX_BODY_LEN:
         raise ValueError(f"{label}请求体过长")
-    for name in _PLACEHOLDER_RE.findall(body):
-        if name not in NET_TEMPLATE_VARS:
-            raise ValueError(f"{label}请求体不支持变量: {name}（仅支持 {{{{ value }}}}）")
+    content_type = _normalize_content_type(raw.get("content_type"))
     success = _normalize_success(raw.get("success"), require_success)
+    state_source = _normalize_state_source(raw.get("state_source"))
     state_path = str(raw.get("state_path") or "").strip()
-    return {"body": body, "success": success, "state_path": state_path}
+    if state_source == "regex":
+        if not state_path:
+            raise ValueError(f"{label}状态回写为正则时请填写正则表达式")
+        try:
+            re.compile(state_path)
+        except re.error as exc:
+            raise ValueError(f"{label}状态回写正则表达式非法：{exc}") from exc
+    return {
+        "body": body,
+        "send_body": send_body,
+        "content_type": content_type,
+        "success": success,
+        "state_path": state_path,
+        "state_source": state_source,
+    }
 
 
 def _legacy_body_to_new(raw_body: str) -> str:
@@ -355,7 +587,10 @@ def normalize_network_config(raw: Any, source_type: str, domain: str | None = No
         raise ValueError("网络配置需为对象")
 
     url = str(raw.get("url") or "").strip()
-    _validate_url_syntax(url, "动作地址")
+    if not url:
+        raise ValueError("动作地址不能为空")
+    if not _is_template(url):
+        _validate_url_syntax(url, "动作地址")
     headers = _normalize_headers(raw.get("headers"), existing)
     timeout = _to_float(raw.get("timeout"), DEFAULT_TIMEOUT, MIN_TIMEOUT, MAX_TIMEOUT)
     verify_ssl = _to_bool(raw.get("verify_ssl"), True)
@@ -391,17 +626,29 @@ def normalize_network_config(raw: Any, source_type: str, domain: str | None = No
     poll_interval = _to_int(poll_src.get("interval", poll_src.get("poll_interval")),
                             DEFAULT_POLL_INTERVAL, MIN_POLL_INTERVAL, MAX_POLL_INTERVAL)
     poll_path = str(poll_src.get("state_path", poll_src.get("poll_state_path")) or "").strip()
+    poll_source = _normalize_state_source(poll_src.get("state_source"), "定时同步状态")
     poll_threshold = _to_int(poll_src.get("fail_threshold", poll_src.get("poll_fail_threshold")),
                              DEFAULT_POLL_FAIL_THRESHOLD, 1, 100)
     if poll_enabled:
-        _validate_url_syntax(poll_url, "轮询地址")
-        if not poll_path:
+        if not poll_url:
+            raise ValueError("轮询地址不能为空")
+        if not _is_template(poll_url):
+            _validate_url_syntax(poll_url, "轮询地址")
+        if poll_source == "json" and not poll_path:
             raise ValueError("启用「定时同步」时请填写状态 JSON 路径")
+        if poll_source == "regex":
+            if not poll_path:
+                raise ValueError("启用「定时同步」时请填写状态正则表达式")
+            try:
+                re.compile(poll_path)
+            except re.error as exc:
+                raise ValueError(f"定时同步状态正则表达式非法：{exc}") from exc
     poll = {
         "enabled": poll_enabled,
         "url": poll_url,
         "interval": poll_interval,
         "state_path": poll_path,
+        "state_source": poll_source,
         "fail_threshold": poll_threshold,
     }
     return {
@@ -426,12 +673,15 @@ def mask_network_config(network: dict | None) -> dict | None:
 
 
 async def validate_network_endpoints(hass: Any, cfg: dict) -> str:
-    """保存/测试前校验动作地址、轮询地址可解析且不是环回/元数据地址；返回错误文案或空串。"""
+    """保存/测试前校验静态动作地址、轮询地址可解析且不是环回/元数据地址；
+    含 Jinja2 模板的地址跳过静态校验（运行时渲染后再校验）。"""
     checks: list[tuple[str, str]] = [("动作地址", str(cfg.get("url") or ""))]
     poll = cfg.get("poll") if isinstance(cfg.get("poll"), dict) else {}
     if poll.get("enabled"):
         checks.append(("轮询地址", str(poll.get("url") or cfg.get("url") or "")))
     for label, url in checks:
+        if _is_template(url):
+            continue
         try:
             ok, err = await hass.async_add_executor_job(_safe_outbound_url_any, url)
         except Exception as exc:  # noqa: BLE001
@@ -442,50 +692,70 @@ async def validate_network_endpoints(hass: Any, cfg: dict) -> str:
     return ""
 
 
-def render_body_template(template: str | None, ctx: dict[str, Any]) -> str | None:
-    """渲染请求体：仅支持 {{ value }}；位于 JSON 字符串内时自动转义。
-
-    空模板返回 None（不发送请求体）。
-    """
-    if template is None or template == "":
-        return None
-    text = str(template)
-    out: list[str] = []
-    pos = 0
-    in_str = False
-    escaped = False
-    for m in _PLACEHOLDER_RE.finditer(text):
-        chunk = text[pos:m.start()]
-        for ch in chunk:
-            if in_str:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_str = False
-            elif ch == '"':
-                in_str = True
-        out.append(chunk)
-        name = m.group(1)
-        if name not in ctx:
-            raise ValueError(f"模板变量不支持: {name}")
-        val = ctx[name]
-        if in_str:
-            sval = "" if val is None else str(val)
-            out.append(json.dumps(sval, ensure_ascii=False)[1:-1])
+async def validate_network_templates(hass: Any, cfg: dict, source_type: str,
+                                     entity_id: str = "") -> str:
+    """保存前验证 URL / 轮询地址 / 请求头值 / 全部请求体渲染及 JSON 合法性；返回错误文案或空串。"""
+    domain = NET_HELPER_DOMAINS.get(source_type)
+    if not domain:
+        return ""
+    sample = {"switch": True, "number": 0, "button": None}.get(domain, "")
+    ctx = build_render_context(domain, sample, entity_id=entity_id or f"{domain}.test",
+                               entity_name=entity_id or "示例")
+    checks: list[tuple[str, str]] = [("动作地址模板", str(cfg.get("url") or ""))]
+    poll = cfg.get("poll") if isinstance(cfg.get("poll"), dict) else {}
+    if poll.get("enabled"):
+        checks.append(("轮询地址模板", str(poll.get("url") or "")))
+    for label, text in checks:
+        if not _is_template(text):
+            continue
+        try:
+            rendered = await render_template(hass, text, ctx)
+        except ValueError as exc:
+            return f"{label}错误：{_safe_error(exc)}"
+        if not rendered.strip():
+            return f"{label}渲染结果为空"
+    rendered_headers: dict[str, str] = {}
+    for key, val in (cfg.get("headers") or {}).items():
+        text = str(val or "")
+        if not _is_template(text):
+            rendered_headers[str(key)] = text.strip()[:8192]
+            continue
+        try:
+            rendered_headers.update(await render_headers(hass, {key: text}, ctx))
+        except ValueError as exc:
+            return f"请求头 {key} 模板错误：{_safe_error(exc)}"
+    actions = cfg.get("actions") if isinstance(cfg.get("actions"), dict) else {}
+    entries: list[tuple[str, Any]] = []
+    if domain == "switch":
+        entries.extend([("开请求体模板", actions.get("on")),
+                        ("关请求体模板", actions.get("off"))])
+    elif domain == "button":
+        entries.append(("按下请求体模板", actions.get("press")))
+    else:
+        entries.append(("默认请求体模板", actions.get("default")))
+        for vk, ve in (actions.get("values") or {}).items():
+            entries.append((f"特定值 {vk} 请求体模板", ve))
+    for label, entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if not _to_bool(entry.get("send_body"), True):
+            continue
+        text = str(entry.get("body") or "")
+        if _is_template(text):
+            try:
+                body = await render_template(hass, text, ctx)
+            except ValueError as exc:
+                return f"{label}错误：{_safe_error(exc)}"
         else:
-            if isinstance(val, bool):
-                out.append("true" if val else "false")
-            elif isinstance(val, (int, float)):
-                out.append(str(val))
-            elif val is None:
-                out.append("null")
-            else:
-                out.append(str(val))
-        pos = m.end()
-    out.append(text[pos:])
-    return "".join(out)
+            body = text
+        eff_ct = (str(entry.get("content_type") or "").strip()
+                  or _header_content_type(rendered_headers) or "application/json")
+        if is_json_content_type(eff_ct):
+            try:
+                json.loads(body)
+            except ValueError as exc:
+                return f"{label}渲染结果不是合法 JSON：{_safe_error(exc)}"
+    return ""
 
 
 def extract_json_path(data: Any, path: str) -> Any:
@@ -530,10 +800,52 @@ def action_entry_for(cfg: dict, domain: str, value: Any) -> dict | None:
     return actions.get("default")
 
 
-def check_success(json_data: Any, success: dict | None) -> tuple[bool, str]:
-    """按「节点路径 + 字段 + 期望值」判断响应是否表示操作成功。"""
+def check_success(json_data: Any, success: dict | None, *,
+                  text: Any = None, status: int = 0,
+                  truncated: bool = False) -> tuple[bool, str]:
+    """判断响应是否表示操作成功。
+
+    支持三种判定模式（success.mode，缺省兼容旧版为 json）：
+    - json：节点路径 + 字段 + 期望值（布尔转 true/false、整数去 .0 后文本比较）
+    - http：HTTP 2xx，或指定状态码（success.code）
+    - text：响应文本 等于 / 包含 / 正则（success.op + success.value）
+    """
     if not success:
         return True, ""
+    mode = str(success.get("mode") or "json").strip().lower()
+    if mode == "http":
+        code = int(success.get("code") or 0)
+        try:
+            st = int(status or 0)
+        except (TypeError, ValueError):
+            st = 0
+        if code > 0:
+            if st == code:
+                return True, ""
+            return False, f"响应校验失败：HTTP {st}（期望 {code}）"
+        if 200 <= st < 300:
+            return True, ""
+        return False, f"响应校验失败：HTTP {st}（期望 2xx）"
+    if mode == "text":
+        op = str(success.get("op") or "contains").strip().lower()
+        raw_exp = success.get("value")
+        expected = "" if raw_exp is None else str(raw_exp)
+        body_txt = "" if text is None else str(text)
+        if op == "equals":
+            ok = body_txt.strip() == expected.strip()
+        elif op == "contains":
+            ok = expected in body_txt
+        elif op == "regex":
+            try:
+                ok = re.search(expected, body_txt, re.S) is not None
+            except re.error as exc:
+                return False, f"响应校验失败：正则表达式非法（{_safe_error(exc)}）"
+        else:
+            return False, "响应校验失败：不支持的文本判定方式"
+        if ok:
+            return True, ""
+        snippet = body_txt.strip()[:80]
+        return False, f"响应文本校验失败（期望 {op} {expected[:60]}，实际 {snippet}）"
     if json_data is None:
         return False, "响应不是合法 JSON"
     node = str(success.get("node") or "").strip()
@@ -548,6 +860,38 @@ def check_success(json_data: Any, success: dict | None) -> tuple[bool, str]:
     if actual_txt != expected:
         return False, f"响应校验失败：{path}={actual_txt[:60]}（期望 {expected[:60]}）"
     return True, ""
+
+
+def check_response(res: dict | None, success: dict | None) -> tuple[bool, str]:
+    """基于 http_request 的统一返回结构执行成功判定。"""
+    res = res if isinstance(res, dict) else {}
+    return check_success(res.get("json"), success, text=res.get("text"),
+                         status=res.get("status", 0),
+                         truncated=bool(res.get("truncated")))
+
+
+def extract_state_value(res: dict | None, state_source: str, state_path: str) -> Any:
+    """按解析方式从响应中取状态值：json 路径 / 整段文本 / 正则（第一个捕获组）。"""
+    res = res if isinstance(res, dict) else {}
+    src = str(state_source or "json").strip().lower()
+    path = str(state_path or "").strip()
+    if src == "text":
+        return str(res.get("text") or "").strip()
+    if src == "regex":
+        if not path:
+            raise ValueError("状态回写正则表达式为空")
+        body_txt = str(res.get("text") or "")
+        try:
+            m = re.search(path, body_txt, re.S)
+        except re.error as exc:
+            raise ValueError(f"状态回写正则表达式非法：{_safe_error(exc)}") from exc
+        if not m:
+            raise ValueError(f"响应中找不到匹配: {path}")
+        val = m.group(1) if m.groups() else m.group(0)
+        return "" if val is None else str(val).strip()
+    if not path:
+        raise ValueError("状态 JSON 路径为空")
+    return extract_json_path(res.get("json"), path)
 
 
 def parse_switch_remote(raw: Any) -> bool:
@@ -730,13 +1074,14 @@ async def test_network_action(hass: Any, source_type: str, entity_id: str,
         entry = action_entry_for(cfg, domain, val)
     if not entry:
         return {"ok": False, "error": "未找到对应的动作请求体配置", "status": 0, "elapsed_ms": 0, "response": ""}
-    ctx_val = _template_value_for(domain, val)
+    ctx = build_render_context(domain, None if domain == "button" else val,
+                               entity_id=entity_id, entity_name=entity_id)
     try:
-        body = render_body_template(entry.get("body"), {"value": ctx_val})
+        rendered_url, rendered_headers, body = await _render_http_action(hass, cfg, entry, ctx)
     except ValueError as exc:
         return {"ok": False, "error": _safe_error(exc), "status": 0, "elapsed_ms": 0, "response": ""}
     res = await http_request(
-        hass, "POST", cfg["url"], cfg.get("headers") or {}, body,
+        hass, "POST", rendered_url, rendered_headers, body,
         cfg.get("timeout", DEFAULT_TIMEOUT), cfg.get("verify_ssl", True),
     )
     preview = (res.get("text") or "")[:500]
@@ -746,7 +1091,7 @@ async def test_network_action(hass: Any, source_type: str, entity_id: str,
             "elapsed_ms": res.get("elapsed_ms", 0), "response": preview,
             "error": res.get("error", ""),
         }
-    ok_s, err_s = check_success(res.get("json"), entry.get("success"))
+    ok_s, err_s = check_response(res, entry.get("success"))
     if not ok_s:
         return {
             "ok": False, "status": res.get("status", 0),
@@ -813,6 +1158,17 @@ class HelperNetMixin:
     def _net_parse_remote(self, raw: Any) -> Any:  # pragma: no cover - 子类实现
         return None
 
+    def _net_entity_name(self) -> str:
+        try:
+            name = getattr(self, "_attr_name", None)
+            if not name:
+                name = getattr(self, "name", None)
+            if name:
+                return str(name)
+        except Exception:  # noqa: BLE001
+            pass
+        return str(getattr(self, "entity_id", "") or "")
+
     @property
     def available(self) -> bool:
         if self._net_cfg is not None and not self._net_available:
@@ -850,8 +1206,13 @@ class HelperNetMixin:
                         self._net_set_state_value(self._net_confirmed)
                     self.async_write_ha_state()
                 return False
+            ctx = build_render_context(
+                domain, new_value, entity_id=str(getattr(self, "entity_id", "") or ""),
+                entity_name=self._net_entity_name(),
+            )
             try:
-                body = render_body_template(entry.get("body"), {"value": _template_value_for(domain, new_value)})
+                rendered_url, rendered_headers, body = await _render_http_action(
+                    self.hass, cfg, entry, ctx)
             except ValueError as exc:
                 if seq == self._net_seq:
                     self._net_last_error = _safe_error(exc)
@@ -860,7 +1221,7 @@ class HelperNetMixin:
                     self.async_write_ha_state()
                 return False
             res = await http_request(
-                self.hass, "POST", cfg.get("url", ""), cfg.get("headers") or {},
+                self.hass, "POST", rendered_url, rendered_headers,
                 body, cfg.get("timeout", DEFAULT_TIMEOUT), cfg.get("verify_ssl", True),
             )
             if not res.get("ok"):
@@ -870,7 +1231,7 @@ class HelperNetMixin:
                         self._net_set_state_value(self._net_confirmed)
                     self.async_write_ha_state()
                 return False
-            ok_s, err_s = check_success(res.get("json"), entry.get("success"))
+            ok_s, err_s = check_response(res, entry.get("success"))
             if not ok_s:
                 if seq == self._net_seq:
                     self._net_last_error = err_s or "响应成功判定失败"
@@ -882,10 +1243,11 @@ class HelperNetMixin:
             self._net_poll_fail_count = 0
             final_value = new_value
             warn = ""
+            state_source = str(entry.get("state_source") or "json").strip().lower()
             state_path = str(entry.get("state_path") or "").strip()
-            if has_state and state_path:
+            if has_state and (state_path or state_source == "text"):
                 try:
-                    raw = extract_json_path(res.get("json"), state_path)
+                    raw = extract_state_value(res, state_source, state_path)
                     final_value = self._net_parse_remote(raw)
                 except Exception as exc:  # noqa: BLE001
                     warn = f"响应状态解析失败：{_safe_error(exc)}"
@@ -913,15 +1275,35 @@ class HelperNetMixin:
         if self._net_inflight > 0 or getattr(self, "hass", None) is None:
             return
         seq = self._net_seq
-        url = poll.get("url") or cfg.get("url") or ""
+        threshold = int(poll.get("fail_threshold") or DEFAULT_POLL_FAIL_THRESHOLD)
+        domain = self._net_domain
+        cur_raw = None if domain == "button" else self._net_get_state_value()
+        ctx = build_render_context(
+            domain, cur_raw, entity_id=str(getattr(self, "entity_id", "") or ""),
+            entity_name=self._net_entity_name(),
+        )
+        try:
+            url = (await render_template(
+                self.hass, poll.get("url") or cfg.get("url") or "", ctx)).strip()
+            if not url:
+                raise ValueError("轮询地址渲染结果为空")
+            headers = await render_headers(self.hass, cfg.get("headers") or {}, ctx)
+        except ValueError as exc:
+            if seq != self._net_seq or self._net_inflight > 0:
+                return
+            self._net_poll_fail_count += 1
+            self._net_last_error = f"同步模板渲染失败：{_safe_error(exc)}"
+            if self._net_poll_fail_count >= threshold:
+                self._net_available = False
+            self.async_write_ha_state()
+            return
         res = await http_request(
-            self.hass, "GET", url, cfg.get("headers") or {}, None,
+            self.hass, "GET", url, headers, None,
             cfg.get("timeout", DEFAULT_TIMEOUT), cfg.get("verify_ssl", True),
         )
         # 轮询期间发生了新的操作（或正在发请求）→ 丢弃本轮结果，避免覆盖新状态
         if self._net_inflight > 0 or seq != self._net_seq:
             return
-        threshold = int(poll.get("fail_threshold") or DEFAULT_POLL_FAIL_THRESHOLD)
         if not res.get("ok"):
             self._net_poll_fail_count += 1
             self._net_last_error = f"同步失败：{res.get('error') or '请求失败'}"
@@ -930,7 +1312,7 @@ class HelperNetMixin:
             self.async_write_ha_state()
             return
         try:
-            raw = extract_json_path(res.get("json"), poll.get("state_path"))
+            raw = extract_state_value(res, poll.get("state_source"), poll.get("state_path"))
             val = self._net_parse_remote(raw)
         except Exception as exc:  # noqa: BLE001
             self._net_poll_fail_count += 1

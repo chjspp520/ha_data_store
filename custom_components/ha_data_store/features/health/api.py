@@ -21,6 +21,7 @@ from aiohttp import web
 from homeassistant.core import HomeAssistant
 
 from ...core.api_base import _BaseDBView, _get_client_ip, _safe_error
+from ...core.utils.logger import get_logger as _log_local
 from ...const import DOMAIN
 from . import store
 
@@ -140,6 +141,11 @@ class HealthIngestView(_BaseDBView):
                     self._auto_geo(hass, days), f"ph_auto_geo_{person_key}"
                 )
 
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] POST 上报 person=%s received=%s inserted=%s updated=%s ignored=%s deduped=%s",
+                     person_key, result.get("received"), result.get("inserted"),
+                     result.get("updated"), result.get("ignored"), result.get("deduped"))
         return self.json({"success": True, "person": user.get("name"), **result})
 
     async def _auto_geo(self, hass: HomeAssistant, days: list[str]) -> None:
@@ -250,6 +256,10 @@ class HealthUsersView(_BaseDBView):
                 await manager.async_reload()
             except Exception:
                 _LOGGER.debug("[ph] 用户实体重载失败", exc_info=True)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] POST 保存用户 person=%s name=%s",
+                     (user or {}).get("person_key", ""), (user or {}).get("name", ""))
         return self.json({"success": True, "user": user})
 
     async def delete(self, request: web.Request) -> web.Response:
@@ -266,6 +276,9 @@ class HealthUsersView(_BaseDBView):
                 await manager.async_reload()
             except Exception:
                 _LOGGER.debug("[ph] 删除用户后实体重载失败", exc_info=True)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] DELETE 删除用户 person=%s ok=%s", person, bool(ok))
         return self.json({"success": bool(ok), "person": person})
 
 
@@ -291,6 +304,9 @@ class HealthUserTokenView(_BaseDBView):
         if not person:
             return self.json({"success": False, "error": "缺少 person"}, status_code=400)
         token = await self._exec_in_executor(hass, store.rotate_token, self._db_path, person)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] POST 重置上报地址 person=%s", person)
         return self.json({"success": True, "person": person, "token": token})
 
 
@@ -317,6 +333,8 @@ class HealthMetricsView(_BaseDBView):
         if (resp := self._check_manage_or_api(request)):
             return resp
         hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
         try:
             body = await request.json()
         except Exception:
@@ -330,12 +348,18 @@ class HealthMetricsView(_BaseDBView):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("[ph] 更新指标失败")
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] POST 保存指标 metric=%s enabled=%s",
+                     (row or {}).get("metric_key", ""), (row or {}).get("enabled", ""))
         return self.json({"success": True, "metric": row})
 
     async def delete(self, request: web.Request) -> web.Response:
         if (resp := self._check_manage_or_api(request)):
             return resp
         hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
         metric = str(request.query.get("metric") or "").strip()
         if not metric:
             return self.json({"success": False, "error": "缺少 metric"}, status_code=400)
@@ -346,6 +370,9 @@ class HealthMetricsView(_BaseDBView):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("[ph] 删除指标失败")
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] DELETE 删除指标 metric=%s", metric)
         return self.json(result)
 
 
@@ -369,6 +396,8 @@ class HealthMetricRefsView(_BaseDBView):
         if (resp := self._check_manage_or_api(request)):
             return resp
         hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
         try:
             body = await request.json()
         except Exception:
@@ -385,6 +414,11 @@ class HealthMetricRefsView(_BaseDBView):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("[ph] 保存阈值失败")
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] POST 保存阈值 metric=%s refs=%d",
+                     str(body.get("metric_key") or ""),
+                     len(body.get("refs") or []) if isinstance(body.get("refs"), list) else 0)
         return self.json(result)
 
 
@@ -413,6 +447,10 @@ class HealthMetricCreateView(_BaseDBView):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("[ph] 新增指标失败")
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] POST 新增指标 metric=%s name=%s",
+                     (row or {}).get("metric_key", ""), (row or {}).get("name", ""))
         return self.json({"success": True, "metric": row})
 
 
@@ -447,6 +485,10 @@ class HealthDedupeView(_BaseDBView):
                     manager.notify_person(person)
                 except Exception:
                     pass
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] POST 去重 person=%s start=%s end=%s",
+                     person or "-", start or "-", end or "-")
         return self.json(result)
 
 
@@ -484,6 +526,10 @@ class HealthRebuildView(_BaseDBView):
                 manager.notify_person(person)
             except Exception:
                 pass
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] POST 重建日汇总 person=%s metric=%s start=%s end=%s",
+                     person, metric or "-", start or "-", end or "-")
         return self.json(result)
 
 
@@ -569,6 +615,10 @@ class HealthRefRebuildView(_BaseDBView):
                 _REF_REBUILD_STATE["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         hass.async_create_task(_run())
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] POST 重算参考状态 scope=%s person=%s metric=%s from=%s to=%s",
+                     scope, person or "-", metric or "-", start or "-", end or "-")
         return self.json({"success": True, "started": True, "task": dict(_REF_REBUILD_STATE)})
 
 
@@ -592,6 +642,8 @@ class HealthSourcesView(_BaseDBView):
         if (resp := self._check_manage_or_api(request)):
             return resp
         hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
         try:
             body = await request.json()
         except Exception:
@@ -612,17 +664,27 @@ class HealthSourcesView(_BaseDBView):
                 await manager.async_collect_person(str(body.get("person_key") or ""))
             except Exception:  # noqa: BLE001
                 _LOGGER.debug("[ph] 数据源首次采集失败", exc_info=True)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] POST 保存数据源 person=%s entity=%s",
+                     (row or {}).get("person_key", body.get("person_key", "")),
+                     (row or {}).get("entity_id", ""))
         return self.json({"success": True, "source": row})
 
     async def delete(self, request: web.Request) -> web.Response:
         if (resp := self._check_manage_or_api(request)):
             return resp
         hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
         raw = str(request.query.get("id") or "").strip()
         if not raw.isdigit():
             return self.json({"success": False, "error": "缺少 id"}, status_code=400)
         result = await self._exec_in_executor(hass, store.delete_source, self._db_path, int(raw))
         await self._reload_sources(hass)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] DELETE 删除数据源 id=%s", raw)
         return self.json(result)
 
     async def _reload_sources(self, hass: HomeAssistant) -> None:
@@ -675,6 +737,10 @@ class HealthReplaceRulesView(_BaseDBView):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("[ph] 保存覆盖规则失败")
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] POST 保存覆盖规则 person=%s metric=%s",
+                     (rule or {}).get("person_key", ""), (rule or {}).get("metric_key", ""))
         return self.json({"success": True, "rule": rule})
 
     async def delete(self, request: web.Request) -> web.Response:
@@ -687,6 +753,9 @@ class HealthReplaceRulesView(_BaseDBView):
         result = await self._exec_in_executor(
             hass, store.delete_replace_rule, self._db_path, int(raw)
         )
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] DELETE 删除覆盖规则 id=%s", raw)
         return self.json(result)
 
 
@@ -731,6 +800,10 @@ class HealthReplaceRestoreView(_BaseDBView):
                 manager.notify_person(person)
             except Exception:
                 pass
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[health] POST 回滚覆盖删除 person=%s metric=%s restored=%s",
+                     person, metric, result.get("restored"))
         return self.json(result)
 
 

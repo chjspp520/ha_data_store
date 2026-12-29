@@ -573,9 +573,9 @@ class HelperManager:
                 "device_name = excluded.device_name, "
                 "icon = excluded.icon, "
                 "extra_config = excluded.extra_config",
-                (config["entity_id"], config.get("source_type", ""),
-                 config.get("source_entity_id", ""),
-                 config.get("device_name", ""), config.get("icon", ""),
+                (config["entity_id"], config.get("source_type") or "",
+                 config.get("source_entity_id") or "",
+                 config.get("device_name") or "", config.get("icon") or "",
                  json.dumps(extra, ensure_ascii=False), now),
             )
             conn.commit()

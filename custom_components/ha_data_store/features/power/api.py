@@ -144,6 +144,13 @@ class PowerEnergyView(_BaseDBView):
                         hass, self._query_rows_range, db_path, start, end, filters, args)
                     return self.json({"success": True, "kind": "range", "data": data})
 
+                if kind == "all":
+                    # 全部日记录（可选实体/房间筛选），按日期升序
+                    data = await self._exec_in_executor(
+                        hass, self._query_rows_range, db_path,
+                        "0001-01-01", "9999-12-31", filters, args)
+                    return self.json({"success": True, "kind": "all", "data": data})
+
                 if kind == "latest":
                     data = await self._exec_in_executor(
                         hass, self._query_latest, db_path, filters, args)

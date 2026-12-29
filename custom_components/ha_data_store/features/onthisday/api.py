@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 
 from ...const import DOMAIN, TABLE_DEVICE_HISTORY, TODAY_IN_HISTORY_EXCLUDE_SETTING_KEY
 from ...core.api_base import _BaseDBView
+from ...core.utils.logger import get_logger as _log_local
 from ..settings.app_settings import get_list, set_list
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,7 +80,9 @@ class OnThisDayExcludeView(_BaseDBView):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("[onthisday] 排除实体保存后刷新传感器失败: %s", exc)
 
-        _LOGGER.info("[onthisday] 历史今日排除实体已保存: %d 个", len(items))
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[onthisday] POST 保存排除实体 count=%d", len(items))
         return self.json({"success": True, "count": len(items), "exclude": items})
 
 

@@ -28,6 +28,9 @@ MAX_HISTORY_RECORDS = 100
 
 # 库中历史保留天数：每小时兜底任务会删除「非活跃且创建时间早于该天数」的行（0 = 不按天数清理）
 TIMER_HISTORY_RETENTION_DAYS = 30
+# 设置项（api_settings 表）：历史保留天数
+HISTORY_RETENTION_SETTING_KEY = "timer_history_retention_days"
+HISTORY_RETENTION_MAX_DAYS = 3650
 
 # 传感器属性 / 事件负载里携带的任务摘要条数。
 # 完整列表请走 API（GET /api/ha_data_store/timer/tasks 等），

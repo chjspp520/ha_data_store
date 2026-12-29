@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant
 from ...const import TABLE_API_SETTINGS, TABLE_HEALTH_RECORDS
 from ...core.api_base import _BaseDBView, _safe_error, _to_float_or_none
 from ...core.security import settings_cache as _settings_cache
+from ...core.utils.logger import get_logger as _log_local
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -79,6 +80,10 @@ class HealthAddView(_BaseDBView):
 
         try:
             rid = await self._exec_in_executor(hass, _insert)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[health] POST 新增健康记录 id=%s name=%s date_time=%s",
+                         rid, name, date_time)
             return self.json({"success": True, "id": rid, "message": "健康记录已添加"})
         except Exception as exc:
             _LOGGER.exception("添加健康记录失败")
@@ -181,6 +186,9 @@ class HealthTypesView(_BaseDBView):
 
         try:
             added = await self._exec_in_executor(hass, _add)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[health] POST 新增健康类型 type=%s added=%s", new_type, bool(added))
             if added:
                 return self.json({"success": True, "message": f"类型 '{new_type}' 已添加"})
             return self.json({"success": True, "message": f"类型 '{new_type}' 已存在"})
@@ -222,6 +230,9 @@ class HealthDeleteView(_BaseDBView):
 
         try:
             await self._exec_in_executor(hass, _delete)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[health] DELETE 删除健康记录 id=%d", record_id)
             return self.json({"success": True, "message": f"记录 {record_id} 已删除"})
         except Exception as exc:
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)

@@ -10,6 +10,7 @@ from homeassistant.core import HomeAssistant
 
 from ...const import DEFAULT_TIMEZONE, TABLE_VACUUM_CONFIGS, TABLE_VACUUM_TYPE_DEFS
 from ...core.api_base import _BaseDBView, _get_local_iso, _safe_error
+from ...core.utils.logger import get_logger as _log_local
 from ..monitoring import refresh_monitored as _refresh_monitored
 
 _LOGGER = logging.getLogger(__name__)
@@ -94,6 +95,10 @@ class VacuumTypeDefsView(_BaseDBView):
 
         try:
             await self._exec_in_executor(hass, _upsert)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[vacuum] POST 保存类型 type_name=%s position_path=%s",
+                         type_name, position_path)
             return self.json({"success": True, "message": f"类型 {type_name} 配置已保存"})
         except Exception as exc:
             _LOGGER.exception("保存真空类型定义失败")
@@ -121,6 +126,9 @@ class VacuumTypeDefsView(_BaseDBView):
 
         try:
             await self._exec_in_executor(hass, _delete)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[vacuum] DELETE 删除类型 type_name=%s", type_name)
             return self.json({"success": True, "message": f"类型 {type_name} 已删除"})
         except Exception as exc:
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
@@ -201,6 +209,10 @@ class VacuumConfigsView(_BaseDBView):
         try:
             await self._exec_in_executor(hass, _upsert)
             await _refresh_monitored(hass, db_path)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[vacuum] POST 保存配置 vacuum_id=%s type_name=%s trigger=%s",
+                         vacuum_id, type_name, trigger_entity_id)
             return self.json({"success": True, "message": f"机器人 {vacuum_id} 配置已保存"})
         except Exception as exc:
             _LOGGER.exception("保存真空配置失败")
@@ -229,6 +241,9 @@ class VacuumConfigsView(_BaseDBView):
         try:
             await self._exec_in_executor(hass, _delete)
             await _refresh_monitored(hass, db_path)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[vacuum] DELETE 删除配置 vacuum_id=%s", vacuum_id)
             return self.json({"success": True, "message": f"机器人 {vacuum_id} 已删除"})
         except Exception as exc:
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)

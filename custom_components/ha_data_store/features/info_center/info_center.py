@@ -35,6 +35,7 @@ from homeassistant.core import HomeAssistant
 
 from ...core.api_base import _BaseDBView, _get_local_iso, _safe_error
 from ...core.security import settings_cache as _settings_cache
+from ...core.utils.logger import get_logger as _log_local
 from ..settings.app_settings import get_list
 from ...const import (
     DEFAULT_TIMEZONE,
@@ -593,6 +594,11 @@ class InfoCenterSettingsView(_BaseDBView):
 
         try:
             cfg = await self._exec_in_executor(hass, _save)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[info_center] POST 保存配置 enabled=%s exclude=%d attr_limit=%s",
+                         cfg.get("enabled"), len(cfg.get("exclude") or []),
+                         cfg.get("attr_limit"))
             return self.json({"success": True, **cfg})
         except Exception as exc:
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
