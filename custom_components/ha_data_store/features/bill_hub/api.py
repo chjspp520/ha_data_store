@@ -11,13 +11,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from aiohttp import web
 from homeassistant.core import HomeAssistant
 
 from ...core.api_base import _BaseDBView
+from ...core.utils.logger import get_logger as _log_local
 from .personal_bill import _BILL_WRITE_COLS, _insert_rows_sync
 from . import store
+
+_LOGGER = logging.getLogger(__name__)
 
 UI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "billhub.js")
 
@@ -109,6 +113,11 @@ class BillHubUsersView(_BaseDBView):
         if not isinstance(body, dict):
             body = {}
         result = await self._exec_in_executor(hass, store.save_user, self._db_path, body)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[billhub] POST 保存用户 person_key=%s ok=%s",
+                     str(body.get("person_key") or (result or {}).get("person_key") or ""),
+                     bool((result or {}).get("success")))
         return self.json(result, 200 if result.get("success") else 400)
 
     async def delete(self, request: web.Request) -> web.Response:
@@ -119,6 +128,10 @@ class BillHubUsersView(_BaseDBView):
         if not pk:
             return _err("缺少 person_key")
         result = await self._exec_in_executor(hass, store.delete_user, self._db_path, pk)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[billhub] DELETE 删除用户 person_key=%s ok=%s",
+                     pk, bool((result or {}).get("success")))
         return self.json(result)
 
 
@@ -156,6 +169,11 @@ class BillHubSourcesView(_BaseDBView):
                 await _ents.async_reload(hass, self._db_path)
             except Exception:
                 pass
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[billhub] POST 保存数据源 id=%s person_key=%s entity=%s ok=%s",
+                     (result or {}).get("id", ""), str(body.get("person_key") or ""),
+                     str(body.get("entity_id") or ""), bool((result or {}).get("success")))
         return self.json(result, 200 if result.get("success") else 400)
 
     async def delete(self, request: web.Request) -> web.Response:
@@ -167,6 +185,10 @@ class BillHubSourcesView(_BaseDBView):
         except ValueError:
             return _err("缺少 id")
         result = await self._exec_in_executor(hass, store.delete_source, self._db_path, sid)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[billhub] DELETE 删除数据源 id=%s ok=%s",
+                     sid, bool((result or {}).get("success")))
         return self.json(result)
 
 
@@ -230,6 +252,10 @@ class BillHubIngestView(_BaseDBView):
         ids = await self._exec_in_executor(hass, _insert_rows_sync, self._db_path, records)
         await self._exec_in_executor(
             hass, store.mark_user_post, self._db_path, person_key, request.remote)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[billhub] POST 上报 person=%s received=%d inserted=%d",
+                     person_key, len(records), len(ids))
         return self.json({
             "success": True, "inserted": len(ids),
             "person": user.get("name"), "person_key": person_key,
@@ -260,6 +286,9 @@ class BillHubUserTokenView(_BaseDBView):
         token = await self._exec_in_executor(hass, store.rotate_token, self._db_path, person)
         if not token:
             return _err(f"用户「{person}」不存在", 404)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[billhub] POST 重置上报地址 person=%s", person)
         return self.json({"success": True, "person": person, "token": token})
 
 
@@ -289,10 +318,17 @@ class BillHubRebuildView(_BaseDBView):
         if days:
             result = await self._exec_in_executor(
                 hass, refresh_bill_days, self._db_path, days)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[billhub] POST 重建账单日表 days=%d", len(days))
             return self.json({"success": True, "bill": result})
         result = await self._exec_in_executor(
             hass, rebuild_all, self._db_path, "bill",
             str(body.get("start") or "").strip(), str(body.get("end") or "").strip())
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[billhub] POST 重建账单日表 start=%s end=%s",
+                     str(body.get("start") or "-"), str(body.get("end") or "-"))
         return self.json(result)
 
 
@@ -320,9 +356,52 @@ class BillHubUiView(_BaseDBView):
         )
 
 
+class BillHubSettingsView(_BaseDBView):
+    """账单模块独立设置：账单日表 footprint_bill_daily 是否自动刷新。"""
+
+    url = "/api/ha_data_store/billhub/settings"
+    perm_group = "db_edit"
+    name = "api:ha_data_store:billhub_settings"
+
+    async def get(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_manage_or_api(request)):
+            return resp
+        from ..daily_agg.daily_agg import get_bill_auto_refresh
+        val = await self._exec_in_executor(hass, get_bill_auto_refresh, self._db_path)
+        return self.json({"success": True, "auto_daily_refresh": bool(val)})
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_manage_or_api(request)):
+            return resp
+        try:
+            body = await request.json()
+        except Exception:
+            return self.json({"success": False, "error": "请求体需为 JSON"}, status_code=400)
+        if not isinstance(body, dict) or "auto_daily_refresh" not in body:
+            return self.json({"success": False, "error": "缺少 auto_daily_refresh"}, status_code=400)
+        raw = body.get("auto_daily_refresh")
+        enabled = str(raw).strip().lower() in ("1", "true", "yes", "on") if isinstance(raw, str) else bool(raw)
+        from ..daily_agg.daily_agg import set_bill_auto_refresh
+        saved = await self._exec_in_executor(
+            hass, set_bill_auto_refresh, self._db_path, enabled)
+        _LOGGER.info("[bill] 自动刷新账单日表已%s", "开启" if saved else "关闭")
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[billhub] POST 保存设置 auto_daily_refresh=%s", bool(saved))
+        return self.json({
+            "success": True,
+            "auto_daily_refresh": bool(saved),
+            "message": "已开启：账单写入/更新后自动刷新 footprint_bill_daily"
+                       if saved else "已关闭：新数据仅写源表，需在数据维护中手动回填账单日表",
+        })
+
+
 def register_views(hass: HomeAssistant, db_path: str) -> None:
     for cls in (
         BillHubUsersView, BillHubSourcesView, BillHubColumnsView,
-        BillHubIngestView, BillHubUserTokenView, BillHubRebuildView, BillHubUiView,
+        BillHubIngestView, BillHubUserTokenView, BillHubRebuildView,
+        BillHubSettingsView, BillHubUiView,
     ):
         hass.http.register_view(cls(db_path))

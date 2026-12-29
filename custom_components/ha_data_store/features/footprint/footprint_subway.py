@@ -40,8 +40,19 @@ from ...const import (
 )
 from ...core.api_base import _safe_error
 from ...core.security import paths as _sec_paths
+from ...core.utils.logger import get_logger as _log_local
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _local_log(level: str, msg: str, *args) -> None:
+    """写集成本地日志（日志查看页可见）；无 logger 时静默。"""
+    try:
+        lg = _log_local()
+        if lg is not None:
+            getattr(lg, level)(msg, *args)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _fmt_hm(ts: int, tz: int = DEFAULT_TIMEZONE) -> str:
@@ -809,7 +820,7 @@ def fill_days(
                 if config_dir:
                     from .footprint_regions import get_resolver
                     resolver = get_resolver(config_dir)
-                _recalc_day(conn, user, day, DEFAULT_TIMEZONE, force=False, resolver=resolver)
+                _recalc_row = _recalc_day(conn, user, day, DEFAULT_TIMEZONE, force=False, resolver=resolver)
                 # _recalc_day 用 INSERT OR REPLACE 重建日汇总，会把 distance_subway_m 重置为 0，
                 # 这里补回去（补全段里程单独一列，不并入 distance_m）
                 if result.get("km"):
@@ -820,8 +831,15 @@ def fill_days(
                         (round(result["km"] * 1000, 1), user, day),
                     )
                 conn.commit()
+                _local_log(
+                    "info",
+                    "[footprint] 地铁补全后重算 user=%s date=%s 城市日表=%d 行",
+                    user, day, int((_recalc_row or {}).get("city_rows") or 0),
+                )
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("[footprint] 补全后重算日汇总失败 %s: %s", day, exc)
+                _local_log("warning", "[footprint] 地铁补全后重算失败 user=%s date=%s: %s",
+                           user, day, exc)
     finally:
         conn.close()
     total_filled = sum(r["filled"] for r in results)
@@ -1147,7 +1165,7 @@ def fill_manual(
             if config_dir:
                 from .footprint_regions import get_resolver
                 resolver = get_resolver(config_dir)
-            _recalc_day(conn, user, day, DEFAULT_TIMEZONE, force=False, resolver=resolver)
+            _recalc_row = _recalc_day(conn, user, day, DEFAULT_TIMEZONE, force=False, resolver=resolver)
             # 手动补全的里程累加到 distance_subway_m（_recalc_day 会重置为 0）
             conn.execute(
                 f"UPDATE {TABLE_FOOTPRINT_DAILY} "
@@ -1156,8 +1174,15 @@ def fill_manual(
                 (round(match["segment_m"], 1), user, day),
             )
             conn.commit()
+            _local_log(
+                "info",
+                "[footprint] 地铁手动补全后重算 user=%s date=%s 城市日表=%d 行",
+                user, day, int((_recalc_row or {}).get("city_rows") or 0),
+            )
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("[footprint] 手动补全后重算失败 %s: %s", day, exc)
+            _local_log("warning", "[footprint] 地铁手动补全后重算失败 user=%s date=%s: %s",
+                       user, day, exc)
     finally:
         conn.close()
     return {
@@ -1193,10 +1218,17 @@ def list_filled(db_path: str, user: str = "") -> list[dict]:
         conn.close()
 
 
-def clear_filled(db_path: str, user: str, dates: list[str]) -> int:
+def clear_filled(db_path: str, user: str, dates: list[str], config_dir: str = "") -> int:
     """撤销补全：删 interpolated 点 + 恢复被忽略的中间零星点 + 清零补全里程。"""
     if not user or not dates:
         return 0
+    resolver = None
+    if config_dir:
+        try:
+            from .footprint_regions import get_resolver
+            resolver = get_resolver(config_dir)
+        except Exception:  # noqa: BLE001
+            resolver = None
     conn = _db(db_path)
     removed = 0
     try:
@@ -1234,6 +1266,20 @@ def clear_filled(db_path: str, user: str, dates: list[str]) -> int:
                 f"WHERE user = ? AND date = ?",
                 (user, day),
             )
+            # 恢复的点没有 province/city/district（region_checked 默认 0），
+            # 重算当天：补行政区 + 日汇总 + 城市日表
+            try:
+                from .footprint import _recalc_day
+                _recalc_row = _recalc_day(conn, user, day, DEFAULT_TIMEZONE, force=False, resolver=resolver)
+                _local_log(
+                    "info",
+                    "[footprint] 地铁撤销补全后重算 user=%s date=%s 城市日表=%d 行",
+                    user, day, int((_recalc_row or {}).get("city_rows") or 0),
+                )
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("[footprint] 撤销补全后重算失败 %s: %s", day, exc)
+                _local_log("warning", "[footprint] 地铁撤销补全后重算失败 user=%s date=%s: %s",
+                           user, day, exc)
         conn.commit()
     finally:
         conn.close()

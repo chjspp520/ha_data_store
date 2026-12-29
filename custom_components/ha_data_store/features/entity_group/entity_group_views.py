@@ -36,6 +36,7 @@ from homeassistant.core import HomeAssistant
 from .entity_group_store import GROUP_ID_RE, EntityGroupError, EntityGroupStore
 from ...core.api_base import _BaseDBView
 from ...core.api_base import _safe_error
+from ...core.utils.logger import get_logger as _log_local
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -175,6 +176,9 @@ class _BaseGroupView(_BaseDBView):
             from ...core.api_base import _safe_error
             name = getattr(func, "__name__", str(func))
             _LOGGER.exception("[entity_group] %s 执行失败（参数: %r）", name, args)
+            _lg = _log_local()
+            if _lg:
+                _lg.error("[entity_group] %s 执行失败: %s", name, _safe_error(exc))
             return None, self.fail(
                 "internal_error",
                 _safe_error(exc),
@@ -190,6 +194,18 @@ class _BaseGroupView(_BaseDBView):
             async_notify_groups_changed(hass)
         except Exception:  # noqa: BLE001
             _LOGGER.debug("[entity_group] 通知实体同步失败", exc_info=True)
+
+    # -- 本地操作日志 ---------------------------------------------------
+    def audit(self, action: str, **fields: Any) -> None:
+        """写一条本地操作日志（单行；无 logger 时静默）。"""
+        try:
+            lg = _log_local()
+            if lg is None:
+                return
+            detail = " ".join(f"{k}={v}" for k, v in fields.items() if v not in (None, ""))
+            lg.info("[entity_group] %s%s", action, (" " + detail) if detail else "")
+        except Exception:  # noqa: BLE001
+            pass
 
     # -- 请求体 ---------------------------------------------------------
     @staticmethod
@@ -265,6 +281,9 @@ class EntityGroupsView(_BaseGroupView):
         if err is not None:
             return err
         self.notify(hass)
+        _grp = result.get("group") or {}
+        self.audit("POST 新建编组", id=_grp.get("id", ""), kind=_grp.get("kind", ""),
+                   name=_grp.get("name", ""))
         return self.json({"success": True, **result}, status_code=201)
 
 
@@ -308,6 +327,11 @@ class EntityGroupBatchView(_BaseGroupView):
         if err is not None:
             return err
         self.notify(hass)
+        _ap = (result or {}).get("applied") or {}
+        self.audit("POST 批量保存编组", mode=body.get("mode") or "upsert",
+                   groups=len(body.get("groups") or []) if isinstance(body.get("groups"), list) else 0,
+                   deleted=len(body.get("deleted") or []) if isinstance(body.get("deleted"), list) else 0,
+                   created=_ap.get("created", 0), updated=_ap.get("updated", 0))
         return self.ok(**result)
 
 
@@ -329,6 +353,7 @@ class EntityGroupOrderView(_BaseGroupView):
         if err is not None:
             return err
         self.notify(hass)
+        self.audit("POST 编组排序", count=result.get("count", 0))
         return self.ok(**result)
 
 
@@ -408,6 +433,8 @@ class EntityGroupItemView(_BaseGroupView):
         if err is not None:
             return err
         self.notify(hass)
+        self.audit(f"{'PUT' if full else 'PATCH'} 更新编组", id=group_id,
+                   keys=",".join(sorted(str(k) for k in body.keys()))[:80])
         return self.ok(**result)
 
     async def delete(self, request: web.Request) -> web.Response:
@@ -423,6 +450,8 @@ class EntityGroupItemView(_BaseGroupView):
         if err is not None:
             return err
         self.notify(hass)
+        self.audit("DELETE 删除编组", id=group_id,
+                   removed_members=result.get("removed_members", 0))
         return self.ok(**result)
 
 
@@ -475,6 +504,8 @@ class EntityGroupMembersView(_BaseGroupView):
         if err is not None:
             return err
         self.notify(hass)
+        self.audit("POST 新增成员", id=group_id, added=result.get("added", 0),
+                   updated=result.get("updated", 0), skipped=result.get("skipped", 0))
         return self.ok(**result)
 
     async def put(self, request: web.Request) -> web.Response:
@@ -521,6 +552,8 @@ class EntityGroupMembersView(_BaseGroupView):
         if err is not None:
             return err
         self.notify(hass)
+        self.audit(f"{action.upper()} 单个成员", id=group_id, entity=entity_id,
+                   keys=",".join(sorted(str(k) for k in body.keys()))[:80] if body else "")
         return self.ok(**result)
 
 
@@ -550,6 +583,9 @@ class EntityGroupMembersRemoveView(_BaseGroupView):
         if err is not None:
             return err
         self.notify(hass)
+        _rem = result.get("removed")
+        self.audit("POST 批量移除成员", id=group_id,
+                   removed=(len(_rem) if isinstance(_rem, list) else _rem))
         return self.ok(**result)
 
 
@@ -578,6 +614,7 @@ class EntityGroupMembersOrderView(_BaseGroupView):
         if err is not None:
             return err
         self.notify(hass)
+        self.audit("POST 成员排序", id=group_id, count=result.get("count", 0))
         return self.ok(**result)
 
 

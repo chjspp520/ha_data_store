@@ -40,7 +40,7 @@ from typing import Any
 from aiohttp import web
 from homeassistant.core import HomeAssistant
 
-from ...core.api_base import _assert_user_table, _safe_error
+from ...core.api_base import _assert_user_table, _is_safe_column_name, _safe_error
 from ...const import (
     TABLE_API_KEYS,
     TABLE_API_SETTINGS,
@@ -55,6 +55,7 @@ from ...const import (
     TABLE_VACUUM_TYPE_DEFS,
 )
 from ...core.api_base import _BaseDBView
+from ...core.utils.logger import get_logger as _log_local
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -547,8 +548,8 @@ def _do_import(db_path: str, payload: dict, src_columns: list, row_iter) -> dict
         src_key = str(raw_src)
         if not target_col:
             continue
-        if not _TABLE_NAME_RE.fullmatch(target_col):
-            raise ValueError(f"目标列名「{target_col}」不合法")
+        if not _is_safe_column_name(target_col):
+            raise ValueError(f"目标列名「{target_col}」不合法（支持中文/字母/数字/下划线且不能以数字开头）")
         if src_key.startswith("="):
             target_src[target_col] = ("fixed", src_key[1:])
             continue
@@ -734,11 +735,22 @@ def _do_import(db_path: str, payload: dict, src_columns: list, row_iter) -> dict
 # =========================================================================== #
 #  导出 CSV                                                                     #
 # =========================================================================== #
+def _csv_safe_value(value):
+    """防 CSV 公式注入：文本单元格以 = + - @ 或制表/回车开头时前置单引号。
+
+    仅处理字符串（数字保持原样），表头不处理，避免破坏模板/列名。
+    """
+    if isinstance(value, str) and value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
 def _csv_bytes(header: list, rows: list) -> bytes:
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\r\n")
     writer.writerow(header)
-    writer.writerows(rows)
+    for row in rows:
+        writer.writerow([_csv_safe_value(v) for v in row])
     # utf-8-sig：带 BOM，保证 Excel 直接双击不乱码
     return buffer.getvalue().encode("utf-8-sig")
 
@@ -921,6 +933,11 @@ class DataImportView(_BaseDBView):
 
         payload = {"success": True}
         payload.update(result)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[import] POST 导入 table=%s mode=%s dry_run=%s inserted=%s updated=%s failed=%s",
+                     result.get("table", ""), result.get("mode", ""), result.get("dry_run"),
+                     result.get("inserted"), result.get("updated"), result.get("failed"))
         return self.json(payload)
 
 

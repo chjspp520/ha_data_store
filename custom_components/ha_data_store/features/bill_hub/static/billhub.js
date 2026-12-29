@@ -246,12 +246,19 @@
   function reportUrlHTML(u) {
     if (!u || !u.token) return "";
     const url = postUrlTemplate(u.token);
+    const sample = '[{"bill_time":"2026-12-22 10:00:00","amount":28.5,"direction":"支出","bill_no":"4200001234"}]';
     return `<div class="ph-report-url">
       <span class="ph-report-label">上报地址</span>
       <code>${esc(url)}</code>
-      <button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="BillHubUI.copyUrl('${escJs(u.token)}')">复制</button>
-      <button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="BillHubUI.rotateToken('${escJs(u.person_key)}')">重置</button>
-    </div>`;
+      <button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="BillHubUI.copyUrl('${escJs(u.token)}')">📋 复制地址</button>
+      <button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="BillHubUI.rotateToken('${escJs(u.person_key)}')">🔄 重置 token</button>
+    </div>
+    <div class="ph-report-url" style="border-bottom:none;margin:-4px 0 4px;padding-bottom:4px">
+      <span class="ph-report-label">请求体示例</span>
+      <code>${esc(sample)}</code>
+      <button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="BillHubUI.copyText('${escJs(sample)}')">📋 复制示例</button>
+    </div>
+    <div class="hint" style="margin:0 0 8px;line-height:1.7">把 <code>&lt;你的key&gt;</code> 替换为自己配置好权限的 API Key 即可上报；支持数组批量提交，<code>bill_time</code>（无时区，日期与时间用空格，如 <code>2026-12-22 10:00:00</code>）、<code>amount</code>、<code>direction</code> 必填。</div>`;
   }
 
   function mapRowsHTML(sid, map, srcFields) {
@@ -482,9 +489,15 @@
       <div style="margin-top:8px"><button class="btn-green" onclick="BillHubUI.testPost('${escJs(u.token)}')">测试上报</button></div>`;
   }
 
+  function bhLocalTs(d) {
+    const p = (n) => String(n).padStart(2, "0");
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate())
+      + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+
   async function testPost(token) {
     const sample = [{
-      bill_time: new Date().toISOString().slice(0, 19).replace("T", " "),
+      bill_time: bhLocalTs(new Date()),
       amount: 1.23, direction: "支出", bill_no: "test_" + Date.now(),
       source: "db_viewer_test", remark: "界面测试",
     }];
@@ -493,9 +506,40 @@
     if (j.success) await loadUsers();
   }
 
+  // 🛠 数据维护：弹窗展示（日汇总表回填）
+  function toggleMaint(show) {
+    const sec = document.getElementById("bhMaintSection");
+    const btn = document.getElementById("bhMaintToggle");
+    if (!sec) return;
+    const openLabel = "🛠 数据维护";
+    const closeLabel = "✕ 收起维护";
+    if (typeof HdsModal !== "undefined" && HdsModal) {
+      const willShow = (show === undefined) ? !HdsModal.hasNode(sec) : !!show;
+      if (!willShow) {
+        if (HdsModal.hasNode(sec)) HdsModal.close();
+        else sec.style.display = "none";
+        if (btn) btn.textContent = openLabel;
+        return;
+      }
+      sec.style.display = "";
+      if (btn) btn.textContent = closeLabel;
+      HdsModal.open({
+        title: "🛠 数据维护",
+        width: 900,
+        nodes: [sec],
+        onClose: function () { sec.style.display = "none"; if (btn) btn.textContent = openLabel; },
+      });
+      return;
+    }
+    const willShow = (show === undefined) ? (sec.style.display === "none") : !!show;
+    sec.style.display = willShow ? "" : "none";
+    if (btn) btn.textContent = willShow ? closeLabel : openLabel;
+  }
+
   const BillHubUI = {
     renderPostExample,
     testPost,
+    toggleMaint,
     mount: async function () {
       const panel = document.getElementById("sub-billhub");
       if (!panel) return;
@@ -520,12 +564,16 @@
     try {
       await ensurePageKey();
       await loadUsers();
+      try { await BillHubUI.loadAutoSettings(); } catch (e) { /* ignore */ }
       renderPostExample();
     } catch (e) {
       toast("个人账单加载失败：" + e, false);
     }
     },
-    load: loadUsers,
+    load: async function () {
+      await loadUsers();
+      try { await BillHubUI.loadAutoSettings(); } catch (e) { /* ignore */ }
+    },
     loadTree,
     startCreate() {
       if (state.newUserOpen) {
@@ -595,6 +643,10 @@
       if (!token) { toast("该用户没有可复制的 token", false); return; }
       copy(String(token));
     },
+    copyText(text) {
+      if (!text) return;
+      copy(String(text));
+    },
     editSource(sid) {
       state.sourceEditId = sid;
       const s = state.sources.find((x) => x.id === sid) || {};
@@ -656,6 +708,28 @@
   // 面板容器（与个人健康同样的结构与说明文案风格）
   function panelHTML() {
     return `
+      <div class="section" id="bhAutoSettingsBox">
+        <div class="eg-head">
+          <h3>⚙️ 自动计算设置 <span class="hint">账单日表自动刷新</span></h3>
+          <div class="eg-head-actions">
+            <button class="btn-accent" id="bhMaintToggle" onclick="BillHubUI.toggleMaint()">🛠 数据维护</button>
+          </div>
+        </div>
+        <div class="hint" style="line-height:1.75;margin-bottom:8px">
+          只控制自动触发：账单写入/更新后是否自动刷新 <code>footprint_bill_daily</code>。<br>
+          手动「立即回填」以及一生足迹回填坐标后的刷新不受此开关限制；关闭后新数据只写源表，需点「🛠 数据维护」手动回填。
+        </div>
+        <div class="mod-auto-grid">
+          <label class="mod-auto-item" title="账单写入/更新后自动刷新 footprint_bill_daily">
+            <span class="mod-auto-head"><input type="checkbox" id="bhAutoDaily" checked> 自动刷新账单日表 footprint_bill_daily</span>
+            <span class="mod-auto-desc">账单写入/更新后自动按日刷新账单日表；关闭后新数据只写源表，需点「🛠 数据维护」手动回填。</span>
+          </label>
+        </div>
+        <div class="mod-auto-actions">
+          <button class="btn-green" onclick="BillHubUI.saveAutoSettings()">💾 保存设置</button>
+          <span id="bhAutoHint" class="hint"></span>
+        </div>
+      </div>
       <div class="section">
         <div class="eg-head">
           <h3>🧾 个人账单用户</h3>
@@ -677,15 +751,9 @@
         </summary>
         <div id="bhPostExample" class="hint" style="margin-top:8px">创建用户后在这里显示每人独立的上报地址、curl 命令和完整 JSON 示例。</div>
       </details>
-      <details class="section">
-        <summary>
-          <span class="eg-head">
-            <span style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;font-size:14px;color:var(--accent)">🛠 数据维护 <span class="hint">日汇总表回填</span></span>
-            <span class="eg-head-actions">
-              <button class="btn-accent" onclick="event.stopPropagation();BillHubUI.load()">🔄 刷新</button>
-            </span>
-          </span>
-        </summary>
+      <div class="section" id="bhMaintSection" style="display:none">
+        <div class="eg-editor-card">
+        <h4 class="eg-editor-title">🛠 数据维护 <span class="hint" style="font-weight:400">日汇总表回填</span></h4>
         <div class="hint">账单写入时已按日自动增量更新 <code>footprint_bill_daily</code> 日汇总表；若历史数据或坐标回填后有偏差，可按日期手动回填。</div>
         <div class="form-grid" style="grid-template-columns:repeat(auto-fit, minmax(190px, 1fr));margin-top:10px;align-items:end">
           <div><label>开始日期（留空=全部）</label><input type="date" id="bhStart"></div>
@@ -693,13 +761,51 @@
           <div><label>指定日期（逗号分隔，优先）</label><input type="text" id="bhDays" placeholder="2026-11-25,2026-11-26"></div>
           <div style="display:flex;align-items:flex-end;gap:8px">
             <button class="btn-green" onclick="BillHubUI.rebuild()">🔄 立即回填</button>
+            <button class="btn-accent" onclick="BillHubUI.load()">🔄 刷新</button>
             <span id="bhRebuildResult" style="font-size:12px;color:var(--text2)"></span>
           </div>
         </div>
-      </details>`;
+        <div class="bridge-form-footer" style="margin-top:12px">
+          <button class="btn-accent" type="button" onclick="BillHubUI.toggleMaint(false)">关闭</button>
+        </div>
+        </div>
+      </div>`;
   }
 
   // 数据维护回填
+  BillHubUI.loadAutoSettings = async function () {
+    const chk = document.getElementById('bhAutoDaily');
+    const hint = document.getElementById('bhAutoHint');
+    if (!chk) return;
+    try {
+      const j = await api(`${API}/settings?noCache=1`);
+      if (!j || !j.success) { if (hint) hint.textContent = '读取失败：' + ((j && j.error) || ''); return; }
+      chk.checked = !!j.auto_daily_refresh;
+      if (hint) hint.textContent = j.auto_daily_refresh
+        ? '当前：开启（账单写入后自动刷新日表）'
+        : '当前：关闭（新数据仅写源表，需手动回填）';
+    } catch (e) {
+      if (hint) hint.textContent = '读取失败：' + e;
+    }
+  };
+
+  BillHubUI.saveAutoSettings = async function () {
+    const chk = document.getElementById('bhAutoDaily');
+    const hint = document.getElementById('bhAutoHint');
+    const enabled = !!(chk && chk.checked);
+    try {
+      const j = await postJSON(`${API}/settings`, { auto_daily_refresh: enabled });
+      if (j && j.success) {
+        if (hint) hint.textContent = j.message || (enabled ? '已开启' : '已关闭');
+        toast(j.message || '已保存', true);
+      } else if (hint) {
+        hint.textContent = '保存失败：' + ((j && j.error) || '');
+      }
+    } catch (e) {
+      if (hint) hint.textContent = '保存失败：' + e;
+    }
+  };
+
   BillHubUI.rebuild = async function () {
     const v = (k) => { const e = document.getElementById(k); return e ? String(e.value || '').trim() : ''; };
     const out = document.getElementById('bhRebuildResult');

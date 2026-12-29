@@ -36,10 +36,49 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import time
 from typing import Any, Iterable
 
 from ..footprint.footprint_dwell import BILL_TABLE, _columns, _has_table, _num
+from ...const import COMM_AUTO_DAILY_REFRESH_KEY, BILL_AUTO_DAILY_REFRESH_KEY
 from ...core.utils.db_util import open_db
+from ...core.utils.logger import get_logger as _log_local
+
+
+def _read_bool_setting(db_path: str, key: str, default: bool = True) -> bool:
+    try:
+        from ..settings.app_settings import get_value
+        raw = str(get_value(db_path, key, "")).strip()
+        if raw == "":
+            return default
+        return raw.lower() not in ("0", "false", "no", "off")
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def _write_bool_setting(db_path: str, key: str, enabled: bool) -> bool:
+    from ..settings.app_settings import set_value
+    val = bool(enabled)
+    set_value(db_path, key, "1" if val else "0")
+    return val
+
+
+def get_comm_auto_refresh(db_path: str) -> bool:
+    """通讯写入/上报后是否自动刷新 footprint_comm_daily（默认开）。"""
+    return _read_bool_setting(db_path, COMM_AUTO_DAILY_REFRESH_KEY, True)
+
+
+def set_comm_auto_refresh(db_path: str, enabled: bool) -> bool:
+    return _write_bool_setting(db_path, COMM_AUTO_DAILY_REFRESH_KEY, enabled)
+
+
+def get_bill_auto_refresh(db_path: str) -> bool:
+    """账单写入/更新后是否自动刷新 footprint_bill_daily（默认开）。"""
+    return _read_bool_setting(db_path, BILL_AUTO_DAILY_REFRESH_KEY, True)
+
+
+def set_bill_auto_refresh(db_path: str, enabled: bool) -> bool:
+    return _write_bool_setting(db_path, BILL_AUTO_DAILY_REFRESH_KEY, enabled)
 
 
 def _resolve_comm_table(conn: sqlite3.Connection, requested: str = "") -> str:
@@ -62,6 +101,16 @@ def _resolve_comm_table(conn: sqlite3.Connection, requested: str = "") -> str:
     return ""
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _write_log(level: str, msg: str, *args) -> None:
+    """写集成本地日志（日志查看页可见）；无 logger 时静默。"""
+    try:
+        lg = _log_local()
+        if lg is not None:
+            getattr(lg, level)(msg, *args)
+    except Exception:  # noqa: BLE001
+        pass
 
 CDAY_COMM = "footprint_comm_daily"
 CDAY_BILL = "footprint_bill_daily"
@@ -171,14 +220,18 @@ def refresh_comm_days(db_path: str, days: Iterable[str],
     days = sorted({str(d or "").strip()[:10] for d in days if str(d or "").strip()})
     if not days:
         return {"days": 0, "rows": 0}
+    started = time.monotonic()
     conn = _conn(db_path)
     try:
         ensure_daily_tables(conn)
         comm = _resolve_comm_table(conn, comm_table)
         if not comm or not _has_table(conn, comm):
+            _write_log("warning", "[daily_agg] 通讯日表重算跳过：通讯表不存在 table=%s",
+                       comm or comm_table or "-")
             return {"days": 0, "rows": 0, "error": "通讯表不存在"}
         cols = _columns(conn, comm)
         if "time" not in cols:
+            _write_log("warning", "[daily_agg] 通讯日表重算跳过：通讯表缺 time 列 table=%s", comm)
             return {"days": 0, "rows": 0, "error": "通讯表缺 time 列"}
         sel = _sel(cols, "time", "channel", "msg_type", "duration",
                    "traffic_usage", "province", "city", "district")
@@ -246,11 +299,20 @@ def refresh_comm_days(db_path: str, days: Iterable[str],
                     f"INSERT INTO {CDAY_COMM} ({cols_sql}) VALUES ({ph_sql})",
                     [key + tuple(round(v, 3) if isinstance(v, float) else v
                                  for v in slot.values())
-                     for key, slot in sorted(aggs.items())],
+                            for key, slot in sorted(aggs.items())],
                 )
                 rows += len(aggs)
             conn.commit()
+        _write_log(
+            "info",
+            "[daily_agg] 通讯日表重算 days=%d rows=%d table=%s cost=%.2fs",
+            len(days), rows, comm or "-", time.monotonic() - started,
+        )
         return {"days": len(days), "rows": rows}
+    except Exception as exc:  # noqa: BLE001
+        _write_log("error", "[daily_agg] 通讯日表重算异常 table=%s: %s",
+                   comm_table or "-", exc)
+        raise
     finally:
         conn.close()
 
@@ -260,13 +322,16 @@ def refresh_bill_days(db_path: str, days: Iterable[str]) -> dict:
     days = sorted({str(d or "").strip()[:10] for d in days if str(d or "").strip()})
     if not days:
         return {"days": 0, "rows": 0}
+    started = time.monotonic()
     conn = _conn(db_path)
     try:
         ensure_daily_tables(conn)
         if not _has_table(conn, BILL_TABLE):
+            _write_log("warning", "[daily_agg] 账单日表重算跳过：账单表不存在")
             return {"days": 0, "rows": 0, "error": "账单表不存在"}
         cols = _columns(conn, BILL_TABLE)
         if "bill_time" not in cols:
+            _write_log("warning", "[daily_agg] 账单日表重算跳过：账单表缺 bill_time 列")
             return {"days": 0, "rows": 0, "error": "账单表缺 bill_time 列"}
         sel = _sel(cols, "bill_time", "amount", "direction",
                    "province", "city", "location")
@@ -315,7 +380,15 @@ def refresh_bill_days(db_path: str, days: Iterable[str]) -> dict:
                 )
                 rows += len(aggs)
             conn.commit()
+        _write_log(
+            "info",
+            "[daily_agg] 账单日表重算 days=%d rows=%d cost=%.2fs",
+            len(days), rows, time.monotonic() - started,
+        )
         return {"days": len(days), "rows": rows}
+    except Exception as exc:  # noqa: BLE001
+        _write_log("error", "[daily_agg] 账单日表重算异常: %s", exc)
+        raise
     finally:
         conn.close()
 

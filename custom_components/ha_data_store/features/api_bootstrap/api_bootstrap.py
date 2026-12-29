@@ -36,7 +36,6 @@ from ..settings.app_settings import get_list
 from ...const import (
     DOMAIN,
     TABLE_API_ENDPOINTS,
-    TABLE_ATTR_TYPE_DEFS,
     TABLE_AUTOMATIONS,
     TABLE_BRIDGE_CONNECTIONS,
     TABLE_BRIDGE_ENTITIES,
@@ -82,33 +81,17 @@ def _onthisday_exclude(db_path: str, hass: HomeAssistant) -> dict:
 
 
 def _attr_types(db_path: str, hass: HomeAssistant) -> dict:
-    from ...const import get_attr_table_name
-    conn = _connect(db_path)
-    try:
-        rows = _rows(conn, f"SELECT * FROM {TABLE_ATTR_TYPE_DEFS} ORDER BY type_name")
-        for row in rows:
-            tn = row.get("type_name", "")
-            r2 = conn.execute(
-                "SELECT collect_mode, collect_interval FROM entity_configs "
-                "WHERE category = 'attribute' AND attr_type = ? AND enabled = 1 LIMIT 1",
-                (tn,),
-            ).fetchone()
-            row["collect_mode"] = (r2["collect_mode"] or "") if r2 else ""
-            row["collect_interval"] = (r2["collect_interval"] or 30) if r2 else 30
-            try:
-                tbl = get_attr_table_name(tn)
-                r3 = conn.execute(f'SELECT MAX(datetime) AS t FROM "{tbl}"').fetchone()
-                row["last_data_time"] = (r3[0] if r3 and r3[0] else "")
-            except sqlite3.Error:
-                row["last_data_time"] = ""
-        stats = hass.data.get(DOMAIN, {}).get("_attr_trigger_stats", {})
-        for row in rows:
-            st = stats.get(row.get("type_name"), {})
-            row["last_trigger_count"] = st.get("count", 0)
-            row["last_trigger_time"] = st.get("time", "")
-        return {"data": rows}
-    finally:
-        conn.close()
+    # 与 /attr_types 共用同一查询（含解析后的 field_mapping/extra_fields、
+    # entity_ids/entity_count、collect_time/collect_weekdays/collect_on_start），
+    # 避免首屏聚合字段落后于原接口导致前端显示缺失
+    from ..attribute.api import query_attr_types
+    rows = query_attr_types(db_path)
+    stats = hass.data.get(DOMAIN, {}).get("_attr_trigger_stats", {})
+    for row in rows:
+        st = stats.get(row.get("type_name"), {})
+        row["last_trigger_count"] = st.get("count", 0)
+        row["last_trigger_time"] = st.get("time", "")
+    return {"data": rows}
 
 
 def _metrics(db_path: str, hass: HomeAssistant) -> dict:

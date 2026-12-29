@@ -35,6 +35,16 @@ EXTRA_COLS: tuple[tuple[str, str, str], ...] = (
     ("on_state_delay_sec", "0", "INTEGER"),
     ("off_state_source_entity", "''", "TEXT"),
     ("off_state_delay_sec", "0", "INTEGER"),
+    # 设备类型（大 / 小）：code 对应 device_types 表；默认空 = 未分类
+    ("device_type", "''", "TEXT"),
+    ("device_subtype", "''", "TEXT"),
+    # 设备图标（mdi:xxx）：前端按类型推荐/选择，可自定义；空 = 未设置
+    ("device_icon", "''", "TEXT"),
+    # 每日指定时间采集（collect_mode=daily）：时间列表 HH:MM（多个逗号分隔）、
+    # 周几限制（0=周一..6=周日，空=每天）、启动/错过补采（0/1）
+    ("collect_time", "''", "TEXT"),
+    ("collect_weekdays", "''", "TEXT"),
+    ("collect_on_start", "0", "INTEGER"),
 )
 
 

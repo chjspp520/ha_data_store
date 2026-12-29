@@ -223,6 +223,7 @@ def _insert_device_on_record(
     db_path: str, entity_id: str, name: str, on_time: str, on_power: float | None,
     room: str = "", pending_json_path: str = "", state_attr: str = "",
     ha_context_id: str = "", on_entity_state: str = "",
+    device_type: str = "", device_subtype: str = "", device_icon: str = "",
 ) -> int | None:
     """写入开机记录，返回新记录 id。若 pending_json_path 非空则同步写入 JSON。"""
     # 毫秒防护：截断可能的毫秒后缀
@@ -235,9 +236,11 @@ def _insert_device_on_record(
     try:
         conn.execute(
             f"INSERT INTO {TABLE_DEVICE_HISTORY} "
-            f"(entity_id, name, on_time, off_time, on_power, off_power, energy_consumed, duration, room, on_entity_state) "
-            f"VALUES (?, ?, ?, '', ?, NULL, NULL, NULL, ?, ?)",
-            (entity_id, name, on_time, on_power, room, str(on_entity_state or "")),
+            "(entity_id, name, on_time, off_time, on_power, off_power, energy_consumed, "
+            "duration, room, on_entity_state, device_type, device_subtype, device_icon) "
+            "VALUES (?, ?, ?, '', ?, NULL, NULL, NULL, ?, ?, ?, ?, ?)",
+            (entity_id, name, on_time, on_power, room, str(on_entity_state or ""),
+             str(device_type or ""), str(device_subtype or ""), str(device_icon or "")),
         )
         record_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 
@@ -341,6 +344,7 @@ def _apply_source_values(
 def _insert_device_change_record(
     db_path: str, entity_id: str, name: str, ts: str, power: float | None,
     room: str = "", state_attr: str = "", entity_state: str = "",
+    device_type: str = "", device_subtype: str = "", device_icon: str = "",
 ) -> int | None:
     """状态变化即开关：on_time = off_time = 同一时刻，写一条完整会话。
 
@@ -354,10 +358,12 @@ def _insert_device_change_record(
     try:
         cur = conn.execute(
             f"INSERT INTO {TABLE_DEVICE_HISTORY} "
-            f"(entity_id, name, on_time, off_time, on_power, off_power, energy_consumed, duration, room, state_attr, on_entity_state, off_entity_state) "
-            f"VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?)",
+            "(entity_id, name, on_time, off_time, on_power, off_power, energy_consumed, duration, "
+            "room, state_attr, on_entity_state, off_entity_state, device_type, device_subtype, device_icon) "
+            "VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, ?)",
             (entity_id, name, ts, ts, power, power, room, state_attr,
-             str(entity_state or ""), str(entity_state or "")),
+             str(entity_state or ""), str(entity_state or ""),
+             str(device_type or ""), str(device_subtype or ""), str(device_icon or "")),
         )
         rid = int(cur.lastrowid)
         conn.commit()
@@ -824,7 +830,10 @@ def _get_unclosed_device_records(db_path: str) -> list[dict]:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute(
             f"SELECT dh.id, dh.entity_id, dh.name, dh.on_time, dh.on_power, "
-            f"  ec.power_entity, ec.room, dh.on_entity_state "
+            f"  ec.power_entity, ec.room, dh.on_entity_state, "
+            f"  COALESCE(NULLIF(dh.device_type, ''), ec.device_type, '') AS device_type, "
+            f"  COALESCE(NULLIF(dh.device_subtype, ''), ec.device_subtype, '') AS device_subtype, "
+            f"  COALESCE(NULLIF(dh.device_icon, ''), ec.device_icon, '') AS device_icon "
             f"FROM {TABLE_DEVICE_HISTORY} dh "
             f"LEFT JOIN {TABLE_ENTITY_CONFIGS} ec ON dh.entity_id = ec.entity_id "
             f"WHERE dh.off_time = '' OR dh.off_time IS NULL"
@@ -1342,9 +1351,12 @@ def _do_midnight_splits(db_path: str, items: list[dict], off_time_str: str,
             init_es = str(item.get("on_entity_state") or "")
             conn.execute(
                 f"INSERT INTO {TABLE_DEVICE_HISTORY} "
-                f"(entity_id, name, on_time, off_time, on_power, off_power, energy_consumed, duration, cross_day, room, state_attr, on_entity_state) "
-                f"VALUES (?, ?, ?, '', ?, NULL, NULL, NULL, 1, ?, ?, ?)",
-                (entity_id, name, on_time_str, current_power, room, init_sa, init_es),
+                "(entity_id, name, on_time, off_time, on_power, off_power, energy_consumed, "
+                "duration, cross_day, room, state_attr, on_entity_state, device_type, device_subtype, device_icon) "
+                "VALUES (?, ?, ?, '', ?, NULL, NULL, NULL, 1, ?, ?, ?, ?, ?, ?)",
+                (entity_id, name, on_time_str, current_power, room, init_sa, init_es,
+                 str(item.get("device_type") or ""), str(item.get("device_subtype") or ""),
+                 str(item.get("device_icon") or "")),
             )
             new_record_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 

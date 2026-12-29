@@ -73,6 +73,7 @@ from datetime import datetime, timedelta
 
 from ...const import TABLE_FOOTPRINT_CONFIGS, TABLE_FOOTPRINT_POINTS
 from ...core.api_base import _safe_error
+from ...core.utils.db_util import open_db as _open_db
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -532,6 +533,7 @@ def _fill_common(
         ).fetchall()
 
         scanned = matched = 0
+        hit_days: set[str] = set()
         kinds: dict[str, int] = defaultdict(int)
         updates: list = []
         changes: list = []
@@ -617,6 +619,7 @@ def _fill_common(
                         }, ensure_ascii=False),
                     ))
             matched += 1
+            hit_days.add(dt.strftime("%Y-%m-%d"))
             if len(updates) >= _BATCH and not preview:
                 _flush(conn, table, kind, updates)
                 updates = []
@@ -638,6 +641,7 @@ def _fill_common(
             "matched": matched,
             "skipped": scanned - matched,
             "kinds": dict(kinds),
+            "dates": sorted(hit_days),
             "preview": bool(preview),
             "elapsed_ms": int((time.time() - t0) * 1000),
         }
@@ -745,12 +749,12 @@ def fill_bill_admin(
                 where.append("bill_time <= ?")
                 params.append(end + (" 23:59:59" if len(end) <= 10 else ""))
         rows = conn.execute(
-            f"SELECT id, location, province, city FROM {TABLE_BILLS} WHERE "
+            f"SELECT id, location, province, city, bill_time FROM {TABLE_BILLS} WHERE "
             + " AND ".join(where),
             params,
         ).fetchall()
         if not rows:
-            return {"success": True, "scanned": 0, "filled": 0,
+            return {"success": True, "scanned": 0, "filled": 0, "dates": [],
                     "elapsed_ms": int((time.time() - t0) * 1000)}
 
         # 区县 → (省, 市)：取足迹点里出现最多的组合（同名区县按足迹实际分布消歧）
@@ -773,7 +777,8 @@ def fill_bill_admin(
                 by_city[nm] = (prov or "", city or "")
 
         updates: list = []
-        for rid, loc, prov, city in rows:
+        filled_days: set[str] = set()
+        for rid, loc, prov, city, btime in rows:
             nm = str(loc or "").strip()
             p2, c2 = by_district.get(nm) or by_city.get(nm) or ("", "")
             np = prov or p2
@@ -783,6 +788,9 @@ def fill_bill_admin(
             if not np and not nc:
                 continue
             updates.append((np, nc, rid))
+            day = str(btime or "")[:10]
+            if day:
+                filled_days.add(day)
         for i in range(0, len(updates), _BATCH):
             conn.executemany(
                 f"UPDATE {TABLE_BILLS} SET province = ?, city = ? WHERE id = ?",
@@ -793,6 +801,7 @@ def fill_bill_admin(
             "success": True,
             "scanned": len(rows),
             "filled": len(updates),
+            "dates": sorted(filled_days),
             "elapsed_ms": int((time.time() - t0) * 1000),
         }
     except sqlite3.Error as exc:
@@ -907,6 +916,7 @@ def fill_comm_admin(
         updates: list = []
         kinds: dict[str, int] = defaultdict(int)
         filled = 0
+        filled_days: set[str] = set()
         for rid, ttext, _loc, prov, city, district in rows:
             dt = _parse_dt(ttext)
             if dt is None:
@@ -927,6 +937,9 @@ def fill_comm_admin(
                 rid,
             ))
             filled += 1
+            day = str(ttext or "")[:10]
+            if day:
+                filled_days.add(day)
             if len(updates) >= _BATCH:
                 _flush_comm_admin(conn, comm_table, updates)
                 updates = []
@@ -935,6 +948,7 @@ def fill_comm_admin(
         conn.commit()
         return {
             "success": True, "scanned": len(rows), "filled": filled,
+            "dates": sorted(filled_days),
             "kinds": dict(kinds), "elapsed_ms": int((time.time() - t0) * 1000),
         }
     except sqlite3.Error as exc:
@@ -1008,13 +1022,24 @@ def backfill(
                 job_id=job_id, preview=preview,
             )
             try:
-                res["admin"] = fill_comm_admin(
+                admin_res = fill_comm_admin(
                     db_path, comm_table=tbl, mode="missing",
                     start=start, end=end, target_persons=target_persons,
                 )
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("[footprint] 通讯省市县补齐失败 %s: %s", tbl, exc)
-                res["admin"] = {"success": False, "error": _safe_error(exc)}
+                admin_res = {"success": False, "error": _safe_error(exc)}
+            res["admin"] = admin_res
+            if not preview:
+                changed_days = sorted(set(res.get("dates") or [])
+                                      | set((admin_res or {}).get("dates") or []))
+                if changed_days:
+                    try:
+                        from ..daily_agg.daily_agg import refresh_comm_days
+                        res["daily_refresh"] = refresh_comm_days(
+                            db_path, changed_days, comm_table=tbl)
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("[footprint] 通讯日表刷新失败 %s: %s", tbl, exc)
             res["table"] = tbl
             entries.append(res)
         out["comm"] = {
@@ -1031,6 +1056,15 @@ def backfill(
             match_mode=match_mode, include_unassigned=include_unassigned,
             job_id=job_id, preview=preview,
         )
+        if not preview and out["bill"].get("success"):
+            changed_days = sorted(set(out["bill"].get("dates") or [])
+                                  | set((out["bill"].get("admin") or {}).get("dates") or []))
+            if changed_days:
+                try:
+                    from ..daily_agg.daily_agg import refresh_bill_days
+                    out["bill"]["daily_refresh"] = refresh_bill_days(db_path, changed_days)
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("[footprint] 账单日表刷新失败: %s", exc)
     if "health" in types:
         try:
             from ..health import geo as _health_geo
@@ -1086,4 +1120,128 @@ def auto_fill_day(
             out["health"] = _health_geo.auto_fill_days(db_path, [day])
         except Exception as exc:  # noqa: BLE001
             _LOGGER.debug("[footprint] 自动补健康坐标失败: %s", exc)
+    return out
+
+
+def auto_backfill_days(db_path: str, days: list[str]) -> dict:
+    """足迹有新数据后延迟自动回填（健康 / 通讯 / 账单，只补空缺）。
+
+    与采集时即时回填（comm_post / personal_bill._insert_rows_sync / health ingest）
+    互补：那些入口在「业务数据先到、足迹后到」时拿不到坐标；本函数在足迹新增点
+    （文件导入 / POST / 实体监听 / 地铁补点）延迟 N 分钟后对受影响日期补跑。
+
+    - 通讯：所有 attr_* 通讯表；mode="all" 覆盖本地城市坐标表的「市中心假坐标」，
+      再补省市县（已有不动）。
+    - 账单：mode="missing"（坐标 + 省 / 市 / 区县；fill_bill_coords 已含 admin）。
+    - 健康：仅回填 ph_users 中 enabled=1 且 auto_geo=1 的人（与上报自动回填同口径）。
+    - 通讯 / 账单回填后按各自「自动刷新日表」开关刷新受影响日期。
+    """
+    day_list = sorted({str(d).strip()[:10] for d in (days or []) if str(d).strip()})
+    day_list = [d for d in day_list if len(d) == 10]
+    if not day_list:
+        return {"success": True, "skipped": True, "reason": "无日期", "days": []}
+    ok, why = has_footprint_data(db_path)
+    if not ok:
+        _LOGGER.debug("[footprint] 跳过延迟自动回填：%s", why)
+        return {"success": True, "skipped": True, "reason": why, "days": day_list}
+    out: dict = {"success": True, "days": day_list}
+
+    # 1) 通讯（可能存在多张 attr_* 通讯表）
+    comm_tables: list[str] = []
+    try:
+        from .footprint import _comm_backfill_tables
+        comm_tables = _comm_backfill_tables(db_path)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("[footprint] 读取通讯表清单失败: %s", exc)
+    if not comm_tables:
+        comm_tables = [DEFAULT_COMM_TABLE]
+    comm_entries: list[dict] = []
+    for tbl in comm_tables:
+        if not table_ok(tbl):
+            continue
+        entry: dict = {"table": tbl}
+        try:
+            res = fill_comm_coords(
+                db_path, comm_table=tbl, mode="all", days=day_list,
+                match_mode="same_first",
+            )
+            entry["coords"] = res
+            try:
+                entry["admin"] = fill_comm_admin(
+                    db_path, comm_table=tbl, mode="missing", days=day_list,
+                )
+            except Exception as exc:  # noqa: BLE001
+                entry["admin"] = {"success": False, "error": _safe_error(exc)}
+            if res.get("success") and not res.get("skipped"):
+                changed = sorted(set(res.get("dates") or [])
+                                 | set((entry.get("admin") or {}).get("dates") or []))
+                if changed:
+                    try:
+                        from ..daily_agg.daily_agg import refresh_comm_days, get_comm_auto_refresh
+                        if get_comm_auto_refresh(db_path):
+                            entry["daily_refresh"] = refresh_comm_days(
+                                db_path, changed, comm_table=tbl)
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("[footprint] 通讯日表刷新失败 %s: %s", tbl, exc)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("[footprint] 通讯自动回填失败 %s: %s", tbl, exc)
+            entry["coords"] = {"success": False, "error": _safe_error(exc)}
+        comm_entries.append(entry)
+    out["comm"] = comm_entries
+
+    # 2) 账单
+    try:
+        bill_res = fill_bill_coords(
+            db_path, mode="missing", days=day_list, match_mode="same_first",
+        )
+        out["bill"] = bill_res
+        if bill_res.get("success") and not bill_res.get("skipped"):
+            changed = sorted(set(bill_res.get("dates") or [])
+                             | set((bill_res.get("admin") or {}).get("dates") or []))
+            if changed:
+                try:
+                    from ..daily_agg.daily_agg import refresh_bill_days, get_bill_auto_refresh
+                    if get_bill_auto_refresh(db_path):
+                        bill_res["daily_refresh"] = refresh_bill_days(db_path, changed)
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("[footprint] 账单日表刷新失败: %s", exc)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("[footprint] 账单自动回填失败: %s", exc)
+        out["bill"] = {"success": False, "error": _safe_error(exc)}
+
+    # 3) 健康（仅 auto_geo 用户）
+    auto_users: list[str] = []
+    try:
+        conn = _open_db(db_path, timeout=30)
+        try:
+            auto_users = [
+                str(r[0] or "").strip()
+                for r in conn.execute(
+                    "SELECT person_key FROM ph_users "
+                    "WHERE COALESCE(enabled, 1) = 1 AND COALESCE(auto_geo, 1) = 1"
+                )
+            ]
+            auto_users = [p for p in auto_users if p]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        _LOGGER.debug("[footprint] 读取健康用户失败: %s", exc)
+    if auto_users:
+        try:
+            from ..health import geo as _health_geo
+            out["health"] = _health_geo.fill_health_coords(
+                db_path, mode="missing", days=day_list,
+                target_persons=auto_users, match_mode="same_first",
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("[footprint] 健康自动回填失败: %s", exc)
+            out["health"] = {"success": False, "error": _safe_error(exc)}
+    else:
+        out["health"] = {"success": True, "skipped": True, "reason": "无启用自动回填的健康用户"}
+
+    out["comm_matched"] = sum(
+        int(((e.get("coords") or {}).get("matched") or 0)) for e in comm_entries
+    )
+    out["bill_matched"] = int((out.get("bill") or {}).get("matched") or 0)
+    out["health_matched"] = int((out.get("health") or {}).get("matched") or 0)
     return out

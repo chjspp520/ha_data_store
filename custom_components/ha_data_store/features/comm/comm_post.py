@@ -21,6 +21,7 @@ from aiohttp import web
 from homeassistant.core import HomeAssistant
 
 from ...core.api_base import _BaseDBView, _get_client_ip, _safe_error
+from ...core.utils.logger import get_logger as _log_local
 from ...const import (
     ATTR_MODE_COMM,
     COMM_COLUMN_TYPES,
@@ -361,11 +362,13 @@ def ingest(db_path: str, token: str, body: Any, ip: str = "") -> dict:
                 )
         except Exception:  # noqa: BLE001 - 回填失败不阻断通讯入库
             _LOGGER.debug("[comm] POST 后自动回填坐标失败", exc_info=True)
-        # 只刷新本次写入涉及的日期（坐标回填之后，确保省市县是最新的）
+        # 只刷新本次写入涉及的日期（坐标回填之后，确保省市县是最新的；受自动刷新设置控制）
         try:
-            from ..daily_agg.daily_agg import refresh_comm_days
-            if dates:
+            from ..daily_agg.daily_agg import refresh_comm_days, get_comm_auto_refresh
+            if dates and get_comm_auto_refresh(db_path):
                 refresh_comm_days(db_path, dates, comm_table=table)
+            elif dates:
+                _LOGGER.debug("[comm] 自动刷新通讯日表已关闭，跳过 POST 涉及日期")
         except Exception:  # noqa: BLE001 - 日汇总失败不阻断入库
             _LOGGER.debug("[comm] POST 后刷新通讯日汇总失败", exc_info=True)
         return {
@@ -424,6 +427,10 @@ class CommTokensView(_BaseDBView):
                 )
             elif action == "delete" and token_id:
                 ok = await self._exec_in_executor(hass, delete_token, self._db_path, token_id)
+                _lg = _log_local()
+                if _lg:
+                    _lg.info("[comm] POST token 操作 action=delete id=%s ok=%s",
+                             token_id, bool(ok))
                 return self.json({"success": bool(ok)})
             else:
                 return self.json({"success": False, "error": "未知动作"}, status_code=400)
@@ -432,6 +439,10 @@ class CommTokensView(_BaseDBView):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("[comm] token 操作失败")
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[comm] POST token 操作 action=%s id=%s enabled=%s",
+                     action, (row or {}).get("id", token_id), (row or {}).get("enabled"))
         return self.json({"success": True, "token": row})
 
 
@@ -458,7 +469,16 @@ class CommIngestView(_BaseDBView):
             _LOGGER.exception("[comm] POST 导入失败")
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
         if not result.get("success"):
+            _lg = _log_local()
+            if _lg:
+                _lg.warning("[comm] POST 上报失败: %s", result.get("error") or "未知错误")
             return self.json(result, status_code=int(result.pop("status", 400) or 400))
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[comm] POST 上报 type=%s person=%s received=%s inserted=%s updated=%s ignored=%s",
+                     result.get("type_name"), result.get("person_key"),
+                     result.get("received"), result.get("inserted"),
+                     result.get("updated"), result.get("ignored"))
         return self.json(result)
 
 

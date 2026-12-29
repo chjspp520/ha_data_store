@@ -27,6 +27,7 @@ from ...core.api_base import (
 )
 from ...core.security import auth_code as _ac
 from ...core.security import credentials as _sec_creds
+from ...core.security import permissions as _pm
 from ...core.security.http_auth import (
     _admin_auth_error,
     _audit_log,
@@ -207,6 +208,11 @@ class AdminForcePasswordView(_BaseDBView):
             return resp
         if (resp := _check_remote_allowed(request)) is not None:
             return resp
+        # 默认口令首次改密必须来自 HA 同网段/可信 CIDR（即使打开了「允许远程访问」）
+        if not _pm.is_trusted_ip(ip, _pm.get_trusted_cidrs(db_path)):
+            _audit_log("[auth] 拒绝非可信网段的默认口令改密请求 ip=%s", ip, level="warning")
+            return self.json({"success": False, "error": "默认口令仅允许在 HA 同网段/可信网段修改"},
+                             status_code=403)
         if _ac.get_lockdown(db_path).get("active"):
             return web.Response(status=204)
         if not await self._exec_in_executor(hass, admin_password_is_default, db_path):

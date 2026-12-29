@@ -101,6 +101,9 @@ class AutomationsView(_BaseDBView):
         hass: HomeAssistant = request.app["hass"]
         if (resp := self._check_api_enabled(request)):
             return resp
+        # 新建自动化属于配置写入（可含任意 service 动作），与修改/运行接口同口径要求 db_edit
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
         try:
             body = await request.json()
         except Exception:
@@ -508,6 +511,9 @@ class AutomationLogsView(_BaseDBView):
     async def delete(self, request):
         hass: HomeAssistant = request.app["hass"]
         if (resp := self._check_api_enabled(request)):
+            return resp
+        # 清理执行日志同属写入操作，要求 db_edit
+        if (resp := self._check_db_edit_enabled(hass)):
             return resp
         try:
             days = max(1, int(request.query.get("days", 0) or 0))

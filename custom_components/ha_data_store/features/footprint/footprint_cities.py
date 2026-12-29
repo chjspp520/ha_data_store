@@ -38,13 +38,27 @@ import math
 import os
 import re
 import sqlite3
+import time
 from typing import Any
+
+from ...core.utils.logger import get_logger
 
 _LOGGER = logging.getLogger(__name__)
 
 
 def _log(level: str, msg: str, *args) -> None:
-    getattr(_LOGGER, level, _LOGGER.info)(msg, *args)
+    """优先写集成本地日志（日志查看页可见），本地 logger 不可用时回退 HA 日志。"""
+    lg = get_logger()
+    if lg is not None:
+        try:
+            getattr(lg, level, lg.info)(msg, *args)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        getattr(_LOGGER, level, _LOGGER.info)(msg, *args)
+    except Exception:  # noqa: BLE001
+        pass
 
 from ...const import (
     TABLE_FOOTPRINT_POINTS,
@@ -456,6 +470,7 @@ def refresh_city_summary(db_path: str, user: str = "") -> dict[str, Any]:
       既慢（2~4s）又不直观；现在只扫一遍点，毫秒级。
     点数 / 距离 / 首末日期：`footprint_city_daily`（由 `_recalc_day` 顺手写）。
     """
+    started = time.monotonic()
     conn = _db(db_path)
     try:
         ensure_city_tables(conn)
@@ -543,7 +558,15 @@ def refresh_city_summary(db_path: str, user: str = "") -> dict[str, Any]:
                 )
                 total += len(rows)
         conn.commit()
+        _log(
+            "info",
+            "[footprint] 城市汇总重算 user=%s users=%d cities=%d cost=%.2fs",
+            user or "all", len(users), total, time.monotonic() - started,
+        )
         return {"success": True, "users": len(users), "cities": total, "updated_at": _now_str()}
+    except Exception as exc:  # noqa: BLE001
+        _log("error", "[footprint] 城市汇总重算失败 user=%s: %s", user or "all", exc)
+        raise
     finally:
         conn.close()
 
@@ -666,8 +689,9 @@ def cities_summary(db_path: str, user: str = "", blocks: str = "top",
         if _summary_is_stale(conn, user):
             try:
                 refresh_city_summary(db_path, user)
-            except Exception:          # noqa: BLE001 - 物化失败也要能返回已有数据
-                pass
+            except Exception as exc:   # noqa: BLE001 - 物化失败也要能返回已有数据
+                _log("warning", "[footprint] 城市汇总自动重算失败 user=%s: %s",
+                     user or "all", exc)
 
         items: dict[str, dict] = {}
         unmatched: set[str] = set()

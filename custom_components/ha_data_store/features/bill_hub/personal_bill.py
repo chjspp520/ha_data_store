@@ -32,6 +32,7 @@ from homeassistant.core import HomeAssistant
 
 from ...core.api_base import _BaseDBView, _to_float_or_none
 from ...core.api_base import _safe_error
+from ...core.utils.logger import get_logger as _log_local
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1789,7 +1790,10 @@ def _refresh_bill_days_for_ids(db_path: str, ids: list[int], extra_days: Iterabl
     if not ids and not extra_days:
         return
     try:
-        from ..daily_agg.daily_agg import refresh_bill_days
+        from ..daily_agg.daily_agg import refresh_bill_days, get_bill_auto_refresh
+        if not get_bill_auto_refresh(db_path):
+            _LOGGER.debug("[bill] 自动刷新账单日表已关闭，跳过自动刷新")
+            return
         days = {str(d or "").strip()[:10] for d in extra_days if str(d or "").strip()}
         if ids:
             conn = sqlite3.connect(db_path, timeout=30)
@@ -2002,6 +2006,10 @@ class BillAddView(_BaseDBView):
         hass: HomeAssistant = request.app["hass"]
         try:
             ids = await self._exec_in_executor(hass, _insert_rows_sync, self._db_path, [rec])
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[bill] POST 新增账单 id=%s bill_time=%s amount=%s",
+                         ids[0], str(rec.get("bill_time") or ""), rec.get("amount"))
             return self.json({"success": True, "id": ids[0], "message": "账单已提交"})
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("[bill] 提交账单失败")
@@ -2054,6 +2062,9 @@ class BillBatchAddView(_BaseDBView):
         hass: HomeAssistant = request.app["hass"]
         try:
             ids = await self._exec_in_executor(hass, _insert_rows_sync, self._db_path, records)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[bill] POST 批量新增账单 inserted=%d skipped=%d", len(ids), skipped)
             return self.json({"success": True, "inserted": len(ids), "skipped": skipped,
                               "ids": ids, "message": f"已提交 {len(ids)} 条账单"})
         except Exception as exc:  # noqa: BLE001
@@ -2112,6 +2123,10 @@ class BillUpdateView(_BaseDBView):
         try:
             updated = await self._exec_in_executor(
                 hass, _update_rows_sync, self._db_path, id_list, clean)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[bill] POST 更新账单 ids=%s updated=%s fields=%s",
+                         id_list[:10], updated, ",".join(sorted(clean))[:80])
             return self.json({"success": True, "updated": updated, "ids": id_list,
                               "fields": sorted(clean), "message": f"已更新 {updated} 条账单"})
         except Exception as exc:  # noqa: BLE001
@@ -2155,6 +2170,10 @@ class BillRemarkView(_BaseDBView):
         try:
             updated = await self._exec_in_executor(
                 hass, _set_note_sync, self._db_path, id_list, note, append)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[bill] POST 账单备注 ids=%s updated=%s mode=%s",
+                         id_list[:10], updated, "append" if append else "set")
             return self.json({"success": True, "updated": updated, "ids": id_list,
                               "note": note, "mode": "append" if append else "set",
                               "message": f"已更新 {updated} 条备注"})
@@ -2238,6 +2257,9 @@ class BillDeleteView(_BaseDBView):
         hass: HomeAssistant = request.app["hass"]
         try:
             deleted = await self._exec_in_executor(hass, _delete)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[bill] DELETE 删除账单 ids=%s deleted=%s", id_list[:20], deleted)
             return self.json({"success": True, "deleted": deleted,
                               "message": f"已删除 {deleted} 条账单"})
         except Exception as exc:  # noqa: BLE001

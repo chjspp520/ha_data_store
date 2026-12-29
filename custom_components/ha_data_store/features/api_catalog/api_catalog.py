@@ -252,9 +252,9 @@ API_GROUPS: list[dict] = [
         ('fp:backfill_coords', '📍 回填通讯/账单坐标（POST）'),
     ]},
     {"key": 'g25', "label": '🔗 通讯、足迹、账单综合查询', "items": [
-        ('mix_overview', '📊 概览（单日全量：里程/时长/城市/通讯/账单/流量/小时/交通）'),
-        ('mix_drill', '📈 下钻（年/月/日/时 · 各类合计 + 地点）'),
-        ('mix_periods', '🗓 有数据日期（年/月/日 · 有无足迹/通讯/账单 + 合计）'),
+        ('mix_overview', '📊 概览（全部/单日全量：里程/时长/城市/通讯/账单/流量/小时/交通）'),
+        ('mix_drill', '📈 下钻（全部/年/月/日/时 · 各类合计 + 地点）'),
+        ('mix_periods', '🗓 有数据日期（年/月/日 · 有无足迹/通讯/账单 + 合计 · 支持自定义时间段）'),
         ('mix_city', '🏙 城市汇总（省/市/县 · 三类数据 · 可筛选指定城市）'),
         ('timeline', '🕘 统一事件流（设备/操作/自动化…合并时间线）'),
         ('room_occupancy', '🏠 房间占用排行（有人时长 + 门户事件）'),
@@ -417,6 +417,13 @@ API_GROUPS: list[dict] = [
         ('health:types', '🏷 健康记录类型（GET/POST）'),
         ('health:delete', '🗑 删除健康记录（DELETE）'),
     ]},
+    {"key": 'g39', "label": '🧮 数据库批量计算与设备类型', "items": [
+        ('db_viewer:batch_update', '🧮 批量计算：按条件一次性 UPDATE（POST）'),
+        ('db_viewer:calc_backups', '🗂 批量计算旧值备份：列表 / 恢复 / 删除 / 清空（GET/POST）'),
+        ('db_viewer:calc_log_sql', '📝 批量计算生成 SQL 写入本地日志（POST）'),
+        ('device:types', '🏷 设备类型字典：列表 / 新增 / 修改 / 删除（GET/POST）'),
+        ('device:types_backfill', '🧱 设备类型历史回填（POST）'),
+    ]},
     {"key": '_misc', "label": '📦 其它', "items": [
         ('vacuum_history', '扫地机器人轨迹'),
         ('entities', '实体列表'),
@@ -453,6 +460,11 @@ API_ROUTE_META: dict[str, dict] = {
     'push:data': {'method': 'GET', 'path': '/api/ha_data_store/push_data/{push_token}', 'access': 'read'},
     'push:control': {'method': 'POST', 'path': '/api/ha_data_store/push_control/{control_token}', 'access': 'write'},
     'push:capabilities': {'method': 'GET', 'path': '/api/ha_data_store/push_capabilities/{control_token}', 'access': 'read'},
+    'db_viewer:batch_update': {'method': 'POST', 'path': '/api/ha_data_store/db_viewer/batch_update', 'access': 'write'},
+    'db_viewer:calc_backups': {'method': 'GET,POST', 'path': '/api/ha_data_store/db_viewer/calc_backups', 'access': 'write'},
+    'db_viewer:calc_log_sql': {'method': 'POST', 'path': '/api/ha_data_store/db_viewer/calc_log_sql', 'access': 'write'},
+    'device:types': {'method': 'GET,POST', 'path': '/api/ha_data_store/device/types', 'access': 'write'},
+    'device:types_backfill': {'method': 'POST', 'path': '/api/ha_data_store/device/types/backfill', 'access': 'write'},
 }
 
 # 查询类型形式的写入接口（无显式 method/path，按目录键标记）

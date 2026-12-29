@@ -14,7 +14,6 @@ from datetime import datetime, timezone
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
 
 from ...const import (
     ATTR_MODE_COMM,
@@ -23,6 +22,7 @@ from ...const import (
     ATTR_MODE_MULTI,
     ATTR_TABLE_PREFIX,
     CATEGORY_ATTRIBUTE,
+    COLLECT_MODE_DAILY,
     COLLECT_MODE_EVENT,
     COLLECT_MODE_POLL,
     COMM_FIELDS,
@@ -36,6 +36,10 @@ from ...const import (
     get_attr_table_name,
 )
 from ...core.utils.db_util import open_db, retry_on_locked
+from ...core.utils.entity_bridge import (
+    _extract_nested_value,
+    _set_bridge_entity_sync,
+)
 from ...core.utils.db_index import ensure_entity_key_index, ensure_time_index
 from ...core.utils.logger import get_logger
 from ...core.utils.time_utils import _get_local_now_str, _get_timezone
@@ -48,18 +52,6 @@ _LOGGER = logging.getLogger(__name__)
 # =========================================================================== #
 #  属性提取：通用辅助函数                                                          #
 # =========================================================================== #
-def _extract_nested_value(attrs: dict, path: str) -> Any | None:
-    """根据点号路径从属性字典中提取值，如 'power.total' → attrs['power']['total']。"""
-    parts = path.split(".")
-    value = attrs
-    for part in parts:
-        if isinstance(value, dict):
-            value = value.get(part)
-        else:
-            return None
-    return value
-
-
 def _resolve_field_value(source: Any, src_field: str) -> Any | None:
     """解析字段取值。
 
@@ -83,29 +75,9 @@ def _infer_sqlite_type(value: Any) -> str:
 
 
 def _safe_column_name(name: str) -> str:
-    """将字段名转为安全的 SQL 列名（替换点号为下划线，包裹在双引号中以防关键字冲突）。"""
-    safe = name.replace(".", "_")
+    """将字段名转为安全的 SQL 列名（替换点号为下划线、转义双引号，支持中文列名）。"""
+    safe = str(name if name is not None else "").replace(".", "_").replace('"', '""')
     return f'"{safe}"'
-
-
-def _set_bridge_entity_sync(
-    hass: HomeAssistant, entity_id: str, state: str, attributes: dict,
-    device_id: str, unique_id: str,
-) -> None:
-    """创建或更新一个关联到设备的实体（同步版本，放线程池执行）。"""
-    # 1. 用 entity_registry 注册实体并获取实际的 entity_id
-    entity_registry = er.async_get(hass)
-    entry = entity_registry.async_get_or_create(
-        "sensor",
-        DOMAIN,
-        unique_id,
-        device_id=device_id,
-        suggested_object_id=entity_id.split(".", 1)[-1] if "." in entity_id else entity_id,
-    )
-    actual_entity_id = entry.entity_id
-
-    # 2. 设置状态
-    hass.states.async_set(actual_entity_id, state, attributes=attributes)
 
 
 def _apply_decimal_places(row_data: dict, decimal_places: int) -> None:
@@ -1188,7 +1160,7 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
                             return 0  # 无变化，跳过
                 except Exception as exc:
                     if local_logger:
-                        local_logger.warning("[attr] 写入附加字段失败 entity_id=%s: %s", entity_id, exc)  # 首次采集或表不存在时继续
+                        local_logger.warning("[attr] 去重比较失败，按新行继续写入 entity_id=%s: %s", entity_id, exc)
             # force 模式：跳过去重，直接写入
 
             columns = list(row_data.keys())
@@ -1244,11 +1216,30 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
 
         conn.commit()
 
-        # 通讯采集：只刷新本次写入涉及的日期（增量物化日汇总）
+        # 通讯采集：先用「一生足迹」回填坐标/省市县（数据先到、足迹后到时由
+        # 足迹延迟自动回填补跑），再刷新本次涉及日期的日汇总（受通讯自动刷新开关控制）
         if mode == ATTR_MODE_COMM and _comm_touched_days:
+            if int(cfg.get("autofill", 1) or 0):
+                try:
+                    from ..footprint.footprint_geo_fill import (
+                        fill_comm_coords, fill_comm_admin,
+                    )
+                    _days = sorted(_comm_touched_days)
+                    fill_comm_coords(
+                        db_path, comm_table=tbl, mode="all", days=_days,
+                        match_mode="same_first",
+                    )
+                    fill_comm_admin(
+                        db_path, comm_table=tbl, mode="missing", days=_days,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 回填失败不阻断采集
+                    _LOGGER.debug("[attr] 用一生足迹回填通讯坐标失败: %s", exc)
             try:
-                from ..daily_agg.daily_agg import refresh_comm_days
-                refresh_comm_days(db_path, _comm_touched_days, comm_table=f"attr_{type_name}")
+                from ..daily_agg.daily_agg import refresh_comm_days, get_comm_auto_refresh
+                if get_comm_auto_refresh(db_path):
+                    refresh_comm_days(db_path, _comm_touched_days, comm_table=f"attr_{type_name}")
+                else:
+                    _LOGGER.debug("[attr] 自动刷新通讯日表已关闭，跳过 %d 天", len(_comm_touched_days))
             except Exception as exc:  # noqa: BLE001 - 日汇总失败不阻断采集
                 _LOGGER.debug("[attr] 刷新通讯日汇总失败: %s", exc)
 
@@ -1269,22 +1260,32 @@ def _attr_collect_for_entity(db_path: str, entity_id: str, cfg: dict, state_obj,
 # =========================================================================== #
 #  属性提取：获取属性实体配置                                                       #
 # =========================================================================== #
-def _get_all_attr_entities(db_path: str, collect_mode: str | None = None) -> list[dict]:
+def _get_all_attr_entities(db_path: str, collect_mode: str | list | tuple | None = None) -> list[dict]:
     """获取所有启用的属性提取实体配置。
 
     返回包含 attr_type_defs 关联信息的列表。
+    collect_mode 支持单个模式字符串或模式列表（轮询入口同时取 poll + daily）。
     """
     conn = open_db(db_path, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
-        where_clause = (
-            f"WHERE ec.enabled = 1 AND ec.category = '{CATEGORY_ATTRIBUTE}' "
-            f"AND ec.collect_mode = ?"
-            if collect_mode
-            else f"WHERE ec.enabled = 1 AND ec.category = '{CATEGORY_ATTRIBUTE}'"
-        )
+        modes: list[str] = []
+        if isinstance(collect_mode, str):
+            modes = [collect_mode] if collect_mode else []
+        elif isinstance(collect_mode, (list, tuple, set)):
+            modes = [str(x) for x in collect_mode if str(x or "").strip()]
+        where_parts = [
+            "ec.enabled = 1",
+            f"ec.category = '{CATEGORY_ATTRIBUTE}'",
+        ]
+        params: tuple = ()
+        if modes:
+            where_parts.append("ec.collect_mode IN (" + ",".join("?" * len(modes)) + ")")
+            params = tuple(modes)
+        where_clause = "WHERE " + " AND ".join(where_parts)
         query = (
             f"SELECT ec.entity_id, ec.attr_type, ec.collect_mode, ec.collect_interval, "
+            f"  ec.collect_time, ec.collect_weekdays, ec.collect_on_start, "
             f"  ec.round_minute, ec.friendly_name, ec.room, "
             f"  ec.field_mapping AS ec_field_mapping, ec.field_types AS ec_field_types, "
             f"  ec.array_path AS ec_array_path, ec.key_field AS ec_key_field, "
@@ -1296,7 +1297,6 @@ def _get_all_attr_entities(db_path: str, collect_mode: str | None = None) -> lis
             f"JOIN {TABLE_ATTR_TYPE_DEFS} atd ON ec.attr_type = atd.type_name "
             + where_clause
         )
-        params = (collect_mode,) if collect_mode else ()
         cursor = conn.execute(query, params)
         # 实体级映射非空则覆盖类型级（多实体共用一张表、各自独立映射）；
         # 通讯模式还会在两者之间插入「按实体 ID 后缀匹配的内置预设」
@@ -1329,6 +1329,70 @@ def _attr_phase(key: str, interval_min: int) -> int:
     """首次采集的稳定相位（0 ~ interval*60 秒），用于把一批配置打散。"""
     span = max(1, int(interval_min) * 60)
     return int(hashlib.md5(key.encode("utf-8")).hexdigest()[:8], 16) % span
+
+
+def _parse_daily_times(raw: Any) -> list[tuple[int, int]]:
+    """解析已规范化的每日采集时间（'HH:MM,HH:MM'）→ [(h, m), ...]（非法项忽略）。"""
+    out: list[tuple[int, int]] = []
+    for item in str(raw or "").split(","):
+        s = item.strip()
+        if ":" not in s:
+            continue
+        hh, _, mm = s.partition(":")
+        try:
+            h, m = int(hh), int(mm)
+        except ValueError:
+            continue
+        if 0 <= h <= 23 and 0 <= m <= 59 and (h, m) not in out:
+            out.append((h, m))
+    return out
+
+
+def _parse_weekday_set(raw: Any) -> set[int]:
+    """解析已规范化的周几串（'0,1,2'，0=周一..6=周日）；空集合 = 每天。"""
+    out: set[int] = set()
+    for item in str(raw or "").split(","):
+        s = item.strip()
+        if s.isdigit():
+            n = int(s)
+            if 0 <= n <= 6:
+                out.add(n)
+    return out
+
+
+def _attr_daily_due(
+    now_ts: int, tz: int, times: list[tuple[int, int]], weekdays: set[int],
+    last_ts: int, last_ok: int, fail_count: int, on_start: bool,
+) -> bool:
+    """每日指定时间（collect_mode=daily）此刻是否应当采集。
+
+    · 正常到点：当前本地 HH:MM 命中时间点（且今天符合周几），且该分钟尚未采过；
+    · 失败重试：上次失败且连续失败 < 3 次、距上次 ≥ 300s，且今天已有时间点到过；
+    · 启动/错过补采（on_start）：今天符合周几、已过今天第一个时间点，且今天尚未采集过。
+    """
+    if not times:
+        return False
+    now_local = datetime.utcfromtimestamp(int(now_ts) + int(tz) * 3600)
+    if weekdays and now_local.weekday() not in weekdays:
+        return False
+    now_hm = now_local.strftime("%H:%M")
+    today = now_local.strftime("%Y-%m-%d")
+    time_strs = ["%02d:%02d" % (h, m) for h, m in times]
+    if now_hm in time_strs:
+        return (not last_ts) or (int(now_ts) - int(last_ts)) >= 55
+    first_hm = min(time_strs)
+    if now_hm < first_hm:
+        return False
+    if last_ts:
+        last_local = datetime.utcfromtimestamp(int(last_ts) + int(tz) * 3600)
+        last_date = last_local.strftime("%Y-%m-%d")
+    else:
+        last_date = ""
+    if (not int(last_ok or 0)) and int(fail_count or 0) < 3 and last_ts:
+        return (int(now_ts) - int(last_ts)) >= 300
+    if on_start and last_date != today:
+        return True
+    return False
 
 
 def _attr_text_to_ts(text, tz_offset: int = 0) -> int:
@@ -1410,8 +1474,20 @@ def _attr_state_save(db_path: str, updates: dict) -> None:
     finally:
         conn.close()
 
+def _hass_stopping(hass: HomeAssistant) -> bool:
+    """HA 正在停止或集成卸载中：跳过新采集轮次，避免 executor 已关闭时报错。"""
+    try:
+        if getattr(hass, "is_stopping", False):
+            return True
+        return bool(hass.data.get(DOMAIN, {}).get("_hds_stopping", False))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 async def _async_attr_poll(hass: HomeAssistant, db_path: str, now=None) -> None:
     """每分钟入口：开关检查 + 防重入，再跑一轮采集。"""
+    if _hass_stopping(hass):
+        return
     if not _attr_enabled(hass):
         return
     if hass.data.get(DOMAIN, {}).get("attr_poll_running"):
@@ -1446,13 +1522,17 @@ def _attr_collect_batch(db_path: str, jobs: list[tuple[str, str, dict, object]],
 
 async def _attr_poll_round(hass: HomeAssistant, db_path: str, now=None) -> None:
     """每分钟执行一次：检查哪些 poll 模式的属性实体到了采集时间。"""
+    if _hass_stopping(hass):
+        return
     now_ts = time.time()
 
     try:
         attr_entities = await hass.async_add_executor_job(
-            _get_all_attr_entities, db_path, COLLECT_MODE_POLL,
+            _get_all_attr_entities, db_path, (COLLECT_MODE_POLL, COLLECT_MODE_DAILY),
         )
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, RuntimeError) and "Executor shutdown" in str(exc):
+            return  # HA 正在关闭默认线程池：正常收尾，不记错误
         local_logger = get_logger()
         if local_logger:
             local_logger.exception("[attr] 获取属性实体列表失败")
@@ -1474,7 +1554,9 @@ async def _attr_poll_round(hass: HomeAssistant, db_path: str, now=None) -> None:
             [(e["entity_id"], e.get("attr_type", "")) for e in attr_entities],
             tz,
         )
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, RuntimeError) and "Executor shutdown" in str(exc):
+            return
         state_map = {}
     state_updates: dict[tuple[str, str], tuple[int, int, int]] = {}
 
@@ -1489,37 +1571,52 @@ async def _attr_poll_round(hass: HomeAssistant, db_path: str, now=None) -> None:
         dedup_key = f"{entity_id}|{attr_type}"
         key = (entity_id, attr_type)
 
-        if interval_min < 1:
-            interval_min = 1
-        interval_sec = interval_min * 60
-
         st = state_map.get(key) or {}
         last_ts = int(st.get("last_ts") or 0)
         last_ok = int(st.get("last_ok", 1))
         fail_count = int(st.get("fail_count", 0))
+        mode = str(ent.get("collect_mode") or COLLECT_MODE_POLL)
 
-        if not last_ts:
-            if round_minute:
-                # 整分钟采集：交给分钟对齐决定（新配置最多等一个对齐点）
-                last_ts = int(now_ts - interval_sec)
-            else:
-                # 普通间隔：错峰 0~5 分钟内首采
-                last_ts = int(
-                    now_ts - interval_sec + _attr_phase(dedup_key, min(interval_min, 5))
-                )
-            state_updates[key] = (last_ts, 1, 0)
-        elif st.get("seeded"):
-            # 首次见到（升级后）：把「数据表最后一条」作为基准持久化，
-            # 避免之后每一轮都去 MAX(datetime) 查一遍
-            state_updates[key] = (last_ts, 1, 0)
+        if mode == COLLECT_MODE_DAILY:
+            # 每日指定时间：不沿用 poll 的间隔/错峰首采；只把「数据表最后一条」基准落库
+            if last_ts and st.get("seeded"):
+                state_updates[key] = (last_ts, 1, 0)
+            due = _attr_daily_due(
+                int(now_ts), int(tz),
+                _parse_daily_times(ent.get("collect_time")),
+                _parse_weekday_set(ent.get("collect_weekdays")),
+                last_ts, last_ok, fail_count,
+                bool(int(ent.get("collect_on_start") or 0)),
+            )
+            if not due:
+                continue
+        else:
+            if interval_min < 1:
+                interval_min = 1
+            interval_sec = interval_min * 60
 
-        # 失败重试：连续失败 < 3 次时 5 分钟后再试，之后恢复常规间隔
-        retry_sec = 300 if (not last_ok and fail_count < 3) else interval_sec
-        if now_ts - last_ts < retry_sec:
-            continue
-        # 整分钟采集：仍要求分钟对齐（间隔判断已在上面做过）
-        if round_minute and datetime.now().minute % interval_min != 0:
-            continue
+            if not last_ts:
+                if round_minute:
+                    # 整分钟采集：交给分钟对齐决定（新配置最多等一个对齐点）
+                    last_ts = int(now_ts - interval_sec)
+                else:
+                    # 普通间隔：错峰 0~5 分钟内首采
+                    last_ts = int(
+                        now_ts - interval_sec + _attr_phase(dedup_key, min(interval_min, 5))
+                    )
+                state_updates[key] = (last_ts, 1, 0)
+            elif st.get("seeded"):
+                # 首次见到（升级后）：把「数据表最后一条」作为基准持久化，
+                # 避免之后每一轮都去 MAX(datetime) 查一遍
+                state_updates[key] = (last_ts, 1, 0)
+
+            # 失败重试：连续失败 < 3 次时 5 分钟后再试，之后恢复常规间隔
+            retry_sec = 300 if (not last_ok and fail_count < 3) else interval_sec
+            if now_ts - last_ts < retry_sec:
+                continue
+            # 整分钟采集：仍要求分钟对齐（间隔判断已在上面做过）
+            if round_minute and datetime.now().minute % interval_min != 0:
+                continue
 
         state_obj = hass.states.get(entity_id)
         if not state_obj:
@@ -1536,7 +1633,9 @@ async def _attr_poll_round(hass: HomeAssistant, db_path: str, now=None) -> None:
             results = await hass.async_add_executor_job(
                 _attr_collect_batch, db_path, due_jobs, dt_str,
             )
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and "Executor shutdown" in str(exc):
+                return
             _LOGGER.exception("[attr] 属性轮询批量任务异常 count=%d", len(due_jobs))
             results = [(eid, at, 0, False) for eid, at, _cfg, _st in due_jobs]
 
@@ -1562,7 +1661,9 @@ async def _attr_poll_round(hass: HomeAssistant, db_path: str, now=None) -> None:
     if state_updates:
         try:
             await hass.async_add_executor_job(_attr_state_save, db_path, state_updates)
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and "Executor shutdown" in str(exc):
+                return
             _LOGGER.debug("[attr] 保存采集状态失败", exc_info=True)
 
     # 存储本次轮询的按类型统计

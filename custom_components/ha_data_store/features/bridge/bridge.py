@@ -137,20 +137,83 @@ class BridgeConnection:
     async def _subscribe_events(self) -> None:
         """订阅远程 state_changed 事件。"""
         self._msg_id_counter += 1
+        sub_id = self._msg_id_counter
         sub_payload = {
-            "id": self._msg_id_counter,
+            "id": sub_id,
             "type": "subscribe_events",
             "event_type": "state_changed",
         }
         await self._ws.send_json(sub_payload)
-        # 等待订阅确认
-        result = await self._ws.receive_json()
-        if result.get("type") == "result" and result.get("success"):
-            self._subscription_id = result["id"]
-            _LOGGER.info("[bridge] 已订阅远程 state_changed 事件 subscription_id=%s",
-                         self._subscription_id)
-        else:
-            _LOGGER.error("[bridge] 订阅事件失败: %s", result)
+        # 等待订阅确认（期间若已有事件到达先处理，避免把事件误当订阅结果）
+        while True:
+            result = await self._ws.receive_json()
+            if not isinstance(result, dict):
+                continue
+            if result.get("type") == "result" and result.get("id") == sub_id:
+                if result.get("success"):
+                    self._subscription_id = sub_id
+                    _LOGGER.info("[bridge] 已订阅远程 state_changed 事件 subscription_id=%s",
+                                 self._subscription_id)
+                else:
+                    _LOGGER.error("[bridge] 订阅事件失败: %s", result)
+                return
+            if result.get("type") == "event":
+                try:
+                    await self._handle_message(result)
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("[bridge] 订阅等待期间处理事件失败: %s", exc)
+
+    async def _sync_states(self) -> None:
+        """连接建立后主动拉取远程全部状态，填充本地实体初始状态与属性。"""
+        if not self._bridged_entities:
+            return
+        try:
+            self._msg_id_counter += 1
+            req_id = self._msg_id_counter
+            await self._ws.send_json({"id": req_id, "type": "get_states"})
+            while True:
+                msg = await self._ws.receive_json()
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("type") == "result" and msg.get("id") == req_id:
+                    if not msg.get("success"):
+                        _LOGGER.warning("[bridge] get_states 失败: %s", msg.get("error"))
+                        return
+                    synced = 0
+                    for st in msg.get("result") or []:
+                        if not isinstance(st, dict):
+                            continue
+                        eid = st.get("entity_id")
+                        if eid and eid in self._bridged_entities:
+                            try:
+                                await self._push_to_local(eid, st)
+                                synced += 1
+                            except Exception as exc:  # noqa: BLE001
+                                _LOGGER.debug("[bridge] 初始状态推送失败 %s: %s", eid, exc)
+                    _LOGGER.info("[bridge] 初始状态同步完成 %d/%d remote=%s",
+                                 synced, len(self._bridged_entities),
+                                 self._conn_config["remote_url"])
+                    return
+                if msg.get("type") == "event":
+                    try:
+                        await self._handle_message(msg)
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("[bridge] 初始同步期间处理事件失败: %s", exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            _LOGGER.warning("[bridge] 初始状态同步失败 remote=%s: %s",
+                            self._conn_config["remote_url"], e)
+
+    def add_entity_id(self, entity_id: str) -> None:
+        """运行期新增桥接实体：加入订阅集合（后续状态变化会推送到本地）。"""
+        if entity_id:
+            self._bridged_entities.add(entity_id)
+
+    def remove_entity_id(self, entity_id: str) -> None:
+        """运行期删除桥接实体：从订阅集合移除。"""
+        if entity_id:
+            self._bridged_entities.discard(entity_id)
 
     # ------------------------------------------------------------------ #
     #  主循环                                                                  #
@@ -169,6 +232,7 @@ class BridgeConnection:
             try:
                 await self._connect_ws()
                 await self._subscribe_events()
+                await self._sync_states()
                 self._reconnect_delay = RECONNECT_BASE_DELAY  # 重置延迟
 
                 # 消息接收循环
@@ -192,8 +256,12 @@ class BridgeConnection:
                 _LOGGER.info("[bridge] 桥接任务被取消 remote=%s",
                              self._conn_config["remote_url"])
                 break
-            except ConnectionError as e:
-                _LOGGER.warning("[bridge] 连接失败: %s", e)
+            except (ConnectionError, OSError, asyncio.TimeoutError,
+                    aiohttp.ClientError) as e:
+                # 远程 HA 关机/重启/网络抖动属于可恢复断线：记录简洁 warning（不刷完整
+                # 堆栈），随后按指数退避自动重连
+                _LOGGER.warning("[bridge] 连接失败（%s 秒后重试）remote=%s: %s",
+                                self._reconnect_delay, self._conn_config["remote_url"], e)
             except Exception as e:
                 _LOGGER.exception("[bridge] 桥接异常: %s", e)
 
@@ -222,11 +290,17 @@ class BridgeConnection:
             event = data.get("event", {})
             if event.get("event_type") == "state_changed":
                 ev_data = event.get("data", {})
+                new_state = ev_data.get("new_state")
                 entity_id = ev_data.get("entity_id", "")
+                if not entity_id and isinstance(new_state, dict):
+                    entity_id = new_state.get("entity_id", "")
                 if entity_id in self._bridged_entities:
-                    new_state = ev_data.get("new_state")
                     if new_state is not None:
                         await self._push_to_local(entity_id, new_state)
+                    else:
+                        # 远程实体被删除/移除：本地同步置为不可用（避免保留过期状态）
+                        await self._push_to_local(
+                            entity_id, {"state": "unavailable", "attributes": {}})
                     # old_state 也可能为 None（新实体上线），不需要特殊处理
 
     async def _push_to_local(self, entity_id: str, new_state: dict) -> None:
@@ -307,3 +381,27 @@ class BridgeManager:
         """重新加载配置并重启连接。"""
         await self.stop_all()
         await self.start_all()
+
+    def register_entity(self, connection_id: Any, entity_id: str) -> None:
+        """运行期新增桥接实体：加入对应活动连接的订阅集合。"""
+        if not entity_id:
+            return
+        try:
+            cid = int(connection_id)
+        except (TypeError, ValueError):
+            return
+        conn = self._connections.get(cid)
+        if conn is not None:
+            conn.add_entity_id(entity_id)
+
+    def unregister_entity(self, connection_id: Any, entity_id: str) -> None:
+        """运行期删除桥接实体：从对应活动连接的订阅集合移除。"""
+        if not entity_id:
+            return
+        try:
+            cid = int(connection_id)
+        except (TypeError, ValueError):
+            return
+        conn = self._connections.get(cid)
+        if conn is not None:
+            conn.remove_entity_id(entity_id)

@@ -67,6 +67,7 @@ from ...const import (
 )
 from ...core.api_base import _BaseDBView, _safe_error
 from ...core.utils.db_util import open_db
+from ...core.utils.logger import get_logger as _log_local
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1275,6 +1276,10 @@ class DailyStatsConfigView(_DailyStatsBaseView):
                 mgr.push(cfg.get("stat_id") or "")
             except Exception:
                 _LOGGER.exception("[daily_stats] 保存后同步实体失败")
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[daily_stats] POST 保存配置 stat_id=%s name=%s",
+                     cfg.get("stat_id", ""), cfg.get("name", ""))
         return self.json({"success": True, "item": cfg})
 
     async def delete(self, request: web.Request) -> web.Response:
@@ -1302,6 +1307,10 @@ class DailyStatsConfigView(_DailyStatsBaseView):
                 mgr.reload_sync()
             except Exception:
                 _LOGGER.exception("[daily_stats] 删除后同步实体失败")
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[daily_stats] DELETE 删除配置 stat_id=%s keep_history=%s",
+                     stat_id, keep_history)
         return self.json({"success": True, "keep_history": keep_history})
 
 
@@ -1443,6 +1452,10 @@ class DailyStatsActionView(_DailyStatsBaseView):
                 if mgr is not None:
                     mgr._days[stat_id] = {}  # noqa: SLF001 - 内部缓存同步
                     mgr.push(stat_id)
+                _lg = _log_local()
+                if _lg:
+                    _lg.info("[daily_stats] POST 清空历史 stat_id=%s removed=%s",
+                             stat_id, removed)
                 return self.json({"success": True, "removed": removed})
             if action == "refresh":
                 if mgr is None:
@@ -1459,6 +1472,9 @@ class DailyStatsActionView(_DailyStatsBaseView):
                     await self._exec(hass, recalc_recent_days, self._db_path, 30)
                 except Exception as exc:  # noqa: BLE001
                     _LOGGER.debug("[daily_stats] 顺带重算足迹日汇总失败: %s", exc)
+                _lg = _log_local()
+                if _lg:
+                    _lg.info("[daily_stats] POST 重算 stat_id=%s", stat_id)
                 return self.json({"success": True})
         except Exception as exc:
             _LOGGER.exception("[daily_stats] 动作失败 %s", action)

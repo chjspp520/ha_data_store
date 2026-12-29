@@ -1177,6 +1177,7 @@ class BackupDirsView(_BaseDBView):
         db_path = self._db_path
         check_candidate = str(request.query.get("check") or "") == "1"
         want_files = str(request.query.get("files") or "") == "1"
+        recursive = str(request.query.get("recursive") or "") == "1"
         ext_filter = str(request.query.get("ext") or "").strip().lower()
         hass: HomeAssistant = request.app["hass"]
         if check_candidate:
@@ -1244,10 +1245,41 @@ class BackupDirsView(_BaseDBView):
                         files.append({"name": nm, "path": child})
             dirs.sort(key=lambda d: d["name"].lower())
             files.sort(key=lambda d: d["name"].lower())
-            return dirs, files, roots
+            truncated = False
+            if recursive and want_files and not check_candidate:
+                # 递归列出当前目录下所有匹配文件（如「整夹添加音乐」）；跳过隐藏目录/符号链接
+                max_files = 3000
+                files = []
+                for root, subdirs, subfiles in os.walk(full):
+                    subdirs[:] = sorted(
+                        d for d in subdirs
+                        if not d.startswith(".") and d.lower() not in ("ssl", "www")
+                        and not os.path.islink(os.path.join(root, d))
+                    )
+                    for nm in sorted(subfiles):
+                        if nm.startswith("."):
+                            continue
+                        if exts and os.path.splitext(nm)[1].lower() not in exts:
+                            continue
+                        child = os.path.join(root, nm)
+                        if os.path.islink(child) or not os.path.isfile(child):
+                            continue
+                        child, e = _sec_paths.resolve_allowed_root(child, allowed_roots)
+                        if e:
+                            continue
+                        files.append({
+                            "name": nm, "path": child,
+                            "rel": os.path.relpath(child, full).replace(os.sep, "/"),
+                        })
+                        if len(files) >= max_files:
+                            truncated = True
+                            break
+                    if truncated:
+                        break
+            return dirs, files, roots, truncated
 
         try:
-            dirs, files, roots = await self._exec_in_executor(hass, _list)
+            dirs, files, roots, truncated = await self._exec_in_executor(hass, _list)
         except OSError as exc:
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=400)
         parent = os.path.dirname(full)
@@ -1263,7 +1295,8 @@ class BackupDirsView(_BaseDBView):
                           "config_dir": config_dir,
                           "roots": roots,
                           "dirs": dirs,
-                          "files": files})
+                          "files": files,
+                          "truncated": truncated})
 
 
 # =========================================================================== #

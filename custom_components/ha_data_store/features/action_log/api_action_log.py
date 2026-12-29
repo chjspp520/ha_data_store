@@ -41,6 +41,7 @@ from aiohttp import web
 from homeassistant.core import HomeAssistant
 
 from ...core.api_base import _BaseDBView, _format_ts_ms, _get_local_iso, _safe_error
+from ...core.utils.logger import get_logger as _log_local
 from ...const import (
     DEFAULT_TIMEZONE, DOMAIN, TABLE_DEVICE_HISTORY, TABLE_USER_ACTIONS,
     SOURCE_PRIORITY, SOURCE_TYPE_CARD, SOURCE_TYPE_EXTERNAL,
@@ -224,6 +225,11 @@ def _link_device_history_to_actions(db_path: str, items: list) -> None:
                     "[action_log] 关联 device_history 单条失败 entity=%s ts=%s: %s",
                     it.get("entity_id"), it.get("ts_text"), exc,
                 )
+                _lg = _log_local()
+                if _lg:
+                    _lg.warning("[action_log] 关联 device_history 单条失败 entity=%s ts=%s: %s",
+                                it.get("entity_id"), it.get("ts_text"),
+                                str(exc).replace("\n", " ")[:150])
     finally:
         conn.close()
 
@@ -265,6 +271,10 @@ class ActionLogView(_BaseDBView):
             except Exception as exc:
                 # 收件箱异常：回退到下方直写 SQLite 兜底，尽量不拒绝
                 _LOGGER.exception("[action_log] 收件箱写入失败，回退直写: %s", exc)
+                _lg = _log_local()
+                if _lg:
+                    _lg.warning("[action_log] 收件箱写入失败，回退直写: %s",
+                                str(exc).replace("\n", " ")[:200])
 
         db_path = self._db_path
         now = _get_local_iso(DEFAULT_TIMEZONE)
@@ -360,6 +370,9 @@ class ActionLogView(_BaseDBView):
             inserted, matched_items = await self._exec_in_executor(hass, _insert)
         except Exception as exc:
             _LOGGER.exception("[action_log] 写入失败")
+            _lg = _log_local()
+            if _lg:
+                _lg.error("[action_log] POST 写入失败: %s", str(exc).replace("\n", " ")[:200])
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
 
         # 关联 device_history：把本次操作的用户/快照回填到对应 on_time/off_time 记录
@@ -377,6 +390,10 @@ class ActionLogView(_BaseDBView):
         except Exception as exc:
             _LOGGER.warning("[action_log] 刷新常用设备 sensor 失败: %s", exc)
 
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[action_log] POST 直写 user_actions actions=%d inserted=%d",
+                     len(raw_actions), inserted)
         return self.json({"success": True, "inserted": inserted})
 
     async def get(self, request: web.Request) -> web.Response:

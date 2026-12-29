@@ -204,6 +204,7 @@ from ...const import (
 )
 from ...core.api_base import _BaseDBView
 from ...core.api_base import _safe_error
+from ...core.utils.logger import get_logger as _log_local
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2981,6 +2982,11 @@ class CommBackfillView(_BaseDBView):
             stats.get("updated"),
             "、".join(f"{k} {v}" for k, v in (stats.get("filled") or {}).items()) or "无字段变化",
         )
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[comm] POST 字段回填 type=%s dry_run=%s scanned=%s updated=%s",
+                     type_name or "(默认)", bool(dry_run),
+                     stats.get("scanned"), stats.get("updated"))
         return self.json(stats)
 
 
@@ -3064,6 +3070,9 @@ class CommContactsView(_BaseDBView):
                 _LOGGER.exception("[comm] 清空通讯录失败")
                 return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
             _LOGGER.info("[comm] 通讯录已清空，删除 %s 条", deleted)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[comm] POST 通讯录清空 deleted=%s", deleted)
             return self.json({"success": True, "deleted": deleted, "total": 0})
 
         if action == "delete":
@@ -3079,6 +3088,9 @@ class CommContactsView(_BaseDBView):
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.exception("[comm] 删除通讯录条目失败")
                 return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[comm] POST 通讯录删除条目 deleted=%s", deleted)
             return self.json({"success": True, "deleted": deleted})
 
         # 默认动作：导入
@@ -3110,6 +3122,10 @@ class CommContactsView(_BaseDBView):
             "[comm] 通讯录导入完成：新增 %s、更新 %s，当前共 %s 条",
             result.get("inserted"), result.get("updated"), result.get("total"),
         )
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[comm] POST 通讯录导入 mode=%s inserted=%s updated=%s total=%s",
+                     mode, result.get("inserted"), result.get("updated"), result.get("total"))
         return self.json({"success": True, "mode": mode, **result})
 
 
@@ -3185,7 +3201,56 @@ def register_api_views(hass: HomeAssistant, db_path: str) -> None:
     hass.http.register_view(CommBackfillView(db_path))
     # 通讯录（号码 → 姓名）：用户自行导入，供 party_name 回填
     hass.http.register_view(CommContactsView(db_path))
+    # 通讯自动刷新设置（日表）
+    hass.http.register_view(CommSettingsView(db_path))
     _LOGGER.info(
-        "[comm] API 已注册：%s / %s / %s",
+        "[comm] API 已注册：%s / %s / %s / %s",
         COMM_VIEW_URL, BACKFILL_VIEW_URL, CONTACTS_VIEW_URL,
+        "/api/ha_data_store/comm/settings",
     )
+
+
+class CommSettingsView(_BaseDBView):
+    """通讯模块独立设置：通讯日表 footprint_comm_daily 是否自动刷新。"""
+
+    url = "/api/ha_data_store/comm/settings"
+    perm_group = "db_edit"
+    name = "api:ha_data_store:comm_settings"
+
+    async def get(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_master_switch(hass)):
+            return resp
+        if (resp := self._check_db_viewer_enabled(hass)):
+            return resp
+        from ..daily_agg.daily_agg import get_comm_auto_refresh
+        val = await self._exec_in_executor(hass, get_comm_auto_refresh, self._db_path)
+        return self.json({"success": True, "auto_daily_refresh": bool(val)})
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_master_switch(hass)):
+            return resp
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
+        try:
+            body = await request.json()
+        except Exception:
+            return self.json({"success": False, "error": "请求体不是合法的 JSON"}, status_code=400)
+        if not isinstance(body, dict) or "auto_daily_refresh" not in body:
+            return self.json({"success": False, "error": "缺少 auto_daily_refresh"}, status_code=400)
+        raw = body.get("auto_daily_refresh")
+        enabled = str(raw).strip().lower() in ("1", "true", "yes", "on") if isinstance(raw, str) else bool(raw)
+        from ..daily_agg.daily_agg import set_comm_auto_refresh
+        saved = await self._exec_in_executor(
+            hass, set_comm_auto_refresh, self._db_path, enabled)
+        _LOGGER.info("[comm] 自动刷新通讯日表已%s", "开启" if saved else "关闭")
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[comm] POST 保存设置 auto_daily_refresh=%s", bool(saved))
+        return self.json({
+            "success": True,
+            "auto_daily_refresh": bool(saved),
+            "message": "已开启：通讯采集/上报后自动刷新 footprint_comm_daily"
+                       if saved else "已关闭：新数据仅写源表，需在数据维护中手动回填通讯日表",
+        })

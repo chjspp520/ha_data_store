@@ -136,10 +136,14 @@ class RegionResolver:
     #  路径                                                               #
     # ------------------------------------------------------------------ #
     def source_path(self) -> str | None:
+        # 集成根目录（features/footprint/footprint_regions.py → 上三级）
+        pkg_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        here = os.path.dirname(os.path.abspath(__file__))
         candidates = [
             os.path.join(self._config_dir, *STORAGE_SUBDIR, REGIONS_FILENAME),
             os.path.join(self._config_dir, *DATA_SUBDIRS[0], REGIONS_FILENAME),
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), *DATA_SUBDIRS[1], REGIONS_FILENAME),
+            os.path.join(pkg_root, *DATA_SUBDIRS[1], REGIONS_FILENAME),
+            os.path.join(here, *DATA_SUBDIRS[1], REGIONS_FILENAME),
         ]
         for path in candidates:
             if os.path.isfile(path):

@@ -47,6 +47,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from ...const import (
     DEFAULT_TIMEZONE,
+    DOMAIN,
     FOOTPRINT_SIGNAL_DATA,
     TABLE_FOOTPRINT_CONFIGS,
     TABLE_FOOTPRINT_POINTS,
@@ -100,10 +101,17 @@ class EntitySourceWatcher:
             self._unsub = self._hass.bus.async_listen(EVENT_STATE_CHANGED, self._handle)
         _LOGGER.info("[footprint] 实体数据源：%d 个配置", len(self._configs))
 
-    async def async_stop(self) -> None:
+    def stop(self) -> None:
+        """注销状态监听（同步，可在 HA 停止事件/卸载中直接调用）。"""
         if self._unsub:
-            self._unsub()
+            try:
+                self._unsub()
+            except Exception:  # noqa: BLE001
+                pass
             self._unsub = None
+
+    async def async_stop(self) -> None:
+        self.stop()
 
     # ------------------------------------------------------------------ #
     #  内部                                                                #
@@ -126,7 +134,7 @@ class EntitySourceWatcher:
 
     @callback
     def _handle(self, event: Event) -> None:
-        if not self._configs:
+        if not self._configs or getattr(self._hass, "is_stopping", False):
             return
         entity_id = event.data.get("entity_id") or ""
         cfg = next((c for c in self._configs if c["entity_id"] == entity_id), None)
@@ -170,31 +178,79 @@ class EntitySourceWatcher:
                      acc, speed) -> None:
         ts = int(time.time())
         tz = DEFAULT_TIMEZONE
+        day = _now_day(tz)
+        try:
+            manager = self._hass.data.get(DOMAIN, {}).get("footprint_manager")
+        except Exception:  # noqa: BLE001
+            manager = None
+        flags = dict(getattr(manager, "_auto_flags", {}) or {}) if manager is not None else {}
+        auto_region = bool(flags.get("region", True)) if flags else True
+        auto_any = any(flags.values()) if flags else True
+        # 写入前即时解析行政区（省/市/县）；解析器不可用时保留 region_checked=0，
+        # 交给后续脏日重算补算，避免出现「新点已入库但省市县为空」。
+        # 关闭「自动计算-行政区」时跳过即时解析，仅入库并排队，等手动重算 / 重新开启。
+        province = ""
+        city = ""
+        district = ""
+        region_checked = 0
+        if auto_region:
+            try:
+                config_dir = getattr(getattr(self._hass, "config", None), "config_dir", "") or ""
+                if config_dir:
+                    from .footprint_regions import get_resolver
+                    resolver = get_resolver(config_dir)
+                    if resolver.ensure_loaded():
+                        meta = resolver.lookup(lon, lat)
+                        region_checked = 1
+                        if meta:
+                            province = str(meta.get("province") or "")
+                            city = str(meta.get("city") or "")
+                            district = str(meta.get("district") or "")
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("[footprint] 实体点行政区解析失败: %s", exc)
+        inserted = False
         conn = open_db(self._db_path, timeout=30)
         try:
-            conn.execute(
+            cur = conn.execute(
                 f"INSERT OR IGNORE INTO {TABLE_FOOTPRINT_POINTS} "
                 "(user, config_id, ts, datetime, date, lon, lat, alt, acc, source,"
-                " created_at, speed, transport, transport_src) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, '', '')",
+                " created_at, speed, transport, transport_src, province, city, district,"
+                " region_checked) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, '', '', ?, ?, ?, ?)",
                 (
-                    cfg["user"], cfg["id"], ts, _now_text(tz), _now_day(tz),
+                    cfg["user"], cfg["id"], ts, _now_text(tz), day,
                     round(lon, 6), round(lat, 6),
                     float(acc) if acc is not None else None,
                     f"entity:{cfg['entity_id']}",
                     _now_text(tz),
                     float(speed) if speed is not None else None,
+                    province, city, district, region_checked,
                 ),
             )
+            inserted = bool(cur.rowcount and cur.rowcount > 0)
             conn.commit()
         except sqlite3.Error as exc:
             _LOGGER.debug("[footprint] 实体点写入失败 %s: %s", cfg["entity_id"], exc)
         finally:
             conn.close()
+        # 标记脏日：由脏日重算补速度/交通工具与日汇总（自动维护关闭时队列保留，
+        # 重新开启后统一补算）
         try:
-            async_dispatcher_send(self._hass, FOOTPRINT_SIGNAL_DATA, cfg["user"])
+            if manager is not None:
+                self._hass.loop.call_soon_threadsafe(
+                    manager.mark_dirty, [(cfg["user"], day)]
+                )
+                if inserted:
+                    self._hass.loop.call_soon_threadsafe(
+                        manager.schedule_auto_backfill, [day]
+                    )
         except Exception as exc:  # noqa: BLE001
-            _LOGGER.debug("[footprint] 广播失败: %s", exc)
+            _LOGGER.debug("[footprint] 实体点标记脏日失败: %s", exc)
+        if auto_any:
+            try:
+                async_dispatcher_send(self._hass, FOOTPRINT_SIGNAL_DATA, cfg["user"])
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("[footprint] 广播失败: %s", exc)
 
 
 async def async_setup_entity_source(hass: HomeAssistant, db_path: str) -> EntitySourceWatcher:

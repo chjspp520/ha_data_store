@@ -28,7 +28,8 @@ def _get_all_env_entities(db_path: str) -> list[dict]:
     try:
         conn.row_factory = sqlite3.Row
         cursor = conn.execute(
-            f"SELECT entity_id, metric_type, collect_interval, round_minute, friendly_name, room "
+            f"SELECT entity_id, metric_type, collect_interval, round_minute, decimal_places, "
+            f"friendly_name, room "
             f"FROM {TABLE_ENTITY_CONFIGS} "
             f"WHERE enabled = 1 AND category = '{CATEGORY_ENVIRONMENT}'"
         )
@@ -37,11 +38,28 @@ def _get_all_env_entities(db_path: str) -> list[dict]:
         conn.close()
 
 
+def _apply_env_round(value, decimal_places):
+    """按小数位数四舍五入；非数值原样返回（不报错）。decimal_places < 0 表示默认最多 3 位。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return value
+    try:
+        dp = int(decimal_places)
+    except (TypeError, ValueError):
+        dp = -2
+    if dp == -1:
+        return value
+    digits = dp if 0 <= dp <= 6 else 3
+    try:
+        return round(value, digits)
+    except Exception:
+        return value
+
+
 @retry_on_locked(attempts=3, delay=0.2)
 def _write_env_records_batch(db_path: str, records: list[tuple]) -> tuple[int, int]:
     """一轮采集批量写入（单连接单事务）；返回 (成功条数, 失败条数)。
 
-    records: [(table, entity_id, name, dt_str, value, room, metric_type), ...]
+    records: [(table, entity_id, name, dt_str, value, room, metric_type, decimal_places), ...]
     """
     if not records:
         return 0, 0
@@ -49,9 +67,8 @@ def _write_env_records_batch(db_path: str, records: list[tuple]) -> tuple[int, i
     ok = 0
     failed = 0
     try:
-        for tbl, entity_id, name, dt_str, value, room, metric_type in records:
-            if value is not None and metric_type != METRIC_SENSOR:
-                value = round(value, 3)
+        for tbl, entity_id, name, dt_str, value, room, metric_type, decimal_places in records:
+            value = _apply_env_round(value, decimal_places)
             try:
                 conn.execute(
                     f"INSERT INTO {tbl} (entity_id, name, datetime, value, room) VALUES (?, ?, ?, ?, ?)",
@@ -83,6 +100,7 @@ async def _async_env_poll(hass: HomeAssistant, db_path: str, now=None) -> None:
                 "metric_type": info.get("metric_type", ""),
                 "collect_interval": info.get("collect_interval", 30),
                 "round_minute": info.get("round_minute", 0) or 0,
+                "decimal_places": info.get("decimal_places", -2),
                 "friendly_name": info.get("friendly_name", ""),
                 "room": info.get("room", ""),
             }
@@ -110,6 +128,7 @@ async def _async_env_poll(hass: HomeAssistant, db_path: str, now=None) -> None:
         metric_type = ent["metric_type"]
         interval_min = ent.get("collect_interval", 30)
         round_minute = int(ent.get("round_minute", 0))
+        decimal_places = ent.get("decimal_places", -2)
         name = ent.get("friendly_name", "")
         room = ent.get("room", "")
 
@@ -140,10 +159,10 @@ async def _async_env_poll(hass: HomeAssistant, db_path: str, now=None) -> None:
         if not state or state.state in ("unavailable", "unknown", None):
             continue
 
-        # 提取数值：sensor 类型优先转 float 并保留3位小数，非数值则原样存字符串
+        # 提取数值：sensor 类型优先转 float（按小数位数，未设置默认 3 位），非数值则原样存字符串（小数位设置自动失效）
         if metric_type == METRIC_SENSOR:
             try:
-                value = round(float(state.state), 3)
+                value = float(state.state)
             except (ValueError, TypeError):
                 value = state.state
         else:
@@ -151,9 +170,11 @@ async def _async_env_poll(hass: HomeAssistant, db_path: str, now=None) -> None:
                 value = float(state.state)
             except (ValueError, TypeError):
                 continue
+        value = _apply_env_round(value, decimal_places)
 
         pending.append((
             get_env_table_name(metric_type), entity_id, name, dt_str, value, room, metric_type,
+            decimal_places,
         ))
 
         # 更新最后采集时间

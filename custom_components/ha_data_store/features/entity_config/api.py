@@ -14,6 +14,7 @@ from homeassistant.core import HomeAssistant
 
 from ...const import (
     CATEGORY_ATTRIBUTE,
+    COLLECT_MODE_EVENT,
     COLLECT_MODE_POLL,
     DEFAULT_TIMEZONE,
     DOMAIN,
@@ -29,6 +30,8 @@ from ...const import (
     get_env_table_name,
 )
 from ...core.api_base import _BaseDBView, _get_local_iso, _safe_error
+from ...core.utils.logger import get_logger as _log_local
+from .service import flag_to_int, normalize_collect_time, normalize_collect_weekdays
 from ..metrics.metrics import list_metrics_sync
 from ..monitoring import refresh_monitored as _refresh_monitored
 from ..recent_devices.recent_devices import compute_device_last_used_sync, get_window_days
@@ -54,13 +57,15 @@ class EntityConfigListView(_BaseDBView):
                 from ..device.device_ui_config import ensure_device_ui_cols
                 ensure_device_ui_cols(conn)
                 cursor = conn.execute(
-                    f"SELECT entity_id, enabled, category, metric_type, collect_interval, "
+                    f"SELECT entity_id, enabled, category, metric_type, collect_interval, round_minute, "
                     f"  power_entity, power_rating, friendly_name, device_name, room, "
-                    f"attr_type, collect_mode, created_at, updated_at, "
+                    f"attr_type, collect_mode, collect_time, collect_weekdays, collect_on_start, "
+                    f"  created_at, updated_at, decimal_places, "
                     f"on_values, off_values, state_change_mode, state_attr_path, power_live_entity, "
                     f"record_entity_state, state_attr_source_entity, state_attr_delay_sec, "
                     f"on_state_source_entity, on_state_delay_sec, "
-                    f"off_state_source_entity, off_state_delay_sec "
+                    f"off_state_source_entity, off_state_delay_sec, "
+                    f"device_type, device_subtype, device_icon "
                     f"FROM {TABLE_ENTITY_CONFIGS} ORDER BY entity_id"
                 )
                 return [dict(row) for row in cursor.fetchall()]
@@ -170,6 +175,15 @@ class EntityConfigView(_BaseDBView):
         metric_type = body.get("metric_type", "")
         collect_interval = int(body.get("collect_interval", 30))
         round_minute = int(body.get("round_minute", 0))
+        # 小数位数（传感器类采集用）：-2=未设置（默认最多3位）/ -1=不限 / 0~6=四舍五入到该位数
+        has_decimal_places = "decimal_places" in body
+        raw_decimal_places = body.get("decimal_places", -2)
+        try:
+            raw_decimal_places = int(raw_decimal_places) if raw_decimal_places not in (None, "") else -2
+        except (TypeError, ValueError):
+            raw_decimal_places = -2
+        if raw_decimal_places < -2 or raw_decimal_places > 6:
+            raw_decimal_places = -2
         power_entity = body.get("power_entity", "")
         power_rating = float(body.get("power_rating", 0))
         power_live_entity = str(body.get("power_live_entity", "") or "").strip()
@@ -210,6 +224,13 @@ class EntityConfigView(_BaseDBView):
         on_state_delay_sec = _delay_param("on_state_delay_sec")
         off_state_source_entity = _src_param("off_state_source_entity")
         off_state_delay_sec = _delay_param("off_state_delay_sec")
+        # 设备类型（大/小）：请求未带该键时保留旧值（向后兼容）；带了空串才清空
+        has_device_type = "device_type" in body
+        has_device_subtype = "device_subtype" in body
+        raw_device_type = str(body.get("device_type") or "").strip()
+        raw_device_subtype = str(body.get("device_subtype") or "").strip()
+        has_device_icon = "device_icon" in body
+        raw_device_icon = str(body.get("device_icon") or "").strip()
         # 空调(climate)有专用状态/属性快照逻辑：无论前端或 API 传什么，均强制清空这两组配置
         if entity_id.startswith("climate."):
             on_values, off_values = "[]", "[]"
@@ -225,11 +246,31 @@ class EntityConfigView(_BaseDBView):
                 ensure_device_ui_cols(conn)
                 # 检查是否已存在，保护 attr_type/collect_mode 不被覆盖
                 row = conn.execute(
-                    f"SELECT attr_type, collect_mode FROM {TABLE_ENTITY_CONFIGS} WHERE entity_id = ?",
+                    f"SELECT attr_type, collect_mode, device_type, device_subtype, device_icon, decimal_places, "
+                    f"  collect_time, collect_weekdays, collect_on_start "
+                    f"FROM {TABLE_ENTITY_CONFIGS} WHERE entity_id = ?",
                     (entity_id,),
                 ).fetchone()
                 existing_attr_type = row[0] if row else ""
                 existing_collect_mode = row[1] if row else ""
+                existing_device_type = str((row[2] if row else "") or "")
+                existing_device_subtype = str((row[3] if row else "") or "")
+                existing_device_icon = str((row[4] if row else "") or "")
+                existing_decimal_places = int(row[5]) if row and row[5] is not None else -2
+                existing_collect_time = str(row[6] if row and len(row) > 6 and row[6] is not None else "")
+                existing_collect_weekdays = str(row[7] if row and len(row) > 7 and row[7] is not None else "")
+                existing_collect_on_start = int(row[8] or 0) if row and len(row) > 8 else 0
+                decimal_places_val = raw_decimal_places if has_decimal_places else existing_decimal_places
+                device_type_val = raw_device_type if has_device_type else existing_device_type
+                device_subtype_val = raw_device_subtype if has_device_subtype else existing_device_subtype
+                device_icon_val = raw_device_icon if has_device_icon else existing_device_icon
+                from ..device.device_types import (
+                    normalize_device_icon, validate_device_type_pair,
+                )
+                device_type_val, device_subtype_val = validate_device_type_pair(
+                    conn, device_type_val, device_subtype_val,
+                )
+                device_icon_val = normalize_device_icon(device_icon_val)
 
                 # 请求没有传 attr_type 时保留旧值
                 if "attr_type" not in body:
@@ -249,6 +290,24 @@ class EntityConfigView(_BaseDBView):
                     collect_mode_val = body.get("collect_mode", COLLECT_MODE_POLL)
                     category_val = body.get("category", "device")
 
+                # 每日指定时间采集（collect_mode=daily）：未传的字段保留旧值，传了则规范化
+                collect_time_val = (
+                    normalize_collect_time(body.get("collect_time"))
+                    if "collect_time" in body else existing_collect_time
+                )
+                collect_weekdays_val = (
+                    normalize_collect_weekdays(body.get("collect_weekdays"))
+                    if "collect_weekdays" in body else existing_collect_weekdays
+                )
+                collect_on_start_val = (
+                    flag_to_int(body.get("collect_on_start"))
+                    if "collect_on_start" in body else existing_collect_on_start
+                )
+                if collect_mode_val not in (COLLECT_MODE_POLL, COLLECT_MODE_EVENT, "daily"):
+                    collect_mode_val = COLLECT_MODE_POLL
+                if collect_mode_val == "daily" and not collect_time_val:
+                    raise ValueError("每日指定时间模式（daily）必须填写采集时间（HH:MM，多个用逗号分隔）")
+
                 conn.execute(
                     f"""
                     INSERT INTO {TABLE_ENTITY_CONFIGS}
@@ -258,9 +317,12 @@ class EntityConfigView(_BaseDBView):
                          on_values, off_values, state_change_mode, state_attr_path, power_live_entity,
                          record_entity_state, state_attr_source_entity, state_attr_delay_sec,
                          on_state_source_entity, on_state_delay_sec,
-                         off_state_source_entity, off_state_delay_sec)
+                         off_state_source_entity, off_state_delay_sec,
+                         device_type, device_subtype, device_icon, decimal_places,
+                         collect_time, collect_weekdays, collect_on_start)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                            ?, ?, ?)
                     ON CONFLICT(entity_id, attr_type) DO UPDATE SET
                         enabled          = excluded.enabled,
                         category         = excluded.category,
@@ -285,6 +347,13 @@ class EntityConfigView(_BaseDBView):
                         on_state_delay_sec= excluded.on_state_delay_sec,
                         off_state_source_entity= excluded.off_state_source_entity,
                         off_state_delay_sec= excluded.off_state_delay_sec,
+                        device_type      = excluded.device_type,
+                        device_subtype   = excluded.device_subtype,
+                        device_icon      = excluded.device_icon,
+                        decimal_places   = excluded.decimal_places,
+                        collect_time     = excluded.collect_time,
+                        collect_weekdays = excluded.collect_weekdays,
+                        collect_on_start = excluded.collect_on_start,
                         updated_at       = excluded.updated_at
                     """,
                     (entity_id, enabled, category_val, metric_type, collect_interval, round_minute,
@@ -293,7 +362,9 @@ class EntityConfigView(_BaseDBView):
                      on_values, off_values, state_change_mode, state_attr_path, power_live_entity,
                      record_entity_state, state_attr_source_entity, state_attr_delay_sec,
                      on_state_source_entity, on_state_delay_sec,
-                     off_state_source_entity, off_state_delay_sec),
+                     off_state_source_entity, off_state_delay_sec,
+                     device_type_val, device_subtype_val, device_icon_val, decimal_places_val,
+                     collect_time_val, collect_weekdays_val, collect_on_start_val),
                 )
                 conn.commit()
             finally:
@@ -302,11 +373,17 @@ class EntityConfigView(_BaseDBView):
         try:
             await self._exec_in_executor(hass, _upsert)
             await _refresh_monitored(hass, db_path)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[config] POST 保存实体配置 entity_id=%s category=%s enabled=%d room=%s",
+                         entity_id, category, enabled, room)
             return self.json({
                 "success": True,
                 "message": f"实体 {entity_id} 配置已保存",
                 "power_normalized": _power_conflict,
             })
+        except ValueError as exc:
+            return self.json({"success": False, "error": _safe_error(exc)}, status_code=400)
         except Exception as exc:
             _LOGGER.exception("保存实体配置失败")
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
@@ -340,6 +417,9 @@ class EntityConfigView(_BaseDBView):
         try:
             await self._exec_in_executor(hass, _disable)
             await _refresh_monitored(hass, db_path)
+            _lg = _log_local()
+            if _lg:
+                _lg.info("[config] DELETE 移除实体配置 entity_id=%s", entity_id)
             return self.json({"success": True, "message": f"实体 {entity_id} 已移除"})
         except Exception as exc:
             _LOGGER.exception("删除实体配置失败")

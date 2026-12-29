@@ -39,6 +39,11 @@ from ...core.api_base import (
     _safe_sql_column,
 )
 from ...core.utils.db_index import ensure_time_index
+from ..entity_config.service import (
+    flag_to_int,
+    normalize_collect_time,
+    normalize_collect_weekdays,
+)
 from ..monitoring import refresh_monitored as _refresh_monitored
 from ..settings.app_settings import get_value, set_value
 
@@ -90,6 +95,78 @@ def _ensure_comm_indexes_api(conn: sqlite3.Connection, tbl: str) -> None:
     # datetime（采集写入时间）另建 NOCASE 独立索引：按日期前缀整表过滤时用
     ensure_time_index(conn, tbl, "datetime")
 
+def query_attr_types(db_path: str) -> list[dict]:
+    """查询全部属性类型定义（解析 JSON + 实体清单 + 采集方式），供 /attr_types 与首屏聚合共用。"""
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.execute(
+            f"SELECT type_name, mode, array_path, key_field, compare_limit, "
+            f"  field_mapping, extra_fields, description, created_at, updated_at "
+            f"FROM {TABLE_ATTR_TYPE_DEFS} ORDER BY type_name"
+        )
+        rows = [dict(row) for row in cursor.fetchall()]
+
+        # 解析 field_mapping JSON
+        for row in rows:
+            fm = row.get("field_mapping", "")
+            if isinstance(fm, str) and fm:
+                try:
+                    row["field_mapping"] = json.loads(fm)
+                except json.JSONDecodeError:
+                    row["field_mapping"] = {}
+            # 解析 extra_fields JSON
+            ef = row.get("extra_fields", "")
+            if isinstance(ef, str) and ef:
+                try:
+                    row["extra_fields"] = json.loads(ef)
+                except json.JSONDecodeError:
+                    row["extra_fields"] = {}
+            elif not ef:
+                row["extra_fields"] = {}
+
+        # 补充每个类型的实体数和更新方式
+        for row in rows:
+            cursor2 = conn.execute(
+                f"SELECT entity_id, collect_mode, collect_interval, "
+                f"  collect_time, collect_weekdays, collect_on_start "
+                f"FROM {TABLE_ENTITY_CONFIGS} "
+                f"WHERE enabled = 1 AND category = ? AND attr_type = ?",
+                (CATEGORY_ATTRIBUTE, row["type_name"]),
+            )
+            rows2 = cursor2.fetchall()
+            entity_ids = [r[0] for r in rows2]
+            row["entity_ids"] = entity_ids
+            row["entity_count"] = len(entity_ids)
+            # 取第一个实体的采集方式（用于显示）
+            if rows2:
+                row["collect_mode"] = rows2[0]["collect_mode"] or ""
+                row["collect_interval"] = rows2[0]["collect_interval"] or 30
+                row["collect_time"] = rows2[0]["collect_time"] or ""
+                row["collect_weekdays"] = rows2[0]["collect_weekdays"] or ""
+                row["collect_on_start"] = int(rows2[0]["collect_on_start"] or 0)
+            else:
+                row["collect_mode"] = ""
+                row["collect_interval"] = 30
+                row["collect_time"] = ""
+                row["collect_weekdays"] = ""
+                row["collect_on_start"] = 0
+
+        # 每个类型「最后一条数据的 datetime」：重启后内存统计会清空，
+        # 前端用它兜底显示真实的采集时间（表不存在 = 孤儿类型，留空）
+        for row in rows:
+            tbl = get_attr_table_name(row["type_name"])
+            try:
+                r = conn.execute(f'SELECT MAX(datetime) AS t FROM "{tbl}"').fetchone()
+                row["last_data_time"] = (r[0] if r and r[0] else "")
+            except sqlite3.Error:
+                row["last_data_time"] = ""
+
+        return rows
+    finally:
+        conn.close()
+
+
 class AttrTypesView(_BaseDBView):
     """获取所有属性类型定义。"""
 
@@ -126,73 +203,11 @@ class AttrTypesView(_BaseDBView):
 
             return self.json(await self._exec_in_executor(request.app["hass"], _detail))
 
-        def _query() -> list[dict]:
-            conn = sqlite3.connect(db_path, timeout=30)
-            try:
-                conn.row_factory = sqlite3.Row
-                cursor = conn.execute(
-                    f"SELECT type_name, mode, array_path, key_field, compare_limit, "
-                    f"  field_mapping, extra_fields, description, created_at, updated_at "
-                    f"FROM {TABLE_ATTR_TYPE_DEFS} ORDER BY type_name"
-                )
-                rows = [dict(row) for row in cursor.fetchall()]
-
-                # 解析 field_mapping JSON
-                for row in rows:
-                    fm = row.get("field_mapping", "")
-                    if isinstance(fm, str) and fm:
-                        try:
-                            row["field_mapping"] = json.loads(fm)
-                        except json.JSONDecodeError:
-                            row["field_mapping"] = {}
-                    # 解析 extra_fields JSON
-                    ef = row.get("extra_fields", "")
-                    if isinstance(ef, str) and ef:
-                        try:
-                            row["extra_fields"] = json.loads(ef)
-                        except json.JSONDecodeError:
-                            row["extra_fields"] = {}
-                    elif not ef:
-                        row["extra_fields"] = {}
-
-                # 补充每个类型的实体数和更新方式
-                for row in rows:
-                    cursor2 = conn.execute(
-                        f"SELECT entity_id, collect_mode, collect_interval FROM {TABLE_ENTITY_CONFIGS} "
-                        f"WHERE enabled = 1 AND category = ? AND attr_type = ?",
-                        (CATEGORY_ATTRIBUTE, row["type_name"]),
-                    )
-                    rows2 = cursor2.fetchall()
-                    entity_ids = [r[0] for r in rows2]
-                    row["entity_ids"] = entity_ids
-                    row["entity_count"] = len(entity_ids)
-                    # 取第一个实体的采集方式（用于显示）
-                    if rows2:
-                        row["collect_mode"] = rows2[0]["collect_mode"] or ""
-                        row["collect_interval"] = rows2[0]["collect_interval"] or 30
-                    else:
-                        row["collect_mode"] = ""
-                        row["collect_interval"] = 30
-
-                # 每个类型「最后一条数据的 datetime」：重启后内存统计会清空，
-                # 前端用它兜底显示真实的采集时间（表不存在 = 孤儿类型，留空）
-                for row in rows:
-                    tbl = get_attr_table_name(row["type_name"])
-                    try:
-                        r = conn.execute(f'SELECT MAX(datetime) AS t FROM "{tbl}"').fetchone()
-                        row["last_data_time"] = (r[0] if r and r[0] else "")
-                    except sqlite3.Error:
-                        row["last_data_time"] = ""
-
-                return rows
-            finally:
-                conn.close()
-
         try:
             hass: HomeAssistant = request.app["hass"]
             if (resp := self._check_api_enabled(request)):
                 return resp
-            data = await self._exec_in_executor(hass, _query)
+            data = await self._exec_in_executor(hass, query_attr_types, db_path)
             # 附加上次触发统计
             stats = hass.data.get(DOMAIN, {}).get("_attr_trigger_stats", {})
             for row in data:
@@ -243,6 +258,15 @@ class AttrConfigView(_BaseDBView):
         collect_interval = int(body.get("collect_interval", 30))
         collect_mode = body.get("collect_mode", "poll").strip()
         room = body.get("room", "").strip()
+        try:
+            collect_time = normalize_collect_time(body.get("collect_time")) if "collect_time" in body else ""
+            collect_weekdays = (
+                normalize_collect_weekdays(body.get("collect_weekdays"))
+                if "collect_weekdays" in body else ""
+            )
+        except ValueError as exc:
+            return self.json({"success": False, "error": _safe_error(exc)}, status_code=400)
+        collect_on_start = flag_to_int(body.get("collect_on_start")) if "collect_on_start" in body else 0
 
         if mode == ATTR_MODE_COMM and not type_name:
             # 通讯模式：未指定类型名时使用约定的默认类型
@@ -257,8 +281,13 @@ class AttrConfigView(_BaseDBView):
             return self.json({"success": False, "error": "field_mapping 不能为空"}, status_code=400)
         if mode not in (ATTR_MODE_FIELDS, ATTR_MODE_LIST, ATTR_MODE_MULTI, ATTR_MODE_COMM):
             return self.json({"success": False, "error": f"mode 必须是 {ATTR_MODE_FIELDS}、{ATTR_MODE_LIST}、{ATTR_MODE_MULTI} 或 {ATTR_MODE_COMM}"}, status_code=400)
-        if collect_mode not in ("poll", "event"):
-            return self.json({"success": False, "error": "collect_mode 必须是 poll 或 event"}, status_code=400)
+        if collect_mode not in ("poll", "event", "daily"):
+            return self.json({"success": False, "error": "collect_mode 必须是 poll、event 或 daily"}, status_code=400)
+        if collect_mode == "daily" and not collect_time:
+            return self.json(
+                {"success": False, "error": "每日指定时间模式（daily）必须填写采集时间（HH:MM，多个用逗号分隔）"},
+                status_code=400,
+            )
         if mode in (ATTR_MODE_LIST, ATTR_MODE_MULTI, ATTR_MODE_COMM):
             if not array_path:
                 return self.json({"success": False, "error": "list/multi/comm 模式必须指定 array_path"}, status_code=400)
@@ -362,6 +391,7 @@ class AttrConfigView(_BaseDBView):
 
                 # 3. 立即创建数据表（如已存在则添加 extra_fields 列）
                 tbl = get_attr_table_name(type_name)
+                normalized_extra = _normalize_extra_fields_api(extra_fields)
                 existing_tbl = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
                     (tbl,),
@@ -388,7 +418,6 @@ class AttrConfigView(_BaseDBView):
                                     col_type = ft
                             columns_defs.append(f"{safe_name} {col_type}")
                     # extra_fields 列（所有 extra_fields 均建独立列）
-                    normalized_extra = _normalize_extra_fields_api(extra_fields)
                     if normalized_extra:
                         for src_path, info in normalized_extra.items():
                             target_col = info["target_col"]
@@ -458,17 +487,22 @@ class AttrConfigView(_BaseDBView):
                     f"""
                     INSERT INTO {TABLE_ENTITY_CONFIGS}
                         (entity_id, enabled, category, metric_type, collect_interval,
-                         power_entity, friendly_name, room, attr_type, collect_mode, created_at, updated_at)
-                    VALUES (?, 1, ?, '', ?, '', '', ?, ?, ?, ?, ?)
+                         power_entity, friendly_name, room, attr_type, collect_mode,
+                         collect_time, collect_weekdays, collect_on_start, created_at, updated_at)
+                    VALUES (?, 1, ?, '', ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(entity_id, attr_type) DO UPDATE SET
                         enabled          = 1,
                         category         = excluded.category,
                         collect_mode     = excluded.collect_mode,
+                        collect_time     = excluded.collect_time,
+                        collect_weekdays = excluded.collect_weekdays,
+                        collect_on_start = excluded.collect_on_start,
                         collect_interval = excluded.collect_interval,
                         room             = excluded.room,
                         updated_at       = excluded.updated_at
                     """,
-                    (entity_id, CATEGORY_ATTRIBUTE, collect_interval, room, type_name, collect_mode, now, now),
+                    (entity_id, CATEGORY_ATTRIBUTE, collect_interval, room, type_name, collect_mode,
+                     collect_time, collect_weekdays, collect_on_start, now, now),
                 )
                 conn.commit()
                 return type_name
@@ -749,30 +783,102 @@ class AttrEntityMappingView(_BaseDBView):
             )
             return self.json({"success": True, "attr_type": attr_type, **result})
 
-        raw_fm = body.get("field_mapping")
-        if raw_fm is None or (isinstance(raw_fm, str) and not raw_fm.strip()) or raw_fm == {}:
-            field_mapping: dict = {}
-        elif isinstance(raw_fm, dict):
-            field_mapping = {str(k): str(v) for k, v in raw_fm.items() if str(k).strip()}
-        else:
-            return self.json(
-                {"success": False, "error": "field_mapping 需为「源字段 → 目标列」的对象"},
-                status_code=400,
-            )
+        now = _get_local_iso(
+            hass.data.get(DOMAIN, {}).get("timezone", DEFAULT_TIMEZONE)
+        )
 
+        # ── 动作：更新类型级定义（field_mapping / field_types / extra_fields / extra_json_nodes）──
+        if str(body.get("action") or "").strip().lower() == "update_type":
+            tname = str(body.get("type_name") or "").strip()
+            if not tname:
+                return self.json({"success": False, "error": "缺少 type_name 参数"}, status_code=400)
+            raw_upd = body.get("updates")
+            if not isinstance(raw_upd, dict) or not raw_upd:
+                return self.json({"success": False, "error": "缺少 updates 参数"}, status_code=400)
+            sets: list[str] = []
+            vals: list = []
+            for key in ("field_mapping", "field_types", "extra_fields", "extra_json_nodes"):
+                if key not in raw_upd:
+                    continue
+                v = raw_upd[key]
+                if key in ("field_mapping", "field_types"):
+                    v = json.dumps(v if isinstance(v, dict) else {}, ensure_ascii=False)
+                elif isinstance(v, (dict, list)):
+                    v = json.dumps(v, ensure_ascii=False) if v else ""
+                else:
+                    v = str(v or "").strip()
+                sets.append(f"{key} = ?")
+                vals.append(v)
+            if not sets:
+                return self.json({"success": False, "error": "没有可更新的类型字段"}, status_code=400)
+
+            def _upd_type() -> None:
+                from ...core.utils.db_util import open_db
+                conn = open_db(db_path, timeout=30)
+                try:
+                    if not conn.execute(
+                        f"SELECT 1 FROM {TABLE_ATTR_TYPE_DEFS} WHERE type_name = ?", (tname,)
+                    ).fetchone():
+                        raise ValueError(f"类型「{tname}」不存在，请先在属性提取中创建")
+                    conn.execute(
+                        f"UPDATE {TABLE_ATTR_TYPE_DEFS} SET {', '.join(sets)}, updated_at = ? "
+                        f"WHERE type_name = ?",
+                        (*vals, now, tname),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            try:
+                await self._exec_in_executor(hass, _upd_type)
+            except ValueError as exc:
+                return self.json({"success": False, "error": _safe_error(exc)}, status_code=400)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.exception("[attr] 更新属性提取类型定义失败")
+                return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
+            return self.json({"success": True, "type_name": tname})
+
+        def _map_dict(raw) -> dict:
+            if isinstance(raw, dict):
+                return {str(k): str(v) for k, v in raw.items() if str(k).strip()}
+            s = str(raw or "").strip()
+            if not s:
+                return {}
+            try:
+                v = json.loads(s)
+            except Exception:
+                return {}
+            return {str(k): str(x) for k, x in v.items() if str(k).strip()} if isinstance(v, dict) else {}
+
+        # ── 默认保存：实体级参数（按「键存在才更新」合并：未传的字段保持旧值，不会误清空）──
+        has_fm = "field_mapping" in body
+        field_mapping: dict = {}
+        if has_fm:
+            raw_fm = body.get("field_mapping")
+            if raw_fm is None or (isinstance(raw_fm, str) and not raw_fm.strip()) or raw_fm == {}:
+                field_mapping = {}
+            elif isinstance(raw_fm, dict):
+                field_mapping = {str(k): str(v) for k, v in raw_fm.items() if str(k).strip()}
+            else:
+                return self.json(
+                    {"success": False, "error": "field_mapping 需为「源字段 → 目标列」的对象"},
+                    status_code=400,
+                )
+        has_ft = "field_types" in body
         raw_ft = body.get("field_types")
         field_types: dict = raw_ft if isinstance(raw_ft, dict) else {}
 
-        # 采集节点（数组路径）：可选；空 = 清除实体级、回退类型级
-        raw_ap = body.get("array_path")
-        array_path = str(raw_ap or "").strip()
-        if array_path in ("none", "-"):
-            array_path = ""
-
-        # 唯一键字段：同上
-        key_field = str(body.get("key_field") or "").strip()
-        if key_field in ("none", "-"):
-            key_field = ""
+        # 采集节点（数组路径）/ 唯一键字段：可选；空 = 清除实体级、回退类型级（仅请求带该键时生效）
+        array_path_in = None
+        if "array_path" in body:
+            array_path_in = str(body.get("array_path") or "").strip()
+            if array_path_in in ("none", "-"):
+                array_path_in = ""
+        key_field_in = None
+        if "key_field" in body:
+            key_field_in = str(body.get("key_field") or "").strip()
+            if key_field_in in ("none", "-"):
+                key_field_in = ""
 
         # 去重窗口 / 小数位：用哨兵值表示「未设置」（compare_limit 用 0、decimal_places 用 -2）
         def _opt_int(value, default: int) -> int:
@@ -783,73 +889,177 @@ class AttrEntityMappingView(_BaseDBView):
             except (TypeError, ValueError):
                 return default
 
-        compare_limit = _opt_int(body.get("compare_limit"), 0)
-        decimal_places = _opt_int(body.get("decimal_places"), -2)
-
-        # 自动回填开关：`None` / 未传 = 保持不变（避免「只改映射」时被重置）
-        raw_af = body.get("autofill")
-        autofill: int = -1 if raw_af is None else (1 if str(raw_af) not in ("0", "False", "false") else 0)
-
-        now = _get_local_iso(
-            hass.data.get(DOMAIN, {}).get("timezone", DEFAULT_TIMEZONE)
+        compare_limit_in = _opt_int(body.get("compare_limit"), 0) if "compare_limit" in body else None
+        decimal_places_in = (
+            _opt_int(body.get("decimal_places"), -2) if "decimal_places" in body else None
         )
+        # 自动回填开关：未传 = 保持不变；None/空 = 保持；0/false 关闭、其余开启
+        autofill_in = None
+        if "autofill" in body:
+            raw_af = body.get("autofill")
+            autofill_in = -1 if raw_af is None else (1 if str(raw_af) not in ("0", "False", "false") else 0)
+
+        # 实体级采集参数（daily 每日指定时间等）：未传 = 保持旧值
+        mode_in = None
+        if "collect_mode" in body:
+            mode_in = str(body.get("collect_mode") or "").strip().lower()
+            if mode_in not in ("poll", "event", "daily"):
+                return self.json(
+                    {"success": False, "error": "collect_mode 必须是 poll、event 或 daily"},
+                    status_code=400,
+                )
+        time_in = None
+        if "collect_time" in body:
+            try:
+                time_in = normalize_collect_time(body.get("collect_time"))
+            except ValueError as exc:
+                return self.json({"success": False, "error": _safe_error(exc)}, status_code=400)
+        weekdays_in = None
+        if "collect_weekdays" in body:
+            try:
+                weekdays_in = normalize_collect_weekdays(body.get("collect_weekdays"))
+            except ValueError as exc:
+                return self.json({"success": False, "error": _safe_error(exc)}, status_code=400)
+        on_start_in = flag_to_int(body.get("collect_on_start")) if "collect_on_start" in body else None
+        room_in = str(body.get("room") or "").strip() if "room" in body else None
+        enabled_in = None
+        if "enabled" in body:
+            enabled_in = 1 if str(body.get("enabled")) not in ("0", "False", "false", "") else 0
+        interval_in = None
+        if "collect_interval" in body:
+            try:
+                interval_in = max(1, min(1440, int(body.get("collect_interval"))))
+            except (TypeError, ValueError):
+                interval_in = None
 
         def _save() -> dict:
             conn = sqlite3.connect(db_path, timeout=30)
+            conn.row_factory = sqlite3.Row
             try:
                 type_row = conn.execute(
                     f"SELECT mode FROM {TABLE_ATTR_TYPE_DEFS} WHERE type_name = ?", (attr_type,),
                 ).fetchone()
                 if not type_row:
                     raise ValueError(f"类型「{attr_type}」不存在，请先在属性提取中创建")
-
-                if field_mapping and str(type_row[0] or "") == ATTR_MODE_COMM:
-                    # 通讯模式：目标列受固定白名单约束，且必填列必须映射
-                    invalid = sorted({str(c) for c in field_mapping.values()
-                                      if str(c) not in COMM_COLUMNS})
-                    if invalid:
-                        raise ValueError(
-                            "通讯模式目标列仅支持固定字段：" + "、".join(COMM_COLUMNS)
-                            + "；非法列：" + "、".join(invalid)
-                        )
-                    mapped = {str(c) for c in field_mapping.values()}
-                    missing = [c for c in COMM_REQUIRED_COLUMNS if c not in mapped]
-                    if missing:
-                        raise ValueError("通讯模式缺少必填字段映射：" + "、".join(missing))
-                    field_types_use = {c: COMM_COLUMN_TYPES[c] for c in mapped}
-                else:
-                    field_types_use = {str(k): str(v) for k, v in field_types.items()} \
-                        if field_mapping else {}
-
-                cursor = conn.execute(
-                    f"UPDATE {TABLE_ENTITY_CONFIGS} SET field_mapping = ?, field_types = ?, "
-                    f"array_path = ?, key_field = ?, compare_limit = ?, decimal_places = ?, "
-                    f"autofill = CASE WHEN ? >= 0 THEN ? ELSE autofill END, "
-                    f"updated_at = ? WHERE entity_id = ? AND attr_type = ?",
-                    (
-                        json.dumps(field_mapping, ensure_ascii=False) if field_mapping else "",
-                        json.dumps(field_types_use, ensure_ascii=False) if field_types_use else "",
-                        array_path, key_field, compare_limit, decimal_places,
-                        autofill, autofill,
-                        now, entity_id, attr_type,
-                    ),
-                )
-                if not cursor.rowcount:
+                row = conn.execute(
+                    f"SELECT * FROM {TABLE_ENTITY_CONFIGS} WHERE entity_id = ? AND attr_type = ?",
+                    (entity_id, attr_type),
+                ).fetchone()
+                if not row:
                     raise ValueError(
                         f"未找到实体「{entity_id}」的类型「{attr_type}」采集配置，请先添加该实体"
                     )
+                old = dict(row)
+
+                if has_fm:
+                    fm_use = field_mapping
+                    if fm_use and str(type_row[0] or "") == ATTR_MODE_COMM:
+                        # 通讯模式：目标列受固定白名单约束，且必填列必须映射
+                        invalid = sorted({str(c) for c in fm_use.values()
+                                          if str(c) not in COMM_COLUMNS})
+                        if invalid:
+                            raise ValueError(
+                                "通讯模式目标列仅支持固定字段：" + "、".join(COMM_COLUMNS)
+                                + "；非法列：" + "、".join(invalid)
+                            )
+                        mapped = {str(c) for c in fm_use.values()}
+                        missing = [c for c in COMM_REQUIRED_COLUMNS if c not in mapped]
+                        if missing:
+                            raise ValueError("通讯模式缺少必填字段映射：" + "、".join(missing))
+                        ft_use = {c: COMM_COLUMN_TYPES[c] for c in mapped}
+                    elif has_ft:
+                        ft_use = {str(k): str(v) for k, v in field_types.items()} if fm_use else {}
+                    elif not fm_use:
+                        ft_use = {}
+                    else:
+                        ft_use = _map_dict(old.get("field_types"))
+                else:
+                    fm_use = _map_dict(old.get("field_mapping"))
+                    if has_ft:
+                        ft_use = {str(k): str(v) for k, v in field_types.items()} if fm_use else {}
+                    else:
+                        ft_use = _map_dict(old.get("field_types"))
+
+                array_path = array_path_in if array_path_in is not None else str(old.get("array_path") or "")
+                key_field = key_field_in if key_field_in is not None else str(old.get("key_field") or "")
+                compare_limit = (
+                    compare_limit_in if compare_limit_in is not None
+                    else int(old.get("compare_limit") or 0)
+                )
+                old_dp = old.get("decimal_places")
+                decimal_places = (
+                    decimal_places_in if decimal_places_in is not None
+                    else int(old_dp if old_dp is not None else -2)
+                )
+                old_af = old.get("autofill")
+                autofill = (
+                    autofill_in if autofill_in is not None
+                    else int(old_af if old_af is not None else 1)
+                )
+                collect_mode = (
+                    mode_in if mode_in is not None else str(old.get("collect_mode") or "poll")
+                )
+                collect_time = (
+                    time_in if time_in is not None else str(old.get("collect_time") or "")
+                )
+                collect_weekdays = (
+                    weekdays_in if weekdays_in is not None
+                    else str(old.get("collect_weekdays") or "")
+                )
+                collect_on_start = (
+                    on_start_in if on_start_in is not None
+                    else int(old.get("collect_on_start") or 0)
+                )
+                room = room_in if room_in is not None else str(old.get("room") or "")
+                old_en = old.get("enabled")
+                enabled = (
+                    enabled_in if enabled_in is not None
+                    else int(old_en if old_en is not None else 1)
+                )
+                old_ci = old.get("collect_interval")
+                collect_interval = (
+                    interval_in if interval_in is not None
+                    else int(old_ci if old_ci is not None else 30)
+                )
+                if collect_mode == "daily" and not collect_time:
+                    raise ValueError(
+                        "每日指定时间模式（daily）必须填写采集时间（HH:MM，多个用逗号分隔）"
+                    )
+
+                conn.execute(
+                    f"UPDATE {TABLE_ENTITY_CONFIGS} SET field_mapping = ?, field_types = ?, "
+                    f"array_path = ?, key_field = ?, compare_limit = ?, decimal_places = ?, "
+                    f"autofill = ?, collect_mode = ?, collect_time = ?, collect_weekdays = ?, "
+                    f"collect_on_start = ?, room = ?, enabled = ?, collect_interval = ?, "
+                    f"updated_at = ? WHERE entity_id = ? AND attr_type = ?",
+                    (
+                        json.dumps(fm_use, ensure_ascii=False) if fm_use else "",
+                        json.dumps(ft_use, ensure_ascii=False) if ft_use else "",
+                        array_path, key_field, compare_limit, decimal_places,
+                        autofill, collect_mode, collect_time, collect_weekdays,
+                        collect_on_start, room, enabled, collect_interval,
+                        now, entity_id, attr_type,
+                    ),
+                )
                 conn.commit()
                 return {
-                    "scope": ("entity" if (field_mapping or array_path or key_field
+                    "scope": ("entity" if (fm_use or array_path or key_field
                                            or compare_limit > 0 or decimal_places >= -1)
                               else "type"),
-                    "field_mapping": field_mapping,
-                    "field_types": field_types_use,
+                    "field_mapping": fm_use,
+                    "field_types": ft_use,
                     "array_path": array_path,
                     "key_field": key_field,
                     "compare_limit": compare_limit,
                     "decimal_places": decimal_places,
                     "autofill": autofill,
+                    "collect_mode": collect_mode,
+                    "collect_interval": collect_interval,
+                    "collect_time": collect_time,
+                    "collect_weekdays": collect_weekdays,
+                    "collect_on_start": collect_on_start,
+                    "room": room,
+                    "enabled": enabled,
                 }
             finally:
                 conn.close()

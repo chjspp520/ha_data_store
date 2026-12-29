@@ -33,11 +33,17 @@ from typing import Any
 from aiohttp import web
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 
 from ...const import (
     DEFAULT_TIMEZONE,
     DOMAIN,
+    FOOTPRINT_AUTO_BACKFILL_DEFAULT_DELAY_MIN,
+    FOOTPRINT_AUTO_BACKFILL_DELAY_KEY,
+    FOOTPRINT_AUTO_BACKFILL_KEY,
+    FOOTPRINT_AUTO_BACKFILL_MAX_DELAY_MIN,
+    FOOTPRINT_AUTO_FLAG_KEYS,
+    FOOTPRINT_AUTO_MAINTAIN_KEY,
     FOOTPRINT_AUTO_SCAN_SWITCH_KEY,
     FOOTPRINT_CAR_MAX_KMH,
     FOOTPRINT_DEFAULT_EXTS,
@@ -1121,10 +1127,16 @@ def _fill_transports(
 # =========================================================================== #
 def _recalc_day(
     conn: sqlite3.Connection, user: str, day: str, tz: int, force: bool = False,
-    resolver=None,
+    resolver=None, flags: dict | None = None,
 ) -> dict[str, Any] | None:
     if conn.row_factory is None:  # 兼容外部传入的裸连接
         conn.row_factory = sqlite3.Row
+    flags = flags or {}
+    do_region = bool(flags.get("region", True))
+    do_speed = bool(flags.get("speed", True))
+    do_transport = bool(flags.get("transport", True))
+    do_daily = bool(flags.get("daily", True))
+    do_city = bool(flags.get("city_daily", True))
     rows = conn.execute(
         f"SELECT id, ts, lon, lat, alt, acc, speed, transport, transport_src, source, "
         f"province, city, district, region_checked "
@@ -1139,13 +1151,17 @@ def _recalc_day(
     # 0) 行政区归属：只处理未查过的点（region_checked=0）
     #    没有 regions.csv（或加载失败）时 lookup_many 返回 None：
     #    保持「未检查」状态，等文件就绪后重算即可补齐，不写入空省市县。
-    if resolver is not None:
+    regions_checked = 0
+    regions_filled = 0
+    if resolver is not None and do_region:
         pending = [p for p in points if not p.get("region_checked")]
         if pending:
             metas = resolver.lookup_many([
                 (float(p["lon"]), float(p["lat"])) for p in pending
             ])
             if metas is not None:
+                regions_checked = len(pending)
+                regions_filled = sum(1 for meta in metas if meta)
                 updates = []
                 for point, meta in zip(pending, metas):
                     if meta:
@@ -1165,9 +1181,11 @@ def _recalc_day(
                 )
 
     # 1) 速度：只填空值（POST 提交过的 speed 不覆盖）
-    _fill_speeds(points, force)
+    if do_speed:
+        _fill_speeds(points, force)
     # 2) 交通工具：按配置选「点速度 / 线速度（段均速）」，只填空值（manual 不覆盖）
-    _fill_transports(points, force, _get_transport_mode(conn, user))
+    if do_transport:
+        _fill_transports(points, force, _get_transport_mode(conn, user))
 
     speed_rows = [(p["speed"], p["id"]) for p in points if p.get("_new_speed")]
     if speed_rows:
@@ -1178,8 +1196,16 @@ def _recalc_day(
     if trans_rows:
         sql = (f"UPDATE {_PTS} SET transport = ?, transport_src = 'auto' WHERE id = ?" if force
                else f"UPDATE {_PTS} SET transport = ?, transport_src = 'auto' "
-                    f"WHERE id = ? AND transport = ''")
+               f"WHERE id = ? AND transport = ''")
         conn.executemany(sql, trans_rows)
+    speed_filled = sum(1 for p in points if p.get("_new_speed"))
+    transport_filled = sum(1 for p in points if p.get("_new_transport"))
+    if not do_daily and not do_city:
+        return {
+            "user": user, "date": day, "points": len(points), "point_count": len(points),
+            "regions_checked": regions_checked, "regions_filled": regions_filled,
+            "speed_filled": speed_filled, "transport_filled": transport_filled,
+        }
 
     # 3) 日汇总：里程 = 路径总长（相邻点累加，跳过 >5 分钟断档）
     #    首尾直线另存 direct_m 作参考（用于「净位移」场景）
@@ -1281,47 +1307,52 @@ def _recalc_day(
     }))
     regions = _format_regions(points)
 
-    conn.execute(
-        f"INSERT OR REPLACE INTO {_DAY} (user, date, start_ts, end_ts, start_time, end_time, "
-        "start_lon, start_lat, end_lon, end_lat, point_count, distance_m, direct_m, "
-        "updated_at, avg_speed_kmh, max_speed_kmh, moving_minutes, transports, regions, "
-        "distance_walk_m, distance_car_m, distance_other_m, distance_gap_m) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (user, day, first_ts, last_ts, _local_str(first_ts, tz), _local_str(last_ts, tz),
-         float(first["lon"]), float(first["lat"]), float(last["lon"]), float(last["lat"]),
-         len(points), round(dist, 3), round(direct_m, 3), _now_str(tz), avg_speed,
-         max_speed, moving_minutes, transports, regions,
-         round(dist_by["walk"], 3), round(dist_by["car"], 3),
-         round(dist_by["other"], 3), round(gap_m, 3)),
-    )
+    if do_daily:
+        conn.execute(
+            f"INSERT OR REPLACE INTO {_DAY} (user, date, start_ts, end_ts, start_time, end_time, "
+            "start_lon, start_lat, end_lon, end_lat, point_count, distance_m, direct_m, "
+            "updated_at, avg_speed_kmh, max_speed_kmh, moving_minutes, transports, regions, "
+            "distance_walk_m, distance_car_m, distance_other_m, distance_gap_m) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (user, day, first_ts, last_ts, _local_str(first_ts, tz), _local_str(last_ts, tz),
+             float(first["lon"]), float(first["lat"]), float(last["lon"]), float(last["lat"]),
+             len(points), round(dist, 3), round(direct_m, 3), _now_str(tz), avg_speed,
+             max_speed, moving_minutes, transports, regions,
+             round(dist_by["walk"], 3), round(dist_by["car"], 3),
+             round(dist_by["other"], 3), round(gap_m, 3)),
+        )
     # 城市日表：该日各「城 × 区县」的点数 / 同县位移 / 分方式里程
     # （供「到访城市」「城市/区县汇总」等接口直接 GROUP BY 读取，无需回表扫原始点）
-    try:
-        conn.execute(f"DELETE FROM {_CDAY} WHERE user = ? AND date = ?", (user, day))
-        city_rows = []
-        for _k in sorted(set(city_pts) | set(city_dist)):
-            _c, _d = _k
-            _bd = city_dist_by.get(_k, {})
-            city_rows.append((
-                user, day, _c, city_prov.get(_k, ""), _d,
-                int(city_pts.get(_k, 0)),
-                round(float(city_dist.get(_k, 0.0)), 3),
-                round(float(_bd.get("walk", 0.0)), 3),
-                round(float(_bd.get("car", 0.0)), 3),
-                round(float(_bd.get("subway", 0.0)), 3),
-                round(float(_bd.get("other", 0.0)), 3),
-                round(float(_bd.get("gap", 0.0)), 3),
-            ))
-        if city_rows:
-            conn.executemany(
-                f"INSERT OR REPLACE INTO {_CDAY} (user, date, city, province, district, "
-                "point_count, distance_m, distance_walk_m, distance_car_m, "
-                "distance_subway_m, distance_other_m, distance_gap_m) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                city_rows,
-            )
-    except sqlite3.Error as _exc:
-        _log("debug", "[footprint] 城市日表写入失败: %s", _exc)
+    city_count = 0
+    if do_city:
+        try:
+            conn.execute(f"DELETE FROM {_CDAY} WHERE user = ? AND date = ?", (user, day))
+            city_rows = []
+            for _k in sorted(set(city_pts) | set(city_dist)):
+                _c, _d = _k
+                _bd = city_dist_by.get(_k, {})
+                city_rows.append((
+                    user, day, _c, city_prov.get(_k, ""), _d,
+                    int(city_pts.get(_k, 0)),
+                    round(float(city_dist.get(_k, 0.0)), 3),
+                    round(float(_bd.get("walk", 0.0)), 3),
+                    round(float(_bd.get("car", 0.0)), 3),
+                    round(float(_bd.get("subway", 0.0)), 3),
+                    round(float(_bd.get("other", 0.0)), 3),
+                    round(float(_bd.get("gap", 0.0)), 3),
+                ))
+            if city_rows:
+                conn.executemany(
+                    f"INSERT OR REPLACE INTO {_CDAY} (user, date, city, province, district, "
+                    "point_count, distance_m, distance_walk_m, distance_car_m, "
+                    "distance_subway_m, distance_other_m, distance_gap_m) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    city_rows,
+                )
+                city_count = len(city_rows)
+        except sqlite3.Error as _exc:
+            _log("warning", "[footprint] 城市日表写入失败 user=%s date=%s: %s",
+                 user, day, _exc)
 
     return {
         "user": user, "date": day,
@@ -1339,23 +1370,137 @@ def _recalc_day(
         "distance_gap_m": round(gap_m, 3),
         "avg_speed_kmh": avg_speed, "max_speed_kmh": max_speed,
         "moving_minutes": moving_minutes, "transports": transports, "regions": regions,
+        "regions_checked": regions_checked, "regions_filled": regions_filled,
+        "speed_filled": speed_filled, "transport_filled": transport_filled,
+        "city_rows": city_count, "city_off": 0 if do_city else 1,
     }
 
 
 def _recalc_days(
     conn: sqlite3.Connection, pairs: list[tuple[str, str]], tz: int, force: bool = False,
-    resolver=None, commit_every: int = 0,
+    resolver=None, commit_every: int = 0, flags: dict | None = None,
 ) -> list[dict]:
     """逐天重算；commit_every>0 时每 N 天提交一次（避免长事务持写锁）。"""
     done: list[dict] = []
     total = len(pairs)
     for index, (user, day) in enumerate(pairs, 1):
-        row = _recalc_day(conn, user, day, tz, force, resolver)
+        row = _recalc_day(conn, user, day, tz, force, resolver, flags)
         if row:
             done.append(row)
         if commit_every and index % commit_every == 0 and index < total:
             conn.commit()
     return done
+
+
+def _recalc_stats(done: list[dict]) -> dict[str, int]:
+    """汇总一次重算的补全统计（供日志 / 接口返回）。"""
+    return {
+        "days": len(done or []),
+        "regions_checked": sum(int(x.get("regions_checked") or 0) for x in (done or [])),
+        "regions_filled": sum(int(x.get("regions_filled") or 0) for x in (done or [])),
+        "speed_filled": sum(int(x.get("speed_filled") or 0) for x in (done or [])),
+        "transport_filled": sum(int(x.get("transport_filled") or 0) for x in (done or [])),
+        "city_rows": sum(int(x.get("city_rows") or 0) for x in (done or [])),
+        "city_off_days": sum(int(x.get("city_off") or 0) for x in (done or [])),
+    }
+
+
+def _log_recalc_summary(prefix: str, done: list[dict]) -> dict[str, int]:
+    """把一次重算的摘要写入本地日志（日志查看页可见；统一格式，避免逐点刷屏）。"""
+    st = _recalc_stats(done)
+    if st["days"] <= 0:
+        return st
+    _log(
+        "info",
+        "[footprint] %s：%d 天（行政区补全 %d/%d 点，速度补全 %d 点，交通补全 %d 点，"
+        "城市日表 %d 行%s）",
+        prefix, st["days"], st["regions_filled"], st["regions_checked"],
+        st["speed_filled"], st["transport_filled"], st["city_rows"],
+        ("，%d 天未启用" % st["city_off_days"]) if st.get("city_off_days") else "",
+    )
+    return st
+
+
+def _auto_bool(raw: Any, default: bool = True) -> bool:
+    if raw is None:
+        return default
+    return str(raw).strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def get_auto_maintain_flags(db_path: str) -> dict[str, bool]:
+    """读取逐项自动计算设置（行政区/速度/交通/日汇总/城市日表，默认全开）。"""
+    try:
+        from ..settings.app_settings import get_value
+        legacy = _auto_bool(get_value(db_path, FOOTPRINT_AUTO_MAINTAIN_KEY, "1"), True)
+        out: dict[str, bool] = {}
+        for name, key in FOOTPRINT_AUTO_FLAG_KEYS.items():
+            raw = get_value(db_path, key, "")
+            out[name] = legacy if raw == "" else _auto_bool(raw, legacy)
+        return out
+    except Exception:  # noqa: BLE001
+        return {name: True for name in FOOTPRINT_AUTO_FLAG_KEYS}
+
+
+def set_auto_maintain_flags(db_path: str, flags: dict) -> dict[str, bool]:
+    """保存逐项自动计算设置（只写传入的项；返回完整结果）。"""
+    from ..settings.app_settings import set_value
+    current = get_auto_maintain_flags(db_path)
+    for name, key in FOOTPRINT_AUTO_FLAG_KEYS.items():
+        if name in (flags or {}):
+            current[name] = _auto_bool(flags.get(name), current.get(name, True))
+            set_value(db_path, key, "1" if current[name] else "0")
+    return current
+
+
+def get_auto_maintain(db_path: str) -> bool:
+    """兼容旧接口：任一自动计算项开启即返回 True。"""
+    return any(get_auto_maintain_flags(db_path).values())
+
+
+def set_auto_maintain(db_path: str, enabled: bool) -> bool:
+    """兼容旧接口：统一设置所有自动计算项。"""
+    val = bool(enabled)
+    flags = {name: val for name in FOOTPRINT_AUTO_FLAG_KEYS}
+    set_auto_maintain_flags(db_path, flags)
+    return val
+
+
+def get_auto_backfill_setting(db_path: str) -> dict:
+    """足迹新数据 → 延迟自动回填健康/通讯/账单 设置（默认开，5 分钟）。"""
+    from ..settings.app_settings import get_value
+    enabled = True
+    delay = FOOTPRINT_AUTO_BACKFILL_DEFAULT_DELAY_MIN
+    try:
+        raw_en = get_value(db_path, FOOTPRINT_AUTO_BACKFILL_KEY, "")
+        if raw_en != "":
+            enabled = _auto_bool(raw_en, True)
+        raw_delay = str(get_value(db_path, FOOTPRINT_AUTO_BACKFILL_DELAY_KEY, "") or "").strip()
+        if raw_delay:
+            delay = int(float(raw_delay))
+    except Exception:  # noqa: BLE001
+        pass
+    delay = max(1, min(FOOTPRINT_AUTO_BACKFILL_MAX_DELAY_MIN, int(delay or 5)))
+    return {"enabled": bool(enabled), "delay_min": delay}
+
+
+def set_auto_backfill_setting(db_path: str, patch: dict) -> dict:
+    """保存延迟自动回填设置（只写传入的项；返回完整结果）。"""
+    from ..settings.app_settings import set_value
+    cur = get_auto_backfill_setting(db_path)
+    if isinstance(patch, dict):
+        if "enabled" in patch:
+            cur["enabled"] = _auto_bool(patch.get("enabled"), cur["enabled"])
+            set_value(db_path, FOOTPRINT_AUTO_BACKFILL_KEY, "1" if cur["enabled"] else "0")
+        if "delay_min" in patch and patch.get("delay_min") not in (None, ""):
+            try:
+                val = int(float(patch.get("delay_min")))
+            except (TypeError, ValueError):
+                val = cur["delay_min"]
+            cur["delay_min"] = max(
+                1, min(FOOTPRINT_AUTO_BACKFILL_MAX_DELAY_MIN, val)
+            )
+            set_value(db_path, FOOTPRINT_AUTO_BACKFILL_DELAY_KEY, str(cur["delay_min"]))
+    return cur
 
 
 # =========================================================================== #
@@ -1774,7 +1919,8 @@ def _has_pending_files(db_path: str, config_dir: str, tz: int) -> bool:
         conn.close()
 
 
-def _scan_sync(db_path: str, config_dir: str, tz: int, only_id: str | None = None) -> dict:
+def _scan_sync(db_path: str, config_dir: str, tz: int, only_id: str | None = None,
+               auto_flags: dict | None = None) -> dict:
     conn = _db(db_path)
     try:
         ensure_footprint_tables(conn)
@@ -1785,8 +1931,10 @@ def _scan_sync(db_path: str, config_dir: str, tz: int, only_id: str | None = Non
             params = (only_id,)
         configs = [dict(row) for row in conn.execute(sql, params).fetchall()]
         out: dict[str, Any] = {"configs": 0, "files": 0, "imported": 0, "duplicates": 0,
-                               "skipped": 0, "errors": [], "dates": []}
+                               "skipped": 0, "errors": [], "dates": [],
+                               "imported_dates": []}
         affected: set[tuple[str, str]] = set()
+        imported_dates: set[str] = set()
         for cfg in configs:
             res = _scan_config(conn, cfg, config_dir, tz)
             out["configs"] += 1
@@ -1794,6 +1942,8 @@ def _scan_sync(db_path: str, config_dir: str, tz: int, only_id: str | None = Non
             out["imported"] += res["imported"]
             out["duplicates"] += res["duplicates"]
             out["skipped"] += res["skipped"]
+            if res.get("imported"):
+                imported_dates.update(res.get("dates") or [])
             if res["error"]:
                 out["errors"].append(f"{cfg['id']}: {res['error']}")
             for day in res["dates"]:
@@ -1802,20 +1952,33 @@ def _scan_sync(db_path: str, config_dir: str, tz: int, only_id: str | None = Non
                 f"UPDATE {_CFG} SET last_scan_at = ?, last_error = ? WHERE id = ?",
                 (_now_str(tz), res["error"], cfg["id"]),
             )
-        if affected:
-            resolver = get_resolver(config_dir)
+        flags = auto_flags if auto_flags is not None else {
+            name: True for name in FOOTPRINT_AUTO_FLAG_KEYS}
+        any_flag = any(bool(v) for v in flags.values())
+        if affected and any_flag:
+            use_resolver = bool(flags.get("region", True))
+            resolver = get_resolver(config_dir) if use_resolver else None
             # 重算天数多时先喊一声：导入 30 万点的历史文件会重算几百天，
             # 期间持有写锁，用户看到的是"扫描一直在跑"却没有任何输出
             if len(affected) > 30:
                 _log("info", "[footprint] 开始重算 %d 天（分批提交）", len(affected))
             done = _recalc_days(
-                conn, sorted(affected), tz, resolver=resolver, commit_every=30
+                conn, sorted(affected), tz, resolver=resolver, commit_every=30, flags=flags
             )
             out["dates"] = sorted({item["date"] for item in done})
             out["recalc"] = len(done)
-            if len(done) > 30:
-                _log("info", "[footprint] 重算完成 %d 天", len(done))
+            out["recalc_stats"] = _log_recalc_summary("导入后自动重算", done)
+        elif affected:
+            out["recalc_skipped"] = len(affected)
+            out["affected_pairs"] = [[u, d] for u, d in sorted(affected)]
+            _log(
+                "info",
+                "[footprint] 已导入新点 %d 天，但自动计算已全部关闭：暂不计算行政区/日汇总，"
+                "可在「维护」中手动重算或在自动计算设置中重新开启",
+                len(affected),
+            )
         conn.commit()
+        out["imported_dates"] = sorted(imported_dates)
         return out
     finally:
         conn.close()
@@ -2305,9 +2468,16 @@ def _set_transport(
             params.append(end)
         cur = conn.execute(sql, params)
         updated = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        _recalc_row = None
         if updated:
-            _recalc_day(conn, user, day, tz)  # 刷新日汇总的 transports
+            _recalc_row = _recalc_day(conn, user, day, tz)  # 刷新日汇总的 transports
         conn.commit()
+        if updated:
+            _log(
+                "info",
+                "[footprint] 交通工具变更后重算 user=%s date=%s 点数=%d 城市日表=%d 行",
+                user, day, updated, int((_recalc_row or {}).get("city_rows") or 0),
+            )
         return updated
     finally:
         conn.close()
@@ -2622,7 +2792,8 @@ def _user_stats(db_path: str, tz: int) -> list[dict]:
 _INSERT_POINT_API_SQL = (
     f"INSERT OR IGNORE INTO {_PTS} "
     "(user, person_key, config_id, ts, datetime, date, lon, lat, alt, acc, source, created_at, "
-    "speed, transport, transport_src) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "speed, transport, transport_src, province, city, district, region_checked) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
 
@@ -2645,8 +2816,22 @@ def _users_denied_post(db_path: str, users: list[str]) -> list[str]:
         conn.close()
 
 
-def _insert_api_points(db_path: str, prepared: list[dict], tz: int) -> dict:
-    """POST 点入库（单事务），返回统计与受影响日期。"""
+def _insert_api_points(db_path: str, prepared: list[dict], tz: int,
+                       config_dir: str = "") -> dict:
+    """POST 点入库（单事务），返回统计与受影响日期。
+
+    写入前即时解析 province/city/district（解析器不可用时 region_checked=0，
+    留给脏日重算补算），避免新数据入库后省市县为空。
+    """
+    resolver = None
+    if config_dir:
+        try:
+            resolver = get_resolver(config_dir)
+            if not resolver.ensure_loaded():
+                resolver = None
+        except Exception as exc:  # noqa: BLE001
+            _log("debug", "[footprint] POST 点行政区解析器不可用: %s", exc)
+            resolver = None
     conn = _db(db_path)
     try:
         ensure_footprint_tables(conn)
@@ -2657,13 +2842,23 @@ def _insert_api_points(db_path: str, prepared: list[dict], tz: int) -> dict:
             ts = int(item["ts"])
             day = _local_date(ts, tz)
             transport = item.get("transport") or ""
+            province = city = district = ""
+            region_checked = 0
+            if resolver is not None:
+                region_checked = 1
+                meta = resolver.lookup(float(item["lon"]), float(item["lat"]))
+                if meta:
+                    province = str(meta.get("province") or "")
+                    city = str(meta.get("city") or "")
+                    district = str(meta.get("district") or "")
             cur = conn.execute(
                 _INSERT_POINT_API_SQL,
                 (item["user"], item.get("person_key") or item["user"],
                  item.get("config_id") or "", ts,
                  _local_str(ts, tz), day, item["lon"], item["lat"],
                  item["alt"], item["acc"], item.get("source") or "post", created,
-                 item.get("speed"), transport, "manual" if transport else ""),
+                 item.get("speed"), transport, "manual" if transport else "",
+                 province, city, district, region_checked),
             )
             if cur.rowcount and cur.rowcount > 0:
                 imported += 1
@@ -2682,12 +2877,13 @@ def _insert_api_points(db_path: str, prepared: list[dict], tz: int) -> dict:
 
 def _recalc_sync(
     db_path: str, pairs: list[tuple[str, str]], tz: int, force: bool = False,
-    config_dir: str | None = None,
+    config_dir: str | None = None, flags: dict | None = None,
 ) -> list[dict]:
     conn = _db(db_path)
     try:
-        resolver = get_resolver(config_dir) if config_dir else None
-        done = _recalc_days(conn, pairs, tz, force, resolver, commit_every=50)
+        use_resolver = flags is None or bool((flags or {}).get("region", True))
+        resolver = get_resolver(config_dir) if (config_dir and use_resolver) else None
+        done = _recalc_days(conn, pairs, tz, force, resolver, commit_every=50, flags=flags)
         conn.commit()
         return done
     finally:
@@ -2700,7 +2896,114 @@ def recalc_recent_days(db_path: str, days: int = 30) -> int:
     end = _today_str(DEFAULT_TIMEZONE)
     start = (_dt.strptime(end, "%Y-%m-%d") - _td(days=max(1, days))).strftime("%Y-%m-%d")
     done = _recalc_range(db_path, None, start, end, DEFAULT_TIMEZONE, force=False, config_dir=None)
+    if done:
+        _log_recalc_summary("最近 %d 天重算" % max(1, days), done)
     return len(done)
+
+
+def _pending_region_days(db_path: str) -> list[tuple[str, str]]:
+    """还有哪些 (user, date) 存在 region_checked=0 的待查行政区点。"""
+    conn = _db(db_path)
+    try:
+        ensure_footprint_tables(conn)
+        rows = conn.execute(
+            f"SELECT DISTINCT user, date FROM {_PTS} "
+            "WHERE region_checked = 0 AND IFNULL(date, '') != ''"
+        ).fetchall()
+        return [(str(r["user"] or ""), str(r["date"] or "")) for r in rows
+                if r["user"] and r["date"]]
+    finally:
+        conn.close()
+
+
+def _region_pending_stats(db_path: str) -> dict[str, int]:
+    """行政区归属状态统计：总点数 / 待查点与天数 / 省市县为空的点数。"""
+    conn = _db(db_path)
+    try:
+        ensure_footprint_tables(conn)
+        total = int(conn.execute(f"SELECT COUNT(*) FROM {_PTS}").fetchone()[0] or 0)
+        pending_points = int(conn.execute(
+            f"SELECT COUNT(*) FROM {_PTS} WHERE region_checked = 0"
+        ).fetchone()[0] or 0)
+        pending_days = int(conn.execute(
+            f"SELECT COUNT(*) FROM (SELECT 1 FROM {_PTS} "
+            "WHERE region_checked = 0 AND IFNULL(date, '') != '' "
+            "GROUP BY user, date)"
+        ).fetchone()[0] or 0)
+        empty_points = int(conn.execute(
+            f"SELECT COUNT(*) FROM {_PTS} WHERE IFNULL(province, '') = ''"
+        ).fetchone()[0] or 0)
+        return {
+            "total_points": total,
+            "pending_points": pending_points,
+            "pending_days": pending_days,
+            "empty_region_points": empty_points,
+        }
+    finally:
+        conn.close()
+
+
+def _fill_pending_regions(db_path: str, user: str | None = None,
+                          start: str = "", end: str = "",
+                          recheck_empty: bool = False, config_dir: str = "",
+                          tz: int = DEFAULT_TIMEZONE) -> dict:
+    """行政区维护：补全 region_checked=0 的日期（可强制重查省市县为空的点）。"""
+    resolver = get_resolver(config_dir) if config_dir else None
+    if resolver is None or not resolver.ensure_loaded():
+        return {"success": False, "error": "行政区数据不可用（regions.csv 缺失或加载失败）"}
+    conn = _db(db_path)
+    try:
+        ensure_footprint_tables(conn)
+        filters: list[str] = []
+        fargs: list = []
+        if user:
+            filters.append("user = ?")
+            fargs.append(user)
+        if start:
+            filters.append("substr(CAST(date AS TEXT),1,10) >= ?")
+            fargs.append(start)
+        if end:
+            filters.append("substr(CAST(date AS TEXT),1,10) <= ?")
+            fargs.append(end)
+        fwhere = (" WHERE " + " AND ".join(filters)) if filters else ""
+        reset = 0
+        if recheck_empty:
+            where = (" WHERE (IFNULL(province,'') = '')"
+                     + ("".join(" AND " + x for x in filters) if filters else ""))
+            cur = conn.execute(
+                f"UPDATE {_PTS} SET region_checked = 0{where}",
+                list(fargs),
+            )
+            reset = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            conn.commit()
+        where = (" WHERE region_checked = 0"
+                 + ("" if user else "")
+                 + ("".join(" AND " + x for x in filters) if filters else ""))
+        rows = conn.execute(
+            f"SELECT DISTINCT user, date FROM {_PTS}{where} "
+            "ORDER BY user, date", list(fargs),
+        ).fetchall()
+        pairs = [(str(r["user"] or ""), str(r["date"] or "")) for r in rows
+                 if r["user"] and r["date"]]
+        done = _recalc_days(conn, pairs, tz, resolver=resolver, commit_every=50)
+        conn.commit()
+        stats = _recalc_stats(done)
+        if done:
+            _log_recalc_summary("行政区补全", done)
+        users = sorted({item["user"] for item in done if item.get("user")})
+        dates = sorted({item["date"] for item in done if item.get("date")})
+        pend = _region_pending_stats(db_path)
+        return {
+            "success": True,
+            **stats,
+            "reset": reset,
+            "users": users,
+            "dates": dates,
+            "pending_left": pend.get("pending_points", 0),
+            "pending_days_left": pend.get("pending_days", 0),
+        }
+    finally:
+        conn.close()
 
 
 def _recalc_range(
@@ -2746,14 +3049,155 @@ class FootprintManager:
         self._unsub_dirty = None
         self._unsub_watch = None
         self._watch_cool_until = 0.0
+        self._auto_flags: dict[str, bool] = {name: True for name in FOOTPRINT_AUTO_FLAG_KEYS}
+        # 足迹新数据 → 延迟自动回填（健康/通讯/账单）
+        self._backfill_enabled = True
+        self._backfill_delay_min = FOOTPRINT_AUTO_BACKFILL_DEFAULT_DELAY_MIN
+        self._backfill_days: set[str] = set()
+        self._unsub_backfill = None
+        self._unloaded = False
+
+    def _stopping(self) -> bool:
+        """已卸载或 HA 正在停止：不再调度新的 executor/扫描任务。"""
+        return bool(self._unloaded or getattr(self._hass, "is_stopping", False))
 
     def mark_dirty(self, pairs: list[tuple[str, str]]) -> None:
         for pair in pairs:
             if pair[0] and pair[1]:
                 self._dirty.add(pair)
 
+    def set_auto_backfill_setting(self, setting: dict) -> None:
+        """更新延迟自动回填设置；关闭时取消待触发的回填。"""
+        if not isinstance(setting, dict):
+            return
+        if "enabled" in setting:
+            self._backfill_enabled = bool(setting.get("enabled"))
+        if "delay_min" in setting and setting.get("delay_min") not in (None, ""):
+            try:
+                delay = int(float(setting.get("delay_min")))
+                self._backfill_delay_min = max(
+                    1, min(FOOTPRINT_AUTO_BACKFILL_MAX_DELAY_MIN, delay)
+                )
+            except (TypeError, ValueError):
+                pass
+        if not self._backfill_enabled:
+            self._cancel_backfill_timer()
+            self._backfill_days.clear()
+
+    def _cancel_backfill_timer(self) -> None:
+        unsub = self._unsub_backfill
+        self._unsub_backfill = None
+        if unsub:
+            try:
+                unsub()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def schedule_auto_backfill(self, days) -> bool:
+        """足迹有新数据时调用：累计受影响日期，延迟 delay_min 分钟后回填。
+
+        注意：同一延迟窗口内再来新数据会重新计时（trailing debounce），
+        保证「数据上传完成后」再跑一次完整回填。
+        """
+        if not self._backfill_enabled:
+            return False
+        valid: list[str] = []
+        for day in days or []:
+            s = str(day or "").strip()[:10]
+            if len(s) == 10 and s[4] == "-" and s[7] == "-":
+                valid.append(s)
+        if not valid:
+            return False
+        self._backfill_days.update(valid)
+        if len(self._backfill_days) > 120:
+            self._backfill_days = set(sorted(self._backfill_days)[-120:])
+        self._cancel_backfill_timer()
+        delay = max(1, int(self._backfill_delay_min or 5))
+        try:
+            self._unsub_backfill = async_call_later(
+                self._hass, delay * 60, self._auto_backfill_cb
+            )
+        except Exception as exc:  # noqa: BLE001
+            _log("warning", "[footprint] 自动回填定时器创建失败: %s", exc)
+            return False
+        _log(
+            "info",
+            "[footprint] 检测到新足迹数据 %s：%d 分钟后自动回填健康/通讯/账单"
+            "（期间再来新数据会重新计时）",
+            ",".join(sorted(set(valid))), delay,
+        )
+        return True
+
+    async def _auto_backfill_cb(self, now=None) -> None:
+        self._unsub_backfill = None
+        if self._stopping():
+            return
+        days = sorted(self._backfill_days)
+        self._backfill_days.clear()
+        if not days or not self._backfill_enabled:
+            return
+        try:
+            from .footprint_geo_fill import auto_backfill_days
+            res = await self._hass.async_add_executor_job(
+                auto_backfill_days, self._db_path, days
+            )
+        except Exception as exc:  # noqa: BLE001
+            if "Executor shutdown" in str(exc):
+                return
+            _log("error", "[footprint] 延迟自动回填异常: %s", exc)
+            return
+        if res.get("skipped"):
+            _log("info", "[footprint] 延迟自动回填跳过：%s", res.get("reason") or "未知原因")
+            return
+        _log(
+            "info",
+            "[footprint] 延迟自动回填完成 days=%d（%s ~ %s）：通讯匹配 %s，账单匹配 %s，健康匹配 %s",
+            len(days), days[0], days[-1],
+            res.get("comm_matched", 0), res.get("bill_matched", 0),
+            res.get("health_matched", 0),
+        )
+
+    def set_auto_flags(self, flags: dict) -> None:
+        """更新逐项自动计算设置；重新开启项时唤醒对应自动任务。"""
+        for name in FOOTPRINT_AUTO_FLAG_KEYS:
+            if name in (flags or {}):
+                self._auto_flags[name] = bool(flags.get(name))
+        if self._auto_flags.get("region", True):
+            self._hass.async_create_task(self.async_repair_pending_regions())
+        if any(self._auto_flags.values()):
+            self._hass.async_create_task(self._kick_dirty())
+
+    def set_auto_maintain(self, enabled: bool) -> None:
+        """兼容旧接口：统一设置所有自动计算项。"""
+        self.set_auto_flags({name: bool(enabled) for name in FOOTPRINT_AUTO_FLAG_KEYS})
+
+    async def _kick_dirty(self) -> None:
+        if self._stopping():
+            return
+        try:
+            await self._tick_dirty()
+        except Exception as exc:  # noqa: BLE001
+            _log("debug", "[footprint] 立即重算触发失败: %s", exc)
+
     async def async_setup(self) -> None:
         await self._hass.async_add_executor_job(_ensure_db, self._db_path)
+        try:
+            self._auto_flags = await self._hass.async_add_executor_job(
+                get_auto_maintain_flags, self._db_path
+            )
+        except Exception:  # noqa: BLE001
+            self._auto_flags = {name: True for name in FOOTPRINT_AUTO_FLAG_KEYS}
+        try:
+            bf = await self._hass.async_add_executor_job(
+                get_auto_backfill_setting, self._db_path
+            )
+            self._backfill_enabled = bool(bf.get("enabled", True))
+            self._backfill_delay_min = int(
+                bf.get("delay_min") or FOOTPRINT_AUTO_BACKFILL_DEFAULT_DELAY_MIN
+            )
+        except Exception:  # noqa: BLE001
+            self._backfill_enabled = True
+            self._backfill_delay_min = FOOTPRINT_AUTO_BACKFILL_DEFAULT_DELAY_MIN
         self._unsub_scan = async_track_time_interval(
             self._hass, self._tick_scan, timedelta(seconds=FOOTPRINT_SCAN_SECONDS)
         )
@@ -2766,26 +3210,61 @@ class FootprintManager:
         )
         if self._hass.data.get(DOMAIN, {}).get(FOOTPRINT_AUTO_SCAN_SWITCH_KEY, True):
             self._hass.async_create_task(self.async_scan_all())
+        # 自愈：上次因解析器未就绪/路径异常而留下 region_checked=0 的日期，
+        # 加入脏日队列复用脏日重算补齐省市县（每 30s 一批，不阻塞启动）
+        if self._auto_flags.get("region", True):
+            self._hass.async_create_task(self.async_repair_pending_regions())
+
+    async def async_repair_pending_regions(self) -> None:
+        if self._stopping():
+            return
+        if not self._auto_flags.get("region", True):
+            return
+        try:
+            pairs = await self._hass.async_add_executor_job(
+                _pending_region_days, self._db_path
+            )
+            if pairs:
+                self.mark_dirty(pairs)
+                _log(
+                    "info",
+                    "[footprint] 发现 %d 个待补行政区的日期，已加入自动重算队列",
+                    len(pairs),
+                )
+                await self._kick_dirty()
+        except Exception as exc:  # noqa: BLE001
+            if "Executor shutdown" in str(exc):
+                return
+            _log("debug", "[footprint] 待补行政区巡检跳过: %s", exc)
 
     def async_unload(self) -> None:
+        self._unloaded = True
+        self._cancel_backfill_timer()
         for unsub in (self._unsub_scan, self._unsub_dirty, self._unsub_watch):
             try:
                 if unsub:
                     unsub()
             except Exception:  # noqa: BLE001
                 pass
+        self._unsub_scan = self._unsub_dirty = self._unsub_watch = None
 
     async def _tick_scan(self, now=None) -> None:
+        if self._stopping():
+            return
         # 60 秒兜底扫描同样受自动扫描开关控制（关闭后只保留手动「立即扫描」）
         if not self._hass.data.get(DOMAIN, {}).get(FOOTPRINT_AUTO_SCAN_SWITCH_KEY, True):
             return
         try:
             await self.async_scan_all()
         except Exception as exc:  # noqa: BLE001
+            if "Executor shutdown" in str(exc):
+                return
             _log("error", "[footprint] 定时扫描异常: %s", exc)
 
     async def _tick_watch(self, now=None) -> None:
         """10 秒检测：监控目录出现新文件 / 文件变化 → 自动扫描（开关关闭时跳过）。"""
+        if self._stopping():
+            return
         if not self._hass.data.get(DOMAIN, {}).get(FOOTPRINT_AUTO_SCAN_SWITCH_KEY, True):
             return
         if self._lock.locked():  # 上一轮扫描还没结束
@@ -2797,6 +3276,8 @@ class FootprintManager:
                 _has_pending_files, self._db_path, self._config_dir, _tz(self._hass)
             )
         except Exception as exc:  # noqa: BLE001
+            if "Executor shutdown" in str(exc):
+                return
             _log("warning", "[footprint] 自动扫描检测失败: %s", exc)
             return
         if not pending:
@@ -2806,35 +3287,55 @@ class FootprintManager:
         try:
             await self.async_scan_all()
         except Exception as exc:  # noqa: BLE001
+            if "Executor shutdown" in str(exc):
+                return
             _log("error", "[footprint] 自动扫描异常: %s", exc)
 
     async def _tick_dirty(self, now=None) -> None:
+        if self._stopping():
+            return
         # 行政区解析器空闲释放（不计算时不占内存）
         try:
             await self._hass.async_add_executor_job(release_all)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            if "Executor shutdown" in str(exc):
+                return
+        if not any(self._auto_flags.values()):
+            return
         if not self._dirty:
             return
         pairs = sorted(self._dirty)[:FOOTPRINT_DIRTY_MAX_DAYS]
         self._dirty.difference_update(pairs)
         try:
             done = await self._hass.async_add_executor_job(
-                _recalc_sync, self._db_path, pairs, _tz(self._hass), False, self._config_dir
+                _recalc_sync, self._db_path, pairs, _tz(self._hass), False,
+                self._config_dir, dict(self._auto_flags),
             )
             if done:
+                _log_recalc_summary("自动重算", done)
                 async_dispatcher_send(self._hass, SIGNAL_FP_DATA_UPDATED, {
                     "users": sorted({item["user"] for item in done}),
                     "dates": sorted({item["date"] for item in done}),
                 })
         except Exception as exc:  # noqa: BLE001
+            if "Executor shutdown" in str(exc):
+                return
             _log("error", "[footprint] 脏日重算异常: %s", exc)
 
     async def async_scan_all(self, only_id: str | None = None) -> dict:
+        if self._stopping():
+            return {"files": 0, "imported": 0, "duplicates": 0, "skipped": 0}
         async with self._lock:
             result = await self._hass.async_add_executor_job(
-                _scan_sync, self._db_path, self._config_dir, _tz(self._hass), only_id
+                _scan_sync, self._db_path, self._config_dir, _tz(self._hass),
+                only_id, dict(self._auto_flags),
             )
+        if result.get("recalc_skipped") and result.get("affected_pairs"):
+            # 自动计算全部关闭：数据先入库并进入脏日队列，待设置开启后补算
+            self.mark_dirty([(u, d) for u, d in result["affected_pairs"]])
+        # 新导入的足迹点：安排延迟自动回填（健康/通讯/账单可能先到、足迹后到）
+        if result.get("imported") and result.get("imported_dates"):
+            self.schedule_auto_backfill(result["imported_dates"])
         if result.get("dates"):
             async_dispatcher_send(self._hass, SIGNAL_FP_DATA_UPDATED, {
                 "users": [], "dates": result["dates"],
@@ -2859,6 +3360,7 @@ class FootprintManager:
             self._config_dir,
         )
         if done:
+            _log_recalc_summary("手动重算", done)
             async_dispatcher_send(self._hass, SIGNAL_FP_DATA_UPDATED, {
                 "users": sorted({item["user"] for item in done}),
                 "dates": sorted({item["date"] for item in done}),
@@ -3093,12 +3595,18 @@ class FootprintPointsView(_BaseDBView):
                 403,
             )
 
-        result = await hass.async_add_executor_job(
-            _insert_api_points, self._db_path, prepared, tz
-        )
+        config_dir = getattr(getattr(hass, "config", None), "config_dir", "") or ""
         manager = hass.data.get(DOMAIN, {}).get("footprint_manager")
+        auto_flags = dict(getattr(manager, "_auto_flags", {}) or {}) if manager is not None else {}
+        if auto_flags and not auto_flags.get("region", True):
+            config_dir = ""   # 自动计算-行政区关闭：不即时解析，留给手动重算/后续开启
+        result = await hass.async_add_executor_job(
+            _insert_api_points, self._db_path, prepared, tz, config_dir
+        )
         if manager and result["affected"]:
             manager.mark_dirty([(item["user"], item["date"]) for item in result["affected"]])
+        if manager and result.get("inserted") and result.get("dates"):
+            manager.schedule_auto_backfill(result["dates"])
         _log("info", "[footprint] POST 点 inserted=%d duplicates=%d",
              result["inserted"], result["duplicates"])
         return self.json({"success": True, **result})
@@ -3214,9 +3722,16 @@ class FootprintRecalcView(_BaseDBView):
         if manager is None:
             return _err("足迹模块未就绪", 503)
         done = await manager.async_recalc(user, start, end, force)
-        return self.json({"success": True, "recalc": len(done), "dates": len({
-            item["date"] for item in done
-        })})
+        st = _recalc_stats(done)
+        return self.json({
+            "success": True, "recalc": len(done), "dates": len({
+                item["date"] for item in done
+            }),
+            "regions_checked": st["regions_checked"],
+            "regions_filled": st["regions_filled"],
+            "speed_filled": st["speed_filled"],
+            "transport_filled": st["transport_filled"],
+        })
 
 
 class FootprintTransportView(_BaseDBView):
@@ -3467,6 +3982,16 @@ class FootprintSubwayFillView(_BaseDBView):
         )
         if not result.get("success"):
             return _err(result.get("error") or "补全失败", 400)
+        if not dry_run:
+            changed_days = [
+                str(item.get("date") or "").strip()
+                for item in (result.get("days") or [])
+                if isinstance(item, dict) and int(item.get("filled") or 0) > 0
+            ]
+            changed_days = [d for d in changed_days if d]
+            manager = hass.data.get(DOMAIN, {}).get("footprint_manager")
+            if manager is not None and changed_days:
+                manager.schedule_auto_backfill(changed_days)
         return self.json(result)
 
 
@@ -3528,8 +4053,9 @@ class FootprintSubwayIgnoreView(_BaseDBView):
         if not user or not dates:
             return _err("缺少 user 或 dates", 400)
         from . import footprint_subway as _fs
+        config_dir = getattr(getattr(hass, "config", None), "config_dir", "") or ""
         removed = await self._exec_in_executor(
-            hass, _fs.clear_filled, self._db_path, user, dates
+            hass, _fs.clear_filled, self._db_path, user, dates, config_dir
         )
         return self.json({"success": True, "removed": removed})
 
@@ -4643,7 +5169,161 @@ class FootprintRegionsStatusView(_BaseDBView):
         stats = await hass.async_add_executor_job(
             resolver_stats, hass.config.config_dir
         )
-        return self.json({"success": True, **stats})
+        pend: dict = {}
+        try:
+            pend = await hass.async_add_executor_job(_region_pending_stats, self._db_path)
+        except Exception:  # noqa: BLE001
+            pend = {}
+        return self.json({"success": True, **stats, **pend})
+
+
+class FootprintRegionsFillView(_BaseDBView):
+    """行政区维护：补全待查（region_checked=0）日期，可强制重查省市县为空的点。"""
+
+    url = "/api/ha_data_store/footprint/regions/fill"
+
+    perm_group = "db_edit"
+    name = "api:ha_data_store:footprint_regions_fill"
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_manage_or_api(request)):
+            return resp
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        user = str(body.get("user") or request.query.get("user") or "").strip() or None
+        start = str(body.get("start") or request.query.get("start") or "").strip()
+        end = str(body.get("end") or request.query.get("end") or "").strip()
+        recheck = str(body.get("recheck_empty") or request.query.get("recheck_empty")
+                      or "").strip().lower() in ("1", "true", "yes", "on")
+        result = await hass.async_add_executor_job(
+            _fill_pending_regions, self._db_path, user, start, end, recheck,
+            hass.config.config_dir, _tz(hass),
+        )
+        if not result.get("success"):
+            return _err(result.get("error") or "行政区补全失败", 400)
+        if result.get("dates"):
+            async_dispatcher_send(hass, SIGNAL_FP_DATA_UPDATED, {
+                "users": result.get("users") or [],
+                "dates": result.get("dates") or [],
+            })
+        return self.json(result)
+
+
+class FootprintMaintainSettingView(_BaseDBView):
+    """自动维护设置：新数据/启动自愈是否自动计算行政区、速度、交通、日汇总等。"""
+
+    url = "/api/ha_data_store/footprint/maintain_setting"
+
+    perm_group = "db_edit"
+    name = "api:ha_data_store:footprint_maintain_setting"
+
+    async def get(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_manage_or_api(request)):
+            return resp
+        flags = await hass.async_add_executor_job(get_auto_maintain_flags, self._db_path)
+        auto_backfill = await hass.async_add_executor_job(
+            get_auto_backfill_setting, self._db_path
+        )
+        return self.json({
+            "success": True,
+            "flags": flags,
+            "auto_maintain": any(flags.values()),
+            "auto_backfill": auto_backfill,
+        })
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_manage_or_api(request)):
+            return resp
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return _err("请求体需为 JSON", 400)
+        if not isinstance(body, dict):
+            return _err("请求体必须为 JSON 对象", 400)
+        patch: dict = {}
+        raw_flags = body.get("flags")
+        if isinstance(raw_flags, dict):
+            for name in FOOTPRINT_AUTO_FLAG_KEYS:
+                if name in raw_flags:
+                    patch[name] = _auto_bool(raw_flags.get(name), True)
+        else:
+            for name in FOOTPRINT_AUTO_FLAG_KEYS:
+                if name in body:
+                    patch[name] = _auto_bool(body.get(name), True)
+
+        # 延迟自动回填设置：body.auto_backfill={enabled, delay_min}（或扁平字段）
+        ab_patch: dict = {}
+        raw_ab = body.get("auto_backfill")
+        if isinstance(raw_ab, dict):
+            if "enabled" in raw_ab:
+                ab_patch["enabled"] = _auto_bool(raw_ab.get("enabled"), True)
+            if "delay_min" in raw_ab and raw_ab.get("delay_min") not in (None, ""):
+                try:
+                    ab_patch["delay_min"] = int(float(raw_ab.get("delay_min")))
+                except (TypeError, ValueError):
+                    return _err("自动回填延迟需为数字（分钟）", 400)
+        else:
+            if "auto_backfill_enabled" in body:
+                ab_patch["enabled"] = _auto_bool(body.get("auto_backfill_enabled"), True)
+            if "auto_backfill_delay_min" in body and body.get("auto_backfill_delay_min") not in (None, ""):
+                try:
+                    ab_patch["delay_min"] = int(float(body.get("auto_backfill_delay_min")))
+                except (TypeError, ValueError):
+                    return _err("自动回填延迟需为数字（分钟）", 400)
+
+        if not patch and not ab_patch and "auto_maintain" in body:
+            # 兼容旧客户端：统一开关映射到所有项
+            val = _auto_bool(body.get("auto_maintain"), True)
+            patch = {name: val for name in FOOTPRINT_AUTO_FLAG_KEYS}
+        if not patch and not ab_patch:
+            return _err("缺少自动计算设置项", 400)
+
+        manager = hass.data.get(DOMAIN, {}).get("footprint_manager")
+        saved = await hass.async_add_executor_job(get_auto_maintain_flags, self._db_path)
+        msg_parts: list[str] = []
+        if patch:
+            saved = await hass.async_add_executor_job(
+                set_auto_maintain_flags, self._db_path, patch
+            )
+            if manager is not None:
+                manager.set_auto_flags(saved)
+            names = {"region": "行政区", "speed": "速度", "transport": "交通",
+                     "daily": "日汇总", "city_daily": "城市日表"}
+            summary = "，".join(
+                f"{names.get(k, k)}={'开' if saved.get(k) else '关'}"
+                for k in FOOTPRINT_AUTO_FLAG_KEYS
+            )
+            _log("info", "[footprint] 自动计算设置已保存：%s", summary)
+            msg_parts.append("自动计算设置已保存：" + summary)
+        saved_ab = await hass.async_add_executor_job(
+            get_auto_backfill_setting, self._db_path
+        )
+        if ab_patch:
+            saved_ab = await hass.async_add_executor_job(
+                set_auto_backfill_setting, self._db_path, ab_patch
+            )
+            if manager is not None:
+                manager.set_auto_backfill_setting(saved_ab)
+            ab_text = (
+                f"延迟自动回填：{'开' if saved_ab.get('enabled') else '关'}"
+                f"（新足迹数据后 {saved_ab.get('delay_min')} 分钟触发）"
+            )
+            _log("info", "[footprint] %s", ab_text)
+            msg_parts.append(ab_text)
+        return self.json({
+            "success": True,
+            "flags": saved,
+            "auto_maintain": any(saved.values()),
+            "auto_backfill": saved_ab,
+            "message": "；".join(msg_parts),
+        })
 
 
 class FootprintRegionsRebuildView(_BaseDBView):
@@ -4924,10 +5604,11 @@ async def _import_single_file(
                     resolver = get_resolver(config_dir)
                 except Exception:  # noqa: BLE001
                     resolver = None
-                _recalc_days(
+                done = _recalc_days(
                     conn, [(cfg["user"], d) for d in res["dates"]], _tz(hass),
                     resolver=resolver, commit_every=30,
                 )
+                _log_recalc_summary("单文件导入重算", done)
             conn.commit()
             return {**res, "user": cfg["user"], "config_id": cfg["id"]}
         finally:
@@ -4939,6 +5620,8 @@ async def _import_single_file(
     manager = hass.data.get(DOMAIN, {}).get("footprint_manager")
     if manager and result.get("dates"):
         manager.mark_dirty([(result["user"], d) for d in result["dates"]])
+    if manager and result.get("imported") and result.get("dates"):
+        manager.schedule_auto_backfill(result["dates"])
     return web.json_response({"success": True, **result},
                              dumps=lambda obj: json.dumps(obj, ensure_ascii=False))
 
@@ -5034,6 +5717,8 @@ def register_api_views(hass: HomeAssistant, db_path: str) -> None:
         FootprintRegionStatsView,
         FootprintRegionsStatusView,
         FootprintRegionsRebuildView,
+        FootprintRegionsFillView,
+        FootprintMaintainSettingView,
         FootprintPeriodsView,
         FootprintMonthDaysView,
         FootprintDayView,

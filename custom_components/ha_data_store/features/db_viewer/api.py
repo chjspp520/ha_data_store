@@ -8,7 +8,7 @@ import os
 import re
 import secrets
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,7 @@ from ...core.api_base import (
     _check_remote_allowed,
     _get_client_ip,
     _is_internal_table,
+    _is_safe_column_name,
     _safe_error,
     _safe_identifier,
     admin_password_is_default,
@@ -55,6 +56,12 @@ from ..query.query_builder import _sql_literal
 _LOGGER = logging.getLogger(__name__)
 
 _SPLIT_DIR = Path(__file__).resolve().parent.parent.parent / "db_viewer"
+
+# 管理页页面会话 Key（name='__db_viewer__'）保留策略：
+# 每次加载管理页签发一枚新 Key，但不再删除其他仍打开的页面 Key（多标签/多端互踢修复），
+# 仅按 TTL + 数量上限清理旧 Key。
+_PAGE_KEY_KEEP = 8
+_PAGE_KEY_TTL_HOURS = 24
 
 def _compute_asset_version(split_dir: Path) -> str:
     """统计 db_viewer/ 下全部 .js/.css 的 mtime 与数量作为静态资源版本号（executor 中调用）。"""
@@ -525,8 +532,8 @@ class CreateTableView(_BaseDBView):
             pk = bool(col.get("pk", False))
             if not name:
                 return self.json({"success": False, "error": "存在未命名的字段"}, status_code=400)
-            if not self._valid_identifier(name):
-                return self.json({"success": False, "error": f"字段名 '{name}' 非法，只能包含字母/数字/下划线"}, status_code=400)
+            if not _is_safe_column_name(name):
+                return self.json({"success": False, "error": f"字段名 '{name}' 非法，支持中文/字母/数字/下划线且不能以数字开头"}, status_code=400)
             if name in seen_names:
                 return self.json({"success": False, "error": f"字段名 '{name}' 重复"}, status_code=400)
             seen_names.add(name)
@@ -980,6 +987,443 @@ class DBViewerUpdateView(_BaseDBView):
             return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
 
 
+_CALC_PROTECTED_EXACT = {
+    "custom_routes", "push_targets", "entity_groups", "entity_group_members",
+}
+
+
+def _calc_is_protected_table(table: str) -> bool:
+    """批量计算禁止修改的核心/内部表（与前端 calcIsProtected 口径一致）。"""
+    if not table or _is_internal_table(table):
+        return True
+    low = table.lower()
+    if low.startswith(("api_", "sqlite_", "_sqlite_")):
+        return True
+    if low.endswith(("_configs", "_type_defs")):
+        return True
+    return low in _CALC_PROTECTED_EXACT
+
+
+def _sqlite_regexp(pattern: Any, value: Any) -> int:
+    """SQLite 自定义 REGEXP 函数（X REGEXP Y → regexp(Y, X)）。
+
+    用户正则经 calc_engine.compile_safe_regex 校验（长度 / 嵌套量词 / 合法性）后才执行，
+    不合规或非法正则在 SQL 层按"不匹配"处理（防 ReDoS 阻塞线程池）。
+    """
+    if value is None:
+        return 0
+    from . import calc_engine as _ce
+    compiled = _ce.compile_safe_regex(pattern)
+    if compiled is None:
+        return 0
+    return 1 if compiled.search(str(value)) else 0
+
+
+class DBViewerBatchUpdateView(_BaseDBView):
+    """🧮 批量计算服务端执行：按条件一次性 UPDATE（支持多字段/表达式/跨表取值/旧值备份）。"""
+
+    url = "/api/ha_data_store/db_viewer/batch_update"
+    perm_group = "db_edit"
+    name = "api:ha_data_store:db_viewer_batch_update"
+    _BACKUP_MAX_ROWS = 200000
+
+    async def post(self, request: web.Request) -> web.Response:
+        db_path = self._db_path
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_master_switch(hass)):
+            return resp
+        if (resp := self._check_db_viewer_enabled(hass)):
+            return resp
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
+        try:
+            body = await request.json()
+        except Exception:
+            return self.json({"success": False, "error": "请求体不是合法的 JSON"}, status_code=400)
+
+        table = str(body.get("table") or "").strip()
+        if not table:
+            return self.json({"success": False, "error": "缺少 table 参数"}, status_code=400)
+        if _calc_is_protected_table(table):
+            return self.json({"success": False, "error": "该表受保护，不允许批量计算"}, status_code=400)
+
+        raw_assign = body.get("assignments")
+        if not isinstance(raw_assign, list) or not raw_assign:
+            if body.get("target"):
+                raw_assign = [{
+                    "target": body.get("target"),
+                    "value_mode": body.get("value_mode"),
+                    "value": body.get("value"),
+                    "value_field": body.get("value_field"),
+                    "expr": body.get("expr"),
+                }]
+        assignments = [a for a in (raw_assign or []) if isinstance(a, dict)]
+        if not assignments:
+            return self.json({"success": False, "error": "缺少 assignments 参数"}, status_code=400)
+
+        policy = str(body.get("policy") or "overwrite").strip()
+        if policy not in ("overwrite", "only_empty"):
+            return self.json({"success": False, "error": "不支持的写入方式"}, status_code=400)
+        scope = str(body.get("scope") or "all").strip()
+        if scope not in ("selected", "filtered", "all"):
+            return self.json({"success": False, "error": "不支持的处理范围"}, status_code=400)
+        join = str(body.get("join") or "all").strip()
+        conditions = body.get("conditions") if isinstance(body.get("conditions"), list) else []
+        backup_on = bool(body.get("backup", True))
+        created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        def _exec() -> dict:
+            from ...core.utils.db_util import open_db
+            from . import calc_engine as ce
+            conn = open_db(db_path, timeout=30)
+            try:
+                conn.create_function("REGEXP", 2, _sqlite_regexp)
+                tables = [r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")]
+                if table not in tables:
+                    raise ValueError(f"表 '{table}' 不存在")
+                cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')]
+                colset = set(cols)
+
+                # ---- WHERE：处理范围 ----
+                where: list[str] = []
+                where_params: list[Any] = []
+                if scope == "selected":
+                    raw_ids = body.get("row_ids") or []
+                    if not isinstance(raw_ids, list):
+                        raw_ids = []
+                    ids: list[int] = []
+                    for x in raw_ids[:10000]:
+                        try:
+                            i = int(x)
+                            if i > 0:
+                                ids.append(i)
+                        except (TypeError, ValueError):
+                            continue
+                    if not ids:
+                        raise ValueError("已勾选的行范围下没有勾选任何行")
+                    where.append("rowid IN (" + ",".join(["?"] * len(ids)) + ")")
+                    where_params.extend(ids)
+                elif scope == "filtered":
+                    filters = body.get("filters") if isinstance(body.get("filters"), list) else []
+                    fparts: list[str] = []
+                    for f in filters:
+                        if not isinstance(f, dict):
+                            continue
+                        fc = str(f.get("col") or "").strip()
+                        op = str(f.get("op") or "eq").strip()
+                        val = "" if f.get("val") is None else str(f.get("val"))
+                        if fc not in colset:
+                            continue
+                        qn = f'"{fc}"'
+                        if op == "eq":
+                            fparts.append(f"{qn} = ?"); where_params.append(val)
+                        elif op == "neq":
+                            fparts.append(f"{qn} <> ?"); where_params.append(val)
+                        elif op == "contains":
+                            fparts.append(f"{qn} LIKE ?"); where_params.append(f"%{val}%")
+                        elif op == "gt":
+                            fparts.append(f"{qn} > ?"); where_params.append(val)
+                        elif op == "lt":
+                            fparts.append(f"{qn} < ?"); where_params.append(val)
+                        elif op == "gte":
+                            fparts.append(f"{qn} >= ?"); where_params.append(val)
+                        elif op == "lte":
+                            fparts.append(f"{qn} <= ?"); where_params.append(val)
+                        elif op == "null":
+                            fparts.append(f"{qn} IS NULL")
+                        elif op == "notnull":
+                            fparts.append(f"{qn} IS NOT NULL")
+                    if fparts:
+                        where.append("(" + " AND ".join(fparts) + ")")
+
+                # ---- WHERE：当（可多条，且/或）----
+                if conditions:
+                    csql, cparams = ce.build_condition_sql(conditions, colset, join)
+                    if csql:
+                        where.append(csql)
+                        where_params.extend(cparams)
+
+                # ---- SET 赋值（可多个字段）----
+                set_parts: list[str] = []
+                set_params: list[Any] = []
+                targets_used: list[str] = []
+                for a in assignments:
+                    tgt = str(a.get("target") or "").strip()
+                    if not tgt or tgt not in colset:
+                        raise ValueError(f"目标字段 '{tgt}' 不存在于表 '{table}' 中")
+                    mode = str(a.get("value_mode") or "fixed").strip()
+                    t_ident = f'"{tgt}"'
+                    rhs_params: list[Any] = []
+                    if mode == "null":
+                        rhs_sql = "?"
+                        rhs_params.append("[]" if tgt == "state_attr" else None)
+                    elif mode == "empty":
+                        rhs_sql = "?"
+                        rhs_params.append("")
+                    elif mode == "field":
+                        src = str(a.get("value_field") or "").strip()
+                        if not src or src not in colset:
+                            raise ValueError(f"来源字段 '{src}' 不存在于表 '{table}' 中")
+                        rhs_sql = f'"{src}"'
+                    elif mode == "expr":
+                        expr_text = str(a.get("expr") or "").strip()
+                        if not expr_text:
+                            raise ValueError(f"字段 {tgt} 未填写表达式")
+                        expr_sql, expr_params = ce.expr_to_sql(expr_text, colset)
+                        rhs_sql = f"({expr_sql})"
+                        rhs_params.extend(expr_params)
+                    elif mode == "lookup":
+                        lt = str(a.get("lookup_table") or "").strip()
+                        lk = str(a.get("lookup_key_col") or "").strip()
+                        lv = str(a.get("lookup_value_col") or "").strip()
+                        tk = str(a.get("lookup_target_key_col") or "").strip()
+                        if not lt or not lk or not lv or not tk:
+                            raise ValueError(f"字段 {tgt} 的跨表取值配置不完整")
+                        if _calc_is_protected_table(lt) or lt not in tables:
+                            raise ValueError(f"跨表来源 '{lt}' 不可用（仅支持普通数据表）")
+                        lcols = {r[1] for r in conn.execute(f'PRAGMA table_info("{lt}")')}
+                        if lk not in lcols or lv not in lcols:
+                            raise ValueError(f"跨表来源 '{lt}' 缺少列 '{lk}' / '{lv}'")
+                        if tk not in colset:
+                            raise ValueError(f"跨表匹配字段 '{tk}' 不存在于表 '{table}' 中")
+                        rhs_sql = (
+                            f'(SELECT lv."{lv}" FROM "{lt}" AS lv '
+                            f'WHERE lv."{lk}" = "{table}"."{tk}" ORDER BY lv.rowid LIMIT 1)'
+                        )
+                    else:
+                        rhs_sql = "?"
+                        rhs_params.append(_num_or_str_param(a.get("value")))
+                    if policy == "only_empty":
+                        set_parts.append(
+                            f"{t_ident} = CASE WHEN ({t_ident} IS NULL OR TRIM(COALESCE(CAST({t_ident} AS TEXT), '')) = '')"
+                            f" THEN {rhs_sql} ELSE {t_ident} END"
+                        )
+                    else:
+                        set_parts.append(f"{t_ident} = {rhs_sql}")
+                    set_params.extend(rhs_params)
+                    if tgt not in targets_used:
+                        targets_used.append(tgt)
+                if not set_parts:
+                    raise ValueError("没有要修改的字段")
+
+                where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+
+                # ---- 执行前备份旧值（仅备份会真正变化的行范围）----
+                backup_id = None
+                backup_rows = 0
+                if backup_on:
+                    bwhere_sql = where_sql
+                    bwhere_params = list(where_params)
+                    if policy == "only_empty":
+                        empties = [
+                            f'("{t}" IS NULL OR TRIM(COALESCE(CAST("{t}" AS TEXT), '')) = '')'
+                            for t in targets_used
+                        ]
+                        bwhere_sql = (bwhere_sql + " AND (" + " OR ".join(empties) + ")") if bwhere_sql else (" WHERE (" + " OR ".join(empties) + ")")
+                    cnt = conn.execute(
+                        f'SELECT COUNT(*) FROM "{table}"{bwhere_sql}', tuple(bwhere_params)
+                    ).fetchone()[0]
+                    if int(cnt or 0) > self._BACKUP_MAX_ROWS:
+                        raise ValueError(
+                            f"影响行数 {cnt} 超过备份上限 {self._BACKUP_MAX_ROWS}，"
+                            "请取消勾选「执行前备份旧值」后再执行"
+                        )
+                    backup_id, backup_rows = ce.create_backup(
+                        conn, table, targets_used, bwhere_sql, bwhere_params, created_at
+                    )
+
+                sql = f'UPDATE "{table}" SET {", ".join(set_parts)}{where_sql}'
+                cur = conn.execute(sql, tuple(set_params + where_params))
+                affected = int(cur.rowcount if cur.rowcount is not None else 0)
+                if backup_id is not None:
+                    conn.execute(
+                        f"UPDATE {ce.CALC_BACKUP_TABLE} SET affected = ? WHERE id = ?",
+                        (affected, backup_id),
+                    )
+                conn.commit()
+                local_log = _log_local()
+                if local_log:
+                    full_sql = ce.compact_sql(ce.render_sql(sql, list(set_params + where_params)))
+                    local_log.warning(
+                        "[db_edit] 批量计算·执行 table=%s target=%s policy=%s scope=%s affected=%d backup_id=%s | SQL: %s;",
+                        table, ",".join(targets_used), policy, scope, affected, backup_id, full_sql,
+                    )
+                return {"affected": affected, "backup_id": backup_id, "backup_rows": backup_rows}
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+        try:
+            res = await self._exec_in_executor(hass, _exec)
+            return self.json({
+                "success": True, "affected": res["affected"],
+                "backup_id": res.get("backup_id"), "backup_rows": res.get("backup_rows", 0),
+                "message": f"已批量更新 {res['affected']} 行",
+            })
+        except ValueError as exc:
+            return self.json({"success": False, "error": _safe_error(exc)}, status_code=400)
+        except Exception as exc:
+            _LOGGER.exception("批量计算更新失败")
+            return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
+
+
+def _num_or_str_param(val: Any) -> Any:
+    s = str(val if val is not None else "").strip()
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", s):
+        try:
+            return float(s) if "." in s else int(s)
+        except ValueError:
+            return str(val if val is not None else "")
+    return str(val if val is not None else "")
+
+
+class DBViewerCalcBackupView(_BaseDBView):
+    """🧮 批量计算旧值备份：列表 / 恢复（撤销）/ 删除 / 清空。"""
+
+    url = "/api/ha_data_store/db_viewer/calc_backups"
+    perm_group = "db_edit"
+    name = "api:ha_data_store:db_viewer_calc_backups"
+
+    def _guard(self, request: web.Request) -> web.Response | None:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_master_switch(hass)):
+            return resp
+        if (resp := self._check_db_viewer_enabled(hass)):
+            return resp
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
+        return None
+
+    async def get(self, request: web.Request) -> web.Response:
+        if (resp := self._guard(request)):
+            return resp
+        hass: HomeAssistant = request.app["hass"]
+        db_path = self._db_path
+
+        def _list() -> list[dict]:
+            from ...core.utils.db_util import open_db
+            from . import calc_engine as ce
+            conn = open_db(db_path, timeout=30)
+            try:
+                return ce.list_backups(conn)
+            finally:
+                conn.close()
+
+        try:
+            backups = await self._exec_in_executor(hass, _list)
+            return self.json({"success": True, "backups": backups})
+        except Exception as exc:
+            _LOGGER.exception("读取批量计算备份失败")
+            return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
+
+    async def post(self, request: web.Request) -> web.Response:
+        if (resp := self._guard(request)):
+            return resp
+        hass: HomeAssistant = request.app["hass"]
+        db_path = self._db_path
+        try:
+            body = await request.json()
+        except Exception:
+            return self.json({"success": False, "error": "请求体不是合法的 JSON"}, status_code=400)
+        action = str(body.get("action") or "").strip()
+        if action not in ("restore", "delete", "clear"):
+            return self.json({"success": False, "error": "action 仅支持 restore / delete / clear"}, status_code=400)
+        try:
+            backup_id = int(body.get("id")) if body.get("id") not in (None, "") else None
+        except (TypeError, ValueError):
+            return self.json({"success": False, "error": "id 无效"}, status_code=400)
+        if action in ("restore", "delete") and not backup_id:
+            return self.json({"success": False, "error": "缺少备份 id"}, status_code=400)
+
+        def _do() -> dict:
+            from ...core.utils.db_util import open_db
+            from . import calc_engine as ce
+            conn = open_db(db_path, timeout=30)
+            try:
+                if action == "restore":
+                    restored = ce.restore_backup(conn, int(backup_id))
+                    conn.commit()
+                    local_log = _log_local()
+                    if local_log:
+                        local_log.warning(
+                            "[db_edit] 批量计算恢复备份 backup_id=%s restored=%d rows", backup_id, restored)
+                    return {"restored": restored}
+                if action == "delete":
+                    n = ce.delete_backup(conn, int(backup_id))
+                    conn.commit()
+                    local_log = _log_local()
+                    if local_log:
+                        local_log.warning("[db_edit] 批量计算删除备份 backup_id=%s deleted=%d", backup_id, n)
+                    return {"deleted": n}
+                n = ce.delete_backup(conn, None)
+                conn.commit()
+                local_log = _log_local()
+                if local_log:
+                    local_log.warning("[db_edit] 批量计算清空备份 deleted=%d", n)
+                return {"deleted": n}
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+        try:
+            res = await self._exec_in_executor(hass, _do)
+            msg = {
+                "restore": f"已恢复 {res.get('restored', 0)} 行旧值",
+                "delete": "备份已删除",
+                "clear": "已清空全部备份",
+            }[action]
+            return self.json({"success": True, "message": msg, **res})
+        except ValueError as exc:
+            return self.json({"success": False, "error": _safe_error(exc)}, status_code=400)
+        except Exception as exc:
+            _LOGGER.exception("批量计算备份操作失败")
+            return self.json({"success": False, "error": _safe_error(exc)}, status_code=500)
+
+
+class DBViewerCalcLogSqlView(_BaseDBView):
+    """🧮 批量计算「生成 SQL」时把 SQL 语句写入本地日志（只写日志，不执行）。"""
+
+    url = "/api/ha_data_store/db_viewer/calc_log_sql"
+    perm_group = "db_edit"
+    name = "api:ha_data_store:db_viewer_calc_log_sql"
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_master_switch(hass)):
+            return resp
+        if (resp := self._check_db_viewer_enabled(hass)):
+            return resp
+        if (resp := self._check_db_edit_enabled(hass)):
+            return resp
+        try:
+            body = await request.json()
+        except Exception:
+            return self.json({"success": False, "error": "请求体不是合法的 JSON"}, status_code=400)
+        sql = str(body.get("sql") or "").strip()
+        if not sql:
+            return self.json({"success": False, "error": "sql 不能为空"}, status_code=400)
+        from . import calc_engine as ce
+        sql_one = ce.compact_sql(sql)
+        if len(sql_one) > 20000:
+            sql_one = sql_one[:20000] + " ...(truncated)"
+        table = ce.compact_sql(str(body.get("table") or "").strip())[:120]
+        local_log = _log_local()
+        if local_log:
+            local_log.warning("[db_edit] 批量计算·生成SQL table=%s | %s", table or "-", sql_one)
+        return self.json({"success": True})
+
+
 class DBViewerSQLView(_BaseDBView):
     """数据库浏览器 SQL 执行 API（受独立开关控制，默认关）。"""
 
@@ -1022,6 +1466,10 @@ class DBViewerSQLView(_BaseDBView):
             conn = sqlite3.connect(db_path, timeout=30)
             try:
                 conn.row_factory = sqlite3.Row
+                try:
+                    conn.create_function("REGEXP", 2, _sqlite_regexp)
+                except Exception:
+                    pass
                 sql_upper = sql.strip().upper()
 
                 # 非 SELECT 直接执行
@@ -1060,20 +1508,34 @@ class DBViewerSQLView(_BaseDBView):
 
 
 def _rotate_page_key(db_path: str) -> str:
-    """作废旧的管理页会话 Key 并签发新 Key，返回明文（仅本次 HTML 注入；executor 中调用）。"""
+    """签发一枚新的管理页会话 Key（只存哈希），返回明文（仅本次 HTML 注入）。
+
+    保留其他仍打开页面的 Key（多标签/多端互踢修复），仅清理超过 TTL 或超出数量上限的旧 Key。
+    """
     try:
         ensure_security_storage(db_path)
         conn = sqlite3.connect(db_path, timeout=30)
         try:
-            conn.execute(
-                f"DELETE FROM {TABLE_API_KEYS} WHERE name = '__db_viewer__'"
-            )
+            now_dt = datetime.utcnow()
             first_key = secrets.token_hex(16)
             conn.execute(
                 f"INSERT INTO {TABLE_API_KEYS} (key, key_prefix, name, enabled, created_at) "
                 "VALUES (?, ?, '__db_viewer__', 1, ?)",
-                (hash_api_key(first_key), first_key[:8],
-                 datetime.utcnow().isoformat()),
+                (hash_api_key(first_key), first_key[:8], now_dt.isoformat()),
+            )
+            # 清理过期页面 Key（旧版未写 created_at 的空串行保留到数量上限淘汰）
+            cutoff = (now_dt - timedelta(hours=_PAGE_KEY_TTL_HOURS)).isoformat()
+            conn.execute(
+                f"DELETE FROM {TABLE_API_KEYS} WHERE name = '__db_viewer__' "
+                "AND created_at <> '' AND created_at < ?",
+                (cutoff,),
+            )
+            # 仅保留最近 _PAGE_KEY_KEEP 枚（防止无限增长）
+            conn.execute(
+                f"DELETE FROM {TABLE_API_KEYS} WHERE name = '__db_viewer__' AND id NOT IN ("
+                f" SELECT id FROM {TABLE_API_KEYS} WHERE name = '__db_viewer__' "
+                " ORDER BY id DESC LIMIT ?)",
+                (_PAGE_KEY_KEEP,),
             )
             conn.commit()
         finally:
@@ -1103,16 +1565,19 @@ class DBViewerView(_BaseDBView):
         if not hass.data.get(DOMAIN, {}).get("api_enabled", True):
             return web.Response(status=403, content_type="text/html; charset=utf-8",
                                 headers={"X-Content-Type-Options": "nosniff",
-                                         "X-Frame-Options": "SAMEORIGIN"})
+                                         "X-Frame-Options": "SAMEORIGIN",
+                                         "Content-Security-Policy": "frame-ancestors 'self'; base-uri 'self'; object-src 'none'"})
         if not hass.data.get(DOMAIN, {}).get("db_viewer_enabled", True):
             return web.Response(status=403, content_type="text/html; charset=utf-8",
                                 headers={"X-Content-Type-Options": "nosniff",
-                                         "X-Frame-Options": "SAMEORIGIN"})
+                                         "X-Frame-Options": "SAMEORIGIN",
+                                         "Content-Security-Policy": "frame-ancestors 'self'; base-uri 'self'; object-src 'none'"})
         # 同网段检查（可通过开关放行）
         if _check_remote_allowed(request) is not None:
             return web.Response(status=403, content_type="text/html; charset=utf-8",
                                 headers={"X-Content-Type-Options": "nosniff",
-                                         "X-Frame-Options": "SAMEORIGIN"})
+                                         "X-Frame-Options": "SAMEORIGIN",
+                                         "Content-Security-Policy": "frame-ancestors 'self'; base-uri 'self'; object-src 'none'"})
         # 登录检查（随机会话 ID + 服务端过期）
         token = request.cookies.get("hds_auth", "")
         if verify_admin_session(self._db_path, token):
@@ -1151,6 +1616,7 @@ class DBViewerView(_BaseDBView):
                          "Pragma": "no-cache", "Expires": "0",
                          "X-Content-Type-Options": "nosniff",
                          "X-Frame-Options": "SAMEORIGIN",
+                         "Content-Security-Policy": "frame-ancestors 'self'; base-uri 'self'; object-src 'none'",
                          "Referrer-Policy": "same-origin"},
             )
         # 未登录 → 若处于锁定/熔断，不渲染密码输入框，直接返回静态锁定提示
@@ -1186,6 +1652,7 @@ class DBViewerView(_BaseDBView):
                          "Pragma": "no-cache", "Expires": "0",
                          "X-Content-Type-Options": "nosniff",
                          "X-Frame-Options": "SAMEORIGIN",
+                         "Content-Security-Policy": "frame-ancestors 'self'; base-uri 'self'; object-src 'none'",
                          "Referrer-Policy": "same-origin"},
             )
         # 2FA 页面门禁：必须先通过密码校验并已生成对应 IP 的 login_2fa 验证码
@@ -1206,6 +1673,7 @@ class DBViewerView(_BaseDBView):
                      "Pragma": "no-cache", "Expires": "0",
                      "X-Content-Type-Options": "nosniff",
                      "X-Frame-Options": "SAMEORIGIN",
+                     "Content-Security-Policy": "frame-ancestors 'self'; base-uri 'self'; object-src 'none'",
                      "Referrer-Policy": "same-origin"},
         )
 
@@ -1491,8 +1959,8 @@ class DbAlterTableView(_BaseDBView):
             _assert_user_table(table)
         except ValueError:
             return self.json({"success": False, "error": f"核心表 '{table}' 不允许增删字段"}, status_code=400)
-        if not self._valid_identifier(column):
-            return self.json({"success": False, "error": "字段名非法"}, status_code=400)
+        if not _is_safe_column_name(column):
+            return self.json({"success": False, "error": "字段名非法（支持中文/字母/数字/下划线且不能以数字开头）"}, status_code=400)
 
         def _alter() -> str:
             conn = sqlite3.connect(db_path, timeout=30)

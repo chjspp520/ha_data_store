@@ -18,6 +18,7 @@ from homeassistant.core import HomeAssistant
 
 from ...core.api_base import _BaseDBView
 from ...core.utils.db_util import open_db as _open_db
+from ...core.utils.logger import get_logger as _log_local
 from . import store
 
 
@@ -68,6 +69,12 @@ class EventStoreConfigsView(_BaseDBView):
             res = await self._exec_in_executor(hass, _save)
         except ValueError as exc:
             return _err(str(exc))
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[event_store] POST 保存配置 entity_id=%s name=%s enabled=%s",
+                     str(body.get("entity_id") or "").strip(),
+                     str(body.get("name") or "").strip(),
+                     1 if body.get("enabled", 1) else 0)
         from .entities import async_reload
         await async_reload(hass, self._db_path)
         return self.json(res)
@@ -86,6 +93,9 @@ class EventStoreConfigsView(_BaseDBView):
             finally:
                 conn.close()
         await self._exec_in_executor(hass, _del)
+        _lg = _log_local()
+        if _lg:
+            _lg.info("[event_store] DELETE 删除配置 entity_id=%s", eid)
         from .entities import async_reload
         await async_reload(hass, self._db_path)
         return self.json({"success": True})
