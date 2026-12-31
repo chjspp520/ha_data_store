@@ -974,11 +974,20 @@ async function extLoadIntoApi() {
 //   comm 接口每个响应都会带 api_version，这里拿回来跟期望值比 ——
 //   不一致基本就是"接口更新了但 Home Assistant 没重启"，比人肉排查省事。
 //   comm.py 改了接口行为时，把它和 COMM_API_VERSION 一起改。
-const COMM_VIEWER_EXPECTED_VERSION = '1.3.0';
+const COMM_VIEWER_EXPECTED_VERSION = '1.4.0';
 
 // 与后端 comm.py 的过滤/统计参数保持一致
 const COMM_TYPE_HINTS = {
   records: '明细列表：返回符合条件的通讯记录，支持排序、分页与内容截断。',
+  daily_regions: '每日通讯与地点（与足迹 daily_regions 同形）：按日期返回每日通讯指标与地点分层。'
+    + 'start / end 为 YYYY-MM-DD 闭区间（可留空=全部）；level=province|city|district（默认 city）；'
+    + 'fill=1 补齐空缺日期。每项含 date + count/traffic_mb/sms_count/wechat_count/call_count/'
+    + 'call_duration_sec/cost + regions[]（按省市县分层）。',
+  city_drilldown: '通讯逐级下钻（与足迹 city_drilldown 同形）：全部→年→月→日→小时。'
+    + 'scope=all/year/month/day + value（year=YYYY；month=YYYY-MM；day=YYYY-MM-DD）；'
+    + 'level=province|city|district（默认 city）；fill=1 补齐空桶。'
+    + '每个桶含 period + count/traffic_mb/sms_count/wechat_count/call_count/'
+    + 'call_duration_sec/cost + regions[]（按省市县分层）。',
   chat: '聊天记录：以**对端**为中心的一整段对话（含正文）。必须填「对方号码 party_numbers」或「对方姓名 party_names」；'
     + '一次返回合计 / 分渠道 / 分消息类型 / 分天 —— 做「聊天窗口」只要这一个请求。'
     + '默认时间正序（对话从上往下读，可改 order=desc）；'
@@ -1245,6 +1254,24 @@ function _commFieldSpecs(type, preset) {
       P('my_numbers', '我方号码（逗号分隔多值）', ''),
       P('channels', '渠道 channels（逗号分隔）', ''),
       P('msg_types', '消息类型（逗号分隔）', ''),
+    ];
+  }
+  if (type === 'daily_regions') {
+    return [
+      D('start', '开始日期 start（YYYY-MM-DD，可留空=全部）'),
+      D('end', '结束日期 end（YYYY-MM-DD，可留空=全部）'),
+      S('level', '行政层级 level（省 / 市 / 区县）', ['province', 'city', 'district'], 'city'),
+      S('fill', '补齐空缺日期 fill（1=补齐）', ['0', '1'], '0'),
+    ];
+  }
+  if (type === 'city_drilldown') {
+    return [
+      S('scope', '下钻层级 scope（all→年 / year→月 / month→日 / day→时）',
+        ['all', 'year', 'month', 'day'], 'all'),
+      P('value', '时间值 value（year=YYYY；month=YYYY-MM；day=YYYY-MM-DD）',
+        '2026 / 2026-12 / 2026-12-01'),
+      S('level', '行政层级 level（省 / 市 / 区县）', ['province', 'city', 'district'], 'city'),
+      S('fill', '补齐空桶 fill（1=补齐）', ['0', '1'], '0'),
     ];
   }
   if (type === 'dates') {

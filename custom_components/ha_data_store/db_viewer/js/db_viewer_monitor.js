@@ -4851,7 +4851,7 @@ async function loadAttrTypes() {
       html += '<tr>';
       html += '<td style="white-space:normal;overflow:visible;text-overflow:clip;max-width:360px;font-size:11px;line-height:1.7">'
         + (eids.length
-          ? eids.map(id => '<code style="font-size:11px;word-break:break-all">' + escHtml(id) + '</code>').join(' ')
+          ? '<div class="entity-id-stack">' + eids.map(id => '<code style="font-size:11px;word-break:break-all">' + escHtml(id) + '</code>').join('') + '</div>'
           : '<span style="color:var(--text2)">-</span>')
         + '</td>';
       html += '<td><strong>' + escHtml(t.type_name) + '</strong></td>';
@@ -4972,10 +4972,10 @@ function renderCommTypes() {
     }, '');
     const persons = Array.from(new Set(tokens.map(x => String(x.person_key || '').trim()).filter(Boolean)));
     const stateHtml = eids.length
-      ? eids.map(eid => {
+      ? '<div class="comm-status-stack">' + eids.map(eid => {
           const s = commStateMap[eid] || {};
           return statusBadge(s.status, s.state);
-        }).join(' ')
+        }).join('') + '</div>'
       : '<span style="color:var(--text2);font-size:11px">-</span>';
     const updMethod = attrCollectMethodLabel(t.collect_mode, t.collect_interval, t.collect_time, t.collect_weekdays, t.collect_on_start);
     const triggerCnt = Number(t.last_trigger_count || 0);
@@ -4998,7 +4998,7 @@ function renderCommTypes() {
       + 'onclick="commRowClick(event, \'' + escJsAttr(name) + '\')">'
       + '<td style="white-space:normal;overflow:visible;text-overflow:clip;max-width:320px;font-size:11px;line-height:1.7">'
       + (eids.length
-          ? eids.map(id => '<code style="font-size:11px;word-break:break-all">' + escHtml(id) + '</code>').join(' ')
+          ? '<div class="entity-id-stack">' + eids.map(id => '<code style="font-size:11px;word-break:break-all">' + escHtml(id) + '</code>').join('') + '</div>'
           : '<span style="color:var(--text2)">-</span>')
       + '</td>'
       + '<td><strong>' + escHtml(name) + '</strong></td>'
@@ -5395,31 +5395,32 @@ function renderDailyStats() {
     return;
   }
   let html = '<div class="table-wrap"><table class="auto-fit"><thead><tr>'
-    + '<th style="width:60px">状态</th><th style="width:22%">名称 / stat_id</th><th style="width:20%">源实体</th>'
-    + '<th style="width:16%">采集配置</th><th style="width:20%">今日</th>'
-    + '<th style="width:70px">月/年</th><th style="width:250px">操作</th></tr></thead><tbody>';
+    + '<th style="width:56px">状态</th><th style="width:22%">名称 / stat_id</th><th style="width:20%">源实体</th>'
+    + '<th style="width:15%">采集配置</th><th style="width:18%">今日</th>'
+    + '<th style="width:76px">月/年</th><th style="width:250px">操作</th></tr></thead><tbody>';
   dsRows.forEach(r => {
     const t = r.today || {};
     const usageSrc = (r.usage_mode === 'none') ? '无'
       : (r.usage_mode === 'power'
         ? (Number(r.usage_power_w) || 0) + ' W'
         : '<code>' + escHtml(r.usage_entity_id || '') + '</code>');
-    const my = (r.opt_monthlist ? '月' : '') + (r.opt_yearlist ? ' 年' : '');
+    const my = [r.opt_monthlist ? '月' : '', r.opt_yearlist ? '年' : ''].filter(Boolean).join(' / ') || '-';
     const todayCnt = (t.count || 0) + (r.open ? ' <span style="color:#27ae60">开启中</span>' : '');
-    const todayUsage = (r.usage_mode === 'none') ? '-'
-      : ((t.usage || 0) + ' ' + escHtml(r.usage_unit || ''));
+    const todayUsage = (r.usage_mode === 'none') ? '-' : ((t.usage || 0) + ' ' + escHtml(r.usage_unit || ''));
+    const sensorId = escHtml(r.sensor_entity_id || ('sensor.hds_ds_' + (r.stat_id || '')));
+    const todayLines = ['次数 ' + todayCnt, '时长 ' + dsFmtDur(t.duration)];
+    if (r.usage_mode !== 'none') todayLines.push('用量 ' + todayUsage);
     html += '<tr>'
-      + '<td style="color:' + (r.enabled ? '#27ae60' : '#999') + '">'
+      + '<td style="color:' + (r.enabled ? '#27ae60' : '#999') + ';white-space:nowrap">'
       + (r.enabled ? '启用' : '停用') + '</td>'
       + '<td><b>' + escHtml(r.name || '') + '</b><br>'
-      + '<span class="hint"><code>' + escHtml(r.stat_id) + '</code> · ' + escHtml(r.sensor_entity_id || '') + '</span></td>'
-      + '<td><code>' + escHtml(r.entity_id || '') + '</code></td>'
-      + '<td style="font-size:12px">状态：' + escHtml(dsMetricLabel(r.state_metric)) + '<br>'
-      + '使用量：' + usageSrc + '</td>'
-      + '<td style="font-size:12px">次数 ' + todayCnt + '<br>'
-      + '时长 ' + dsFmtDur(t.duration) + '<br>'
-      + '用量 ' + todayUsage + '</td>'
-      + '<td>' + (my || '-') + '</td>'
+      + '<span class="hint"><code>' + escHtml(r.stat_id) + '</code></span></td>'
+      + '<td><code style="font-size:11px;word-break:break-all">' + escHtml(r.entity_id || '') + '</code>'
+      + '<br><span class="hint" style="font-size:11px">' + sensorId + '</span></td>'
+      + '<td style="font-size:12px;line-height:1.6">状态：' + escHtml(dsMetricLabel(r.state_metric))
+      + (r.usage_mode === 'none' ? '' : '<br><span class="hint">用量：' + usageSrc + '</span>') + '</td>'
+      + '<td style="font-size:12px;line-height:1.6">' + todayLines.join('<br>') + '</td>'
+      + '<td style="font-size:12px;white-space:nowrap">' + my + '</td>'
       + '<td style="white-space:nowrap">'
       + '<button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="dsEdit(\'' + escJsAttr(r.stat_id) + '\')">✎ 编辑</button> '
       + '<button class="btn-accent" style="font-size:11px;padding:2px 7px" onclick="dsShowDetail(\'' + escJsAttr(r.stat_id) + '\', \'day\')">📜 明细</button> '
@@ -5428,8 +5429,7 @@ function renderDailyStats() {
       + '</td></tr>';
   });
   html += '</tbody></table></div>';
-  html += '<div class="hint" style="margin-top:8px">「今日」列为实时值；完整的 daylist / monthlist / yearlist 在实体属性里；'
-    + '历史逐段会话可用「📜 明细」或接口 <code>/api/ha_data_store/daily_stats/sessions?stat_id=</code> 查看。</div>';
+  html += '<div class="hint" style="margin-top:8px">「今日」为实时值；完整逐段历史点「📜 明细」查看。</div>';
   box.innerHTML = html;
 }
 

@@ -3059,18 +3059,7 @@ WHERE entity_id IN (SELECT entity_id FROM entity_configs WHERE power_rating > 0)
         </div>
       </div>
       <div class="hint" style="margin-top:6px;line-height:1.7">
-        选定源实体后，后端只在该实体「开启 ↔ 关闭」判定翻转时记录一次会话（开/关时间、时长、可选使用量），
-        并生成一个传感器 <code>sensor.hds_ds_&lt;stat_id&gt;</code>。状态可选
-        「今日开关次数（默认）/ 今日使用量 / 今日开启时长 / 当前状态」；
-        属性 <code>daylist</code> 全量列出每天的时段与逐段会话，
-        <code>monthlist</code> / <code>yearlist</code> 按需生成。<br>
-        判定口径：非 <code>off</code> / 非 <code>unavailable</code> / 非 <code>unknown</code> 即视为开启
-        （空调非 off 即开、窗帘 open/opening 为开、媒体 standby 为关）；数值型实体只有字面量 on/off 才判定。<br>
-        保存即建实体、删除即移除，<b>无需重启 HA</b>；零配置时不会出现任何实体和设备。<br>
-        ⚠ 生成的实体<b>状态属性较大</b>（<code>daylist</code> 不裁剪、<code>sessions</code> 逐段展开）：
-        四组大属性已登记 <code>_unrecorded_attributes</code>（不进 recorder 历史），
-        如需进一步控制库体积，可在 <code>configuration.yaml</code> 的
-        <code>recorder.exclude.entity_globs</code> 里加 <code>sensor.hds_ds_*</code>（排除后不影响采集与统计）。
+        按实体开关/用量记录每日会话，生成 <code>sensor.hds_ds_&lt;stat_id&gt;</code>；保存/删除即时生效，无需重启。大属性已不进 recorder，可另在 <code>recorder.exclude.entity_globs</code> 排除 <code>sensor.hds_ds_*</code>。
         <span id="dsListHint"></span>
       </div>
       <div id="dsListWrap" style="margin-top:10px">加载中...</div>
@@ -4147,6 +4136,8 @@ sensor.xxx"></textarea>
           <option value="bill_by_account">🏦 按对方账号 / 对方查询</option>
           <option value="bill_by_names">👥 多名称查询（按名称分组 + 可选明细）</option>
           <option value="bill_by_day">📅 指定日交易（汇总+小时+明细）</option>
+          <option value="bill_daily_regions">📅 每日账单与地点（日期+金额/收支/笔数+省市县）</option>
+          <option value="bill_city_drilldown">🪜 账单逐级下钻（全部→年→月→日→小时 · 可选省市县）</option>
           <option value="bill_onthisday">📆 历史今日（指定月日 / 几号在往年各天的明细）</option>
           <option value="bill_calendar">🗓 活跃日历（指定月每天是否有数据）</option>
           <option value="bill_periods">📅 数据可用性（有数据的 年/年月/年月日 · 多档）</option>
@@ -4291,6 +4282,8 @@ sensor.xxx"></textarea>
           <option value="fp_day">📍 指定日的点数据 + 当日里程（json/geojson）</option>
           <option value="fp_summary">Σ 合计（年 / 月 / 日）</option>
           <option value="fp_distance_by_day">📈 逐日里程（区间，缺失补 0）</option>
+          <option value="fp_daily_regions">📅 每日里程与地点（日期+里程+省市县）</option>
+          <option value="fp_city_drilldown">🪜 城市里程逐级下钻（全部→年→月→日→小时 · 可选省市县）</option>
           <option value="fp_calendar">🗓 日历日值（某年某月）</option>
           <option value="fp_last">📍 最新位置（实时）</option>
           <option value="fp_users">👤 用户清单</option>
@@ -4310,7 +4303,7 @@ sensor.xxx"></textarea>
         </optgroup>
         <optgroup label="🔗 通讯、足迹、账单综合查询">
           <option value="mix_overview">📊 概览（全部/单日全量：里程/时长/城市/通讯/账单/流量/小时/交通）</option>
-          <option value="mix_drill">📈 下钻（全部/年/月/日/时 · 各类合计 + 地点）</option>
+          <option value="mix_drill">📈 下钻（全部/年/月/日/时 · 各类合计 + 地点 · 支持 start/end 自定义时间段）</option>
           <option value="mix_periods">🗓 有数据日期（年/月/日 · 有无足迹/通讯/账单 + 合计 · 支持自定义时间段）</option>
           <option value="mix_city">🏙 城市汇总（省/市/县 · 三类数据 · 可筛选指定城市）</option>
         </optgroup>
@@ -4355,6 +4348,8 @@ sensor.xxx"></textarea>
         </optgroup>
         <optgroup label="📞 通讯数据查询">
           <option value="comm:records">通讯记录明细（多条件 / 多号码 / 时间段）</option>
+          <option value="comm:daily_regions">📅 每日通讯与地点（日期+流量/通话/短信/微信+省市县）</option>
+          <option value="comm:city_drilldown">🪜 通讯逐级下钻（全部→年→月→日→小时 · 可选省市县）</option>
           <option value="comm:chat">聊天记录（指定人员 / 号码 · 各维度汇总 · 支持起止时间）</option>
           <option value="comm:chat:detail">聊天记录明细（逐条聊天内容 · 指定人员 / 号码 / 时间段）</option>
           <option value="comm:dates">哪些日期有数据（指定月份 / 号码 / 姓名）</option>
@@ -5468,6 +5463,14 @@ sensor.xxx"></textarea>
           <div class="mix-label">hour（时 · YYYY-MM-DD HH）</div>
           <input id="apiMixHour" type="text" placeholder="如 2026-12-28 08" oninput="generateApiUrl()">
         </div>
+        <div class="mix-field" data-mix="drill">
+          <div class="mix-label">开始日期 start（可选 · 闭区间）</div>
+          <input id="apiMixDrillStart" type="date" onchange="generateApiUrl()">
+        </div>
+        <div class="mix-field" data-mix="drill">
+          <div class="mix-label">结束日期 end（可选 · 闭区间）</div>
+          <input id="apiMixDrillEnd" type="date" onchange="generateApiUrl()">
+        </div>
         <div class="mix-field" data-mix="periods">
           <div class="mix-label">时间范围</div>
           <select id="apiMixPeriodsRange" onchange="onApiMixLevelChange()">
@@ -5525,6 +5528,9 @@ sensor.xxx"></textarea>
           </div>
         </div>
       </div>
+      <div class="hint" data-mix="drill" id="apiMixDrillHint" style="margin-top:6px">
+        <code>start</code> / <code>end</code>：可选，<code>YYYY-MM-DD</code> 闭区间，可与 <code>year</code>/<code>month</code>/<code>date</code> 叠加；<code>level=year|month|day</code> 时生效（<code>level=all</code> 忽略全部时间参数，<code>level=hour</code> 用 <code>date</code>+<code>hour</code> 即可）。
+      </div>
     </div>
     <div id="apiFpRow" class="full" style="display:none">
       <label>一生足迹参数</label>
@@ -5558,6 +5564,13 @@ sensor.xxx"></textarea>
           <div style="font-size:11px;color:var(--text2);margin-bottom:2px" title="通讯 content 截断字数；0=全文">content_len（0=全文）</div>
           <input id="apiFpTlContentLen" type="number" min="0" placeholder="0" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" oninput="generateApiUrl()">
         </div>
+        <div style="flex:0 0 auto" data-fp="timeline">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">附加省市县</div>
+          <div style="display:flex;gap:10px;font-size:12px;padding-bottom:6px">
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap" title="每条事件附加 province / city / district；默认关闭，保持旧输出"><input type="checkbox" id="apiFpTlWithRegion" onchange="generateApiUrl()"> with_region
+            </label>
+          </div>
+        </div>
         <!-- 联合查询：返回哪些段（紧跟 date） -->
         <div style="flex:0 0 auto;display:none" data-fp="unified">
           <div style="font-size:11px;color:var(--text2);margin-bottom:2px">返回段（都不勾=全部）</div>
@@ -5567,6 +5580,53 @@ sensor.xxx"></textarea>
             <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap;margin-right:12px"><input type="checkbox" class="apiUnifiedSec" value="comm" onchange="generateApiUrl()"> 通讯
             </label>
             <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap;margin-right:12px"><input type="checkbox" class="apiUnifiedSec" value="bill" onchange="generateApiUrl()"> 账单
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap" title="三段附加 province / city / district（默认关闭，保持旧输出）"><input type="checkbox" id="apiUnifiedWithRegion" onchange="generateApiUrl()"> with_region
+            </label>
+          </div>
+        </div>
+        <!-- 城市里程逐级下钻（fp_city_drilldown） -->
+        <div style="flex:0 0 130px;display:none" data-fp="drill">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">scope（下钻层级）</div>
+          <select id="apiFpDrillScope" onchange="generateApiUrl()" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px">
+            <option value="all">all（按年）</option>
+            <option value="year">year（指定年 → 按月）</option>
+            <option value="month">month（指定月 → 按日）</option>
+            <option value="day">day（指定日 → 按小时）</option>
+          </select>
+        </div>
+        <div style="flex:0 0 170px;display:none" data-fp="drill">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px" title="scope=year 用 YYYY；month 用 YYYY-MM；day 用 YYYY-MM-DD；all 留空">value（年/月/日）</div>
+          <input id="apiFpDrillValue" type="text" placeholder="YYYY / YYYY-MM / YYYY-MM-DD" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" oninput="generateApiUrl()">
+        </div>
+        <div style="flex:0 0 120px;display:none" data-fp="drill">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">level（行政区级别）</div>
+          <select id="apiFpDrillLevel" onchange="generateApiUrl()" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px">
+            <option value="province">province 省</option>
+            <option value="city" selected>city 市</option>
+            <option value="district">district 县</option>
+          </select>
+        </div>
+        <div style="flex:0 0 auto;display:none" data-fp="drill">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">补齐空桶</div>
+          <div style="display:flex;gap:10px;font-size:12px;padding-bottom:6px">
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap" title="补齐没有数据的年/月/日/小时桶"><input type="checkbox" id="apiFpDrillFill" onchange="generateApiUrl()"> fill
+            </label>
+          </div>
+        </div>
+        <!-- 每日里程与地点（fp_daily_regions） -->
+        <div style="flex:0 0 120px;display:none" data-fp="dailyregions">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">level（行政区级别）</div>
+          <select id="apiFpDailyLevel" onchange="generateApiUrl()" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px">
+            <option value="province">province 省</option>
+            <option value="city" selected>city 市</option>
+            <option value="district">district 县</option>
+          </select>
+        </div>
+        <div style="flex:0 0 auto;display:none" data-fp="dailyregions">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">补齐无数据日期</div>
+          <div style="display:flex;gap:10px;font-size:12px;padding-bottom:6px">
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap" title="补齐 start~end（或数据首末日期）之间没有数据的日期"><input type="checkbox" id="apiFpDailyFill" onchange="generateApiUrl()"> fill
             </label>
           </div>
         </div>
@@ -5627,6 +5687,13 @@ sensor.xxx"></textarea>
         <div style="flex:0 0 120px;display:none" data-fp="blocks">
           <div style="font-size:11px;color:var(--text2);margin-bottom:2px">条数（block_limit）</div>
           <input id="apiFpCityBlockLimit" type="number" min="1" max="50" value="10" style="width:100%;padding:5px;font-size:12px;background:var(--input-bg);color:var(--text1);border:1px solid var(--border);border-radius:6px;box-sizing:border-box" oninput="generateApiUrl()">
+        </div>
+        <div style="flex:0 0 auto;display:none" data-fp="citylevel">
+          <div style="font-size:11px;color:var(--text2);margin-bottom:2px">汇总粒度</div>
+          <div style="display:flex;gap:10px;font-size:12px;padding-bottom:6px">
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap" title="按「城市 × 区县」拆分，items 增加 district 字段；不勾 = 旧的城市级汇总"><input type="checkbox" id="apiFpCityByDistrict" onchange="generateApiUrl()"> level=district（按区县）
+            </label>
+          </div>
         </div>
         <div style="flex:0 0 150px" data-fp="config">
           <div style="font-size:11px;color:var(--text2);margin-bottom:2px">config_id（扫描用）</div>
@@ -5864,6 +5931,8 @@ sensor.xxx"></textarea>
         <tr><td style="color:var(--green);padding-right:16px">bill_by_account</td><td>按对方账号/对方查询 · account（匹配对方账号或对方单号）+ account_exact=1 精确 + counterparty · 返回 rows+summary+counterparties</td></tr>
         <tr><td style="color:var(--green);padding-right:16px">bill_by_names</td><td><b>多名称查询（按名称分组）</b> · names（必填，逗号分隔）+ names_exact=1 精确 + detail=1（各名称明细）+ fields（返回字段）+ limit/offset/order_by · 返回 groups[]（每个 name 含 summary[+rows]）+ matched_names</td></tr>
         <tr><td style="color:var(--green);padding-right:16px">bill_by_day</td><td>指定日交易 · date（必填）· 返回 summary + hours[24] + categories + pay_methods + records</td></tr>
+        <tr><td style="color:var(--green);padding-right:16px">bill_daily_regions</td><td><b>每日账单与地点</b> · start/end（YYYY-MM-DD 闭区间，可留空=全部）+ level（province/city/district，默认 city）+ fill（1=补齐空缺日期）· 返回 items[{date, amount, count, income, expense, none_amount, regions[{province,city,district, amount, count, income, expense, none_amount}]}] + totals</td></tr>
+        <tr><td style="color:var(--green);padding-right:16px">bill_city_drilldown</td><td><b>账单逐级下钻</b> · scope=all/year/month/day（全部→年→月→日→小时）+ value（year=YYYY；month=YYYY-MM；day=YYYY-MM-DD；all 留空）+ level（province/city/district，默认 city）+ fill（1=补齐空桶）· 返回 buckets[{period, amount, count, income, expense, none_amount, regions[...]}] + totals</td></tr>
         <tr><td style="color:var(--green);padding-right:16px">bill_onthisday</td><td><b>历史今日</b> · month_day（留空=今天 MM-DD）/ day_of_month / detail=1（每年明细，默认开）/ only_past=1（排除今年）/ mode / fields / limit（每年上限）· 返回 on_this_day + total + <b>years[]</b>（每年含 summary 与 rows）+ rows 平铺</td></tr>
         <tr><td style="color:var(--green);padding-right:16px">bill_calendar</td><td>活跃日历 · month（必填）+ fill=1 补齐整月 · 返回每天 count/income/expense/net</td></tr>
         <tr><td style="color:var(--green);padding-right:16px">bill_periods</td><td>账单数据可用性 · level=all|year|month|day（年/年月/年月日）+ mode=minimal|simple|normal|full（极简/精简/一般/完全）· 过滤：month/year/date + <b>month_day=MM-DD</b>（指定月日哪些年有数据）/ <b>day_of_month=DD</b>（指定几号哪些年）/ <b>month_of_year=MM</b> + 各维度 · 「指定年月哪些日有数据」= level=day&amp;month=YYYY-MM</td></tr>
@@ -5998,6 +6067,18 @@ sensor.xxx"></textarea>
       <div><code style="color:var(--green)">month_limit=12</code> <span style="color:var(--text2)">— 月数据条数限制（可选，0=不限）</span></div>
       <div><code style="color:var(--green)">year_limit=5</code> <span style="color:var(--text2)">— 年数据条数限制（可选，0=不限）</span></div>
       <div style="color:var(--text2);margin-top:4px">返回标准电费数据结构，包含 state（translated/raw/last_changed/last_updated）和 attributes（日均消费/剩余天数/预付费/date/daylist/monthlist/yearlist/计费标准/数据源/最后同步日期/unit_of_measurement/icon/friendly_name）</div>
+
+      <!-- ===== 综合查询（mix_*） ===== -->
+      <div style="color:var(--accent);font-weight:600;margin:18px 0 6px">🔗 通讯、足迹、账单综合查询（mix_*）</div>
+      <div style="color:var(--text2);line-height:1.7">
+        路径：<code>GET /api/ha_data_store/mix/overview|drill|periods|city</code>。
+        <code>mix_drill</code> 支持可选 <code>start</code>/<code>end</code>（<code>YYYY-MM-DD</code>，闭区间），可与
+        <code>level=year|month|day</code> 的 <code>year</code>/<code>month</code>/<code>date</code> 及 <code>user</code> 叠加；
+        <code>level=all</code> 忽略全部时间参数，<code>level=hour</code> 用 <code>date</code>+<code>hour</code>。
+      </div>
+      <div><code style="color:var(--green)">GET /mix/drill?level=day&start=2026-12-01&end=2026-12-31&user=</code> <span style="color:var(--text2)">— 区间内每日桶（足迹/通讯/账单/地点）</span></div>
+      <div><code style="color:var(--green)">GET /mix/drill?level=month&start=2026-01-01&end=2026-06-30</code> <span style="color:var(--text2)">— 区间内每月桶</span></div>
+      <div><code style="color:var(--green)">GET /mix/overview?level=custom&start=2026-12-01&end=2026-12-31</code> <span style="color:var(--text2)">— 区间概览（≤31 天按日/县区，≤366 天按月/市，>366 天按年/省）</span></div>
 
       <!-- ===== 电力综合查询（pwr_*） ===== -->
       <div style="color:var(--accent);font-weight:600;margin:18px 0 6px">⚡ 电力综合查询（pwr_*）— 三源统一口径</div>

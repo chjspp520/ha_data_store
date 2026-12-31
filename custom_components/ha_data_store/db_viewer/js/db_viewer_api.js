@@ -377,6 +377,8 @@ const API_CASCADER_MERGES = [
 // 大分组内按功能分段（保持原顺序，用 sep-title 分隔）
 const API_CASCADER_SECTIONS = {
   '📞 通讯数据查询': [
+    { title: '每日与逐级下钻', values: [
+      'comm:daily_regions', 'comm:city_drilldown'] },
     { title: '明细查询', values: [
       'comm:records', 'comm:chat', 'comm:chat:detail'] },
     { title: '数据探索', values: [
@@ -396,6 +398,7 @@ const API_CASCADER_SECTIONS = {
   '👣 一生足迹': [
     { title: '基础查询', values: [
       'fp_periods', 'fp_month_days', 'fp_day', 'fp_summary', 'fp_distance_by_day',
+      'fp_daily_regions', 'fp_city_drilldown',
       'fp_calendar', 'fp_last', 'fp_users'] },
     { title: '联合与热力', values: [
       'unified_day', 'heatmap', 'heatmap_dwell'] },
@@ -827,6 +830,8 @@ function onApiTypeChange() {
         fp_day: ['user', 'date', 'format'],
         fp_summary: ['user', 'scope', 'date', 'month', 'year'],
         fp_distance_by_day: ['user', 'range'],
+        fp_daily_regions: ['user', 'range', 'dailyregions'],
+        fp_city_drilldown: ['user', 'drill'],
         fp_calendar: ['user', 'month'],
         fp_last: ['user'],
         fp_users: [],
@@ -851,7 +856,7 @@ function onApiTypeChange() {
         fp_timeline: ['user', 'date', 'timeline'],
         fp_distance_by_transport: ['user', 'range'],
         fp_cities: ['user', 'range'],
-        fp_cities_summary: ['user', 'blocks'],   // 城市总览：全量口径 + 到访块明细（top/recent/both/none）
+        fp_cities_summary: ['user', 'blocks', 'citylevel'],   // 城市总览：全量口径 + 到访块明细（top/recent/both/none）
         fp_city_stats: ['user', 'range', 'city'],
         fp_backfill_coords: ['range'],
         fp_subway_candidates: ['user'],
@@ -2121,6 +2126,31 @@ const FP_API_META = {
     p: [['user', '否', ''], ['scope', '是', 'date / month / year'], ['date|month|year', '是', '按 scope 传']],
     r: '{"success":true,"groups":[{"province":"陕西省","city":"西安市","district":"未央区","points":1200,"days":12}]}',
   },
+  fp_timeline: {
+    m: 'GET', d: '当日事件流：足迹（每 5 分钟采样 1 点）+ 通讯 + 账单，按时间排序',
+    p: [['date', '是', 'YYYY-MM-DD'], ['user', '否', '留空 = 全部用户'], ['limit / fp_limit / comm_limit / bill_limit', '否', '各段条数上限（默认 1000）'], ['content_len', '否', '通讯正文截断字数，0 = 全文'], ['channels', '否', '通讯 channel 白名单（如 语音,短信）'], ['summary', '否', '1/0 是否返回分类汇总（默认 1）'], ['with_region', '否', '1 = 每条事件附加 province / city / district（默认 0，旧输出不变）']],
+    r: '{"success":true,"date":"2026-11-27","items":[{"type":"footprint","time":"2026-11-27 09:40:14",\n "province":"陕西省","city":"宝鸡市","district":"千阳县",...}],"count":3}',
+  },
+  unified_day: {
+    m: 'GET', d: '联合查询：某天足迹 + 通讯 + 账单明细（字段可选）',
+    p: [['date', '是', 'YYYY-MM-DD'], ['user', '否', ''], ['sections', '否', 'footprint,comm,bill（默认全部）'], ['footprint_fields / comm_fields / bill_fields', '否', '字段白名单，可含 province / city / district'], ['with_region', '否', '1 = 三段字段集末尾追加 province / city / district（默认 0）'], ['limit', '否', '每段上限（默认 500）']],
+    r: '{"success":true,"footprint":{"fields":["time","lon","lat",...,"province","city","district"],"points":[...]},\n "comm":{"items":[...]},"bill":{"items":[...]}}',
+  },
+  fp_cities_summary: {
+    m: 'GET', d: '到访城市汇总：足迹 + 通讯 + 账单，按地点并集（默认城市级）',
+    p: [['user', '否', '留空 = 全部用户'], ['blocks', '否', 'top（默认）/ recent / both / none'], ['block_limit', '否', '到访块条数（默认 10，上限 50）'], ['level', '否', 'city（默认） / district（按城市×区县拆分，items 增加 district 字段）'], ['with_district', '否', '1 = 等价于 level=district（别名，默认 0）']],
+    r: '{"success":true,"level":"district","items":[{"province":"陕西省","city":"西安市",\n "district":"雁塔区","kinds":{...},"footprint":{...},"comm":{...},"bill":{...}}]}',
+  },
+  fp_city_drilldown: {
+    m: 'GET', d: '城市里程逐级下钻：每个时间桶返回涉及的省/市/县与里程（全部→年、年→月、月→日、日→小时）',
+    p: [['user', '否', '留空 = 全部用户'], ['scope', '否', 'all（按年，默认）/ year（按月）/ month（按日）/ day（按小时）'], ['value', '否', 'scope=year 用 YYYY；month 用 YYYY-MM；day 用 YYYY-MM-DD；all 可不传'], ['level', '否', 'province / city（默认）/ district'], ['fill', '否', '1 = 补齐空时间桶；默认 0 只返回有数据的桶']],
+    r: '{"success":true,"scope":"year","value":"2026","level":"city","bucket_type":"month",\n "buckets":[{"period":"2026-11","distance_m":12345.6,"distance_km":12.346,"point_count":88,\n "regions":[{"province":"陕西省","city":"西安市","distance_m":12000,"distance_km":12.0,"point_count":80}]}]}',
+  },
+  fp_daily_regions: {
+    m: 'GET', d: '按日期返回每日里程与地点（行政区级别可选省市县）',
+    p: [['user', '否', '留空 = 全部用户'], ['start / end', '否', 'YYYY-MM-DD；都可省略（= 全部数据）'], ['level', '否', 'province / city（默认）/ district'], ['fill', '否', '1 = 补齐 start~end（或数据首末日期）之间无数据日期；默认 0']],
+    r: '{"success":true,"level":"city","items":[{"date":"2026-11-27","distance_m":12345.6,\n "distance_km":12.346,"point_count":88,"regions_distance_m":12000,"regions_point_count":80,\n "regions":[{"province":"陕西省","city":"西安市","distance_m":12000,"distance_km":12.0,"point_count":80}]}]}',
+  },
   fp_post_points: {
     m: 'POST', d: '提交点数据：单点对象或 {"points":[...]}（≤1000/次）；speed / transport 可一并提交且不会被回填覆盖',
     p: [['user', '否', '缺省用配置 user'], ['ts', '否', 'Unix 秒，缺省=当前时间'], ['lon / lat', '是', 'WGS-84'], ['alt / acc', '否', '海拔 / 精度(米)'], ['speed', '否', 'km/h'], ['transport', '否', 'walk/bike/car/...']],
@@ -2664,6 +2694,11 @@ function _apiUrl_mix(qt) {
         mpush('hour', hv);
       }
     }
+    // start/end 闭区间：可与 year/month/date 叠加（all 忽略时间参数、hour 用 date+hour）
+    if (dlLevel === 'year' || dlLevel === 'month' || dlLevel === 'day') {
+      mpush('start', mVal('apiMixDrillStart'));
+      mpush('end', mVal('apiMixDrillEnd'));
+    }
   } else if (which === 'periods') {
     mpush('level', mVal('apiMixLevel') || 'year');
     const periodRange = mVal('apiMixPeriodsRange') || 'all';
@@ -2946,6 +2981,7 @@ function _apiMixSyncFieldVisibility(which) {
   const vis = {
     apiMixDate: false, apiMixYear: false, apiMixMonth: false,
     apiMixDrillDate: false, apiMixHour: false,
+    apiMixDrillStart: false, apiMixDrillEnd: false,
     apiMixStart: false, apiMixEnd: false
   };
   if (which === 'drill') {
@@ -2954,6 +2990,9 @@ function _apiMixSyncFieldVisibility(which) {
     vis.apiMixMonth = lv === 'month';
     vis.apiMixDrillDate = lv === 'day';
     vis.apiMixHour = lv === 'hour';
+    // start/end 闭区间：year/month/day 可叠加（all 忽略时间、hour 用 date+hour）
+    vis.apiMixDrillStart = lv === 'year' || lv === 'month' || lv === 'day';
+    vis.apiMixDrillEnd = vis.apiMixDrillStart;
   } else if (which === 'overview') {
     vis.apiMixDate = lv === 'day';
     vis.apiMixYear = lv === 'year';
@@ -3122,6 +3161,8 @@ function generateApiUrl() {
       const bmode = fVal('apiFpCityBlocks') || 'top';
       fpush('blocks', bmode);
       if (bmode !== 'none') fpush('block_limit', fVal('apiFpCityBlockLimit') || 10);
+      const byDistEl = document.getElementById('apiFpCityByDistrict');
+      if (byDistEl && byDistEl.checked) fpush('level', 'district');
       furl = BASE_PATH + '/api/ha_data_store/footprint/cities_summary';
     } else if (qt === 'fp_city_stats') {
       fpush('user', fVal('apiFpUser'));
@@ -3140,6 +3181,25 @@ function generateApiUrl() {
       fpush('start', fVal('apiFpStart'));
       fpush('end', fVal('apiFpEnd'));
       furl = BASE_PATH + '/api/ha_data_store/footprint/dwell/summary';
+    } else if (qt === 'fp_daily_regions') {
+      // 每日里程与地点：start/end 都可留空（=全部数据）
+      fpush('user', fVal('apiFpUser'));
+      fpush('start', fVal('apiFpStart'));
+      fpush('end', fVal('apiFpEnd'));
+      fpush('level', fVal('apiFpDailyLevel') || 'city');
+      const drFill = document.getElementById('apiFpDailyFill');
+      if (drFill && drFill.checked) fpush('fill', '1');
+      furl = BASE_PATH + '/api/ha_data_store/footprint/daily_regions';
+    } else if (qt === 'fp_city_drilldown') {
+      // 城市里程逐级下钻：全部/年/月/日 下钻到下一层时间桶
+      fpush('user', fVal('apiFpUser'));
+      const dscope = fVal('apiFpDrillScope') || 'all';
+      fpush('scope', dscope);
+      if (dscope !== 'all') fpush('value', fVal('apiFpDrillValue'));
+      fpush('level', fVal('apiFpDrillLevel') || 'city');
+      const ddFill = document.getElementById('apiFpDrillFill');
+      if (ddFill && ddFill.checked) fpush('fill', '1');
+      furl = BASE_PATH + '/api/ha_data_store/footprint/city_drilldown';
     } else if (qt === 'fp_timeline') {
       fpush('user', fVal('apiFpUser'));
       fpush('date', fVal('apiFpDate'));
@@ -3148,6 +3208,8 @@ function generateApiUrl() {
       fpush('comm_limit', fVal('apiFpTlCommLimit'));
       fpush('bill_limit', fVal('apiFpTlBillLimit'));
       fpush('content_len', fVal('apiFpTlContentLen'));
+      const tlWr = document.getElementById('apiFpTlWithRegion');
+      if (tlWr && tlWr.checked) fpush('with_region', '1');
       furl = BASE_PATH + '/api/ha_data_store/footprint/timeline';
     } else if (qt === 'fp_distance_by_transport') {
       fpush('user', fVal('apiFpUser'));
@@ -3227,6 +3289,8 @@ function generateApiUrl() {
       });
       if (blf.length) fpush('bill_fields', blf.join(','));
       fpush('limit', fVal('apiUnifiedLimit'));
+      const udWr = document.getElementById('apiUnifiedWithRegion');
+      if (udWr && udWr.checked) fpush('with_region', '1');
       furl = BASE_PATH + '/api/ha_data_store/unified/day';
     } else if (qt === 'heatmap') {
       fpush('start', fVal('apiFpStart'));

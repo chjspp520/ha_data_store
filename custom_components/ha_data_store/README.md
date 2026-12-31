@@ -1107,6 +1107,8 @@ GET|POST /api/ha_data_store/comm?type=xxx&key=你的APIKey
 | type | 说明 | 关键参数 |
 |---|---|---|
 | `records` | 明细列表 | `sort` / `order` / `limit` / `offset` / `content_len` |
+| `daily_regions` | 📅 **每日通讯与地点**（与足迹 `daily_regions` 同形）：按日期返回每日通讯指标 + 省市县分层 | `start` / `end`（YYYY-MM-DD 闭区间，可留空=全部）、`level=province\|city\|district`（默认 city）、`fill=1` 补齐空缺日期 |
+| `city_drilldown` | 🪜 **通讯逐级下钻**（与足迹 `city_drilldown` 同形）：全部→年→月→日→小时，每桶返回通讯指标 + 省市县分层 | `scope=all\|year\|month\|day`、`value`（year=YYYY；month=YYYY-MM；day=YYYY-MM-DD）、`level`（默认 city）、`fill=1` 补齐空桶 |
 | `dates` | 哪些日期有数据（每天条数 / 时长 / 金额 / 联系人数） | 任意过滤 |
 | `stats` | ★ **统计分析**：按时间粒度分组汇总，每桶含条数 / 时长 / 金额 / 去重联系人数 / 活跃天数 / 平均时长，并附 `total`（合计）与可选 `avg_per_bucket`（每桶均值） | `granularity=year\|quarter\|month\|week\|day\|hour\|weekday`、`sort=time\|value`、`order`、`by`、`limit`、`fill`、`with_total`、`with_avg` |
 | `crosstab` | ★ **交叉汇总**：行维度 × 列维度 的度量矩阵（如「按消息类型汇总各联系人的条数与时长」） | `rows`（1~3 个维度，逗号分隔）、`cols`（0~1 个，留空只输出行合计）、`metric=count\|duration\|cost`、`limit` / `col_limit` |
@@ -1145,6 +1147,10 @@ GET|POST /api/ha_data_store/comm?type=xxx&key=你的APIKey
 
 # 指定号码在 9 月哪些日期有数据
 /api/ha_data_store/comm?type=dates&month=2026-09&party_numbers=13800000000&key=xxx
+
+# 每日通讯与地点（省市县分层）/ 通讯逐级下钻
+/api/ha_data_store/comm?type=daily_regions&start=2026-12-01&end=2026-12-31&level=city&key=xxx
+/api/ha_data_store/comm?type=city_drilldown&scope=all&level=province&key=xxx
 
 # 2026-09 按姓名排行（按通话时长）
 /api/ha_data_store/comm?type=ranking&granularity=month&period=2026-09&dimension=party_name&by=duration&limit=20&key=xxx
@@ -1683,7 +1689,7 @@ GET /api/ha_data_store/bill?type=<type>&key=你的APIKey
 
 | 分类 | type |
 |---|---|
-| 明细 / 定位 | `bill_history`、`bill_recent`、`bill_latest`、`bill_by_no`、`bill_by_account`、`bill_by_names`、`bill_split`、`bill_by_day`、`bill_calendar`、`bill_periods`、`bill_options`、`bill_meta` |
+| 明细 / 定位 | `bill_history`、`bill_recent`、`bill_latest`、`bill_by_no`、`bill_by_account`、`bill_by_names`、`bill_split`、`bill_by_day`、`bill_daily_regions`、`bill_city_drilldown`、`bill_calendar`、`bill_periods`、`bill_options`、`bill_meta` |
 | 聚合 / 分布 | `bill_summary`、`bill_group`、`bill_trend`、`bill_ranking`、`bill_top`、`bill_hour_dist`、`bill_weekday_dist`、`bill_dom_dist`、`bill_amount_dist`、`bill_status_dist`、`bill_product_top`、`bill_seasonal` |
 | 对比 / 画像 | `bill_compare`、`bill_profile`、`bill_yoy`、`bill_month_day_years`、`bill_crosstab`、`bill_heatmap`、`bill_flow` |
 | 深度分析 | `bill_first_last`、`bill_interval`、`bill_frequency`、`bill_netflow`、`bill_income_expense`、`bill_anomaly`、`bill_recurring`、`bill_fixed_cost`、`bill_percentile`、`bill_quality` |
@@ -1718,6 +1724,12 @@ GET /api/ha_data_store/bill?type=bill_split&dim=counterparty&values=美团,滴�
 
 # 指定日交易
 GET /api/ha_data_store/bill?type=bill_by_day&date=2025-10-01
+
+# 每日账单与地点（省市县分层 / 可补齐空缺日期）
+GET /api/ha_data_store/bill?type=bill_daily_regions&start=2025-10-01&end=2025-10-31&level=city
+
+# 账单逐级下钻（全部→年→月→日→小时）
+GET /api/ha_data_store/bill?type=bill_city_drilldown&scope=all&level=province
 
 # 按单号 / 账号
 GET /api/ha_data_store/bill?type=bill_by_no&bill_no=2025041921001001020249316409&bill_no_exact=1
@@ -2843,8 +2855,12 @@ GET /api/ha_data_store/unified/day
   footprint_fields=time,lon,lat,speed,transport,district,source
   comm_fields=time,party_number,party_name,msg_type,duration,location
   bill_fields=bill_time,amount,counterparty,category,product,location
+  with_region=1                可选（三段附加 province / city / district；默认 0）
   limit=500                    每段上限（1~5000）
 ```
+
+字段白名单已支持 `province` / `city` / `district`（账单的 `district` 取 `location`，与 `mix_query` 同口径）；
+`with_region=1` 时自动把这三个字段追加到三段字段集末尾，不传时默认字段集与旧版完全一致（向后兼容）。
 
 ```json
 {
@@ -2856,6 +2872,61 @@ GET /api/ha_data_store/unified/day
 ```
 
 字段走白名单（传错/超范围自动忽略）；`time` 只返回 `HH:MM:SS`；通讯表名按 `resolve_comm_type_name()` 动态解析。
+
+**当日事件流**（足迹 + 通讯 + 账单按时间排序）：
+
+```http
+GET /api/ha_data_store/footprint/timeline
+  date=2026-11-30              必需
+  user=me                      可选
+  with_region=1                可选（每条事件附加 province / city / district；默认 0）
+  limit / fp_limit / comm_limit / bill_limit / content_len / channels / summary 同旧参数
+```
+
+`with_region=0`（默认）输出 `items[]` 字段与旧版完全一致；`with_region=1` 后三类事件的每条 item 都带
+`province` / `city` / `district`（账单 `district` 取 `location`；旧库缺列时补空串）。
+
+**到访城市汇总**（足迹 + 通讯 + 账单，按地点并集）：
+
+```http
+GET /api/ha_data_store/footprint/cities_summary
+  user=me            可选（留空 = 全部用户）
+  blocks=top         可选（top / recent / both / none；到访块明细）
+  block_limit=10     可选（到访块条数，1~50）
+  level=district     可选（默认 city；district = 按「城市 × 区县」拆分，items 多出 district）
+  with_district=1    可选（等价于 level=district 的别名；默认 0）
+```
+
+默认 `level=city` 输出与旧版完全一致；`level=district` 时每条 item 带 `province` / `city` / `district`，
+足迹（来自 `footprint_city_daily` / `districts_json` 物化）、通讯发生地（`location + district`）、
+账单发生地（`city + location`）三类指标按区县重新聚合；无法归属到区县的记录只保留在城市级汇总里。
+
+**城市里程逐级下钻**（全部→年、年→月、月→日、日→小时；每桶返回行政区里程）：
+
+```http
+GET /api/ha_data_store/footprint/city_drilldown
+  user=me             可选（留空 = 全部用户）
+  scope=year          可选：all（按年，默认）/ year（按指定年展开到月）/ month（展开到日）/ day（展开到小时）
+  value=2026-11       可选：scope=year 用 YYYY；month 用 YYYY-MM；day 用 YYYY-MM-DD（也可用 year/month/date 别名）
+  level=city          可选：province / city / district（默认 city）
+  fill=1              可选：补齐空时间桶（年/月按日历、小时 0~23；默认 0 只返回有数据的桶）
+```
+
+返回 `buckets[]` 每项含 `period`（`YYYY` / `YYYY-MM` / `YYYY-MM-DD` / `HH`）、`distance_m` / `distance_km`、`point_count`、`regions[]`（按所选 level 含 `province` / `city` / `district` 与对应里程/点数）。年/月/日读 `footprint_city_daily`；日→小时直接扫 `footprint_points` 现算（口径与 `_recalc_day` 一致：点按自身小时计数，同县区相邻段里程归到前一点所在小时）。
+
+**每日里程与地点**（按日期返回每日里程 + 地点）：
+
+```http
+GET /api/ha_data_store/footprint/daily_regions
+  user=me             可选（留空 = 全部用户）
+  start=2026-11-01    可选（与 end 都可省略 = 全部数据）
+  end=2026-11-30      可选
+  level=city          可选：province / city / district（默认 city）
+  fill=1              可选：补齐 start~end（或数据首末日期）之间无数据的日期；默认 0
+```
+
+返回 `items[]`：`date`、`distance_m` / `distance_km`（取 `footprint_daily` 当日总里程，与 `/footprint/distance_by_day` 同口径、不含 gap）、`point_count`、`regions_distance_m` / `regions_point_count`（各行政区归集合计）、`regions[]`（各行政区 `distance_m` / `distance_km` / `point_count`）。
+注意区域里程只归集同县区相邻位移（含同县区断档），与 `distance_m` 口径不同、可能不相等。
 
 **地图热力图**（网格聚合，输出对齐高德 / Leaflet.heat）：
 
@@ -4079,7 +4150,10 @@ curl ".../entity_groups/version?key=$KEY"
 | `/footprint/subway/import` | POST | Overpass 导出 → 标准格式 → 落盘 |
 | `/footprint/entities` | GET | 可用定位实体列表（带经纬度的 tracker / person / sensor） |
 | `/footprint/backfill_coords` | POST | 用足迹回填通讯 / 账单坐标（`target` / `mode` / `start` / `end`） |
-| `/unified/day` | GET | **联合查询**：某天足迹 + 通讯 + 账单，字段可选 |
+| `/unified/day` | GET | **联合查询**：某天足迹 + 通讯 + 账单，字段可选（`with_region=1` 附省市县） |
+| `/footprint/timeline` | GET | **当日事件流**：足迹 + 通讯 + 账单按时间排序（`with_region=1` 附省市县） |
+| `/footprint/city_drilldown` | GET | **城市里程逐级下钻**：全部/年/月/日→下一层时间桶，每桶返回行政区（省市县可选）里程 |
+| `/footprint/daily_regions` | GET | **每日里程与地点**：日期范围/全部，返回每日里程（footprint_daily）+ 行政区分摊（省市县可选） |
 | `/heatmap` | GET | **地图热力图**：日期段 + 小时段 + 网格聚合，`{lng,lat,count}` |
 
 ### 个人健康接口

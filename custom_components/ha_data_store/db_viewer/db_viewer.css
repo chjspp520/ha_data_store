@@ -133,6 +133,10 @@
   .comm-token-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding-left: 8px; }
   .comm-token-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-start; padding-left: 8px; }
   .comm-detail-hint { font-size: 11px; color: var(--text2); }
+  /* 通讯数据·实体状态列：多实体状态徽标垂直堆叠 */
+  .comm-status-stack { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+  /* 采集实体列：一个实体一行 */
+  .entity-id-stack { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
   .comm-token-form {
     margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border);
     border-radius: 8px; background: var(--card);

@@ -194,6 +194,24 @@ function _billFieldSpecs(qt) {
       fieldsSpec,
     ];
   }
+  if (qt === 'bill_daily_regions') {
+    return [
+      D('start', '开始日期 start（YYYY-MM-DD，可留空=全部）'),
+      D('end', '结束日期 end（YYYY-MM-DD，可留空=全部）'),
+      S('level', '行政层级 level（省 / 市 / 区县）', ['province', 'city', 'district'], 'city'),
+      S('fill', '补齐空缺日期 fill（1=补齐）', ['0', '1'], '0'),
+    ];
+  }
+  if (qt === 'bill_city_drilldown') {
+    return [
+      S('scope', '下钻层级 scope（all→年 / year→月 / month→日 / day→时）',
+        ['all', 'year', 'month', 'day'], 'all'),
+      P('value', '时间值 value（year=YYYY；month=YYYY-MM；day=YYYY-MM-DD）',
+        '2026 / 2026-12 / 2026-12-01'),
+      S('level', '行政层级 level（省 / 市 / 区县）', ['province', 'city', 'district'], 'city'),
+      S('fill', '补齐空桶 fill（1=补齐）', ['0', '1'], '0'),
+    ];
+  }
   if (qt === 'bill_onthisday') {
     // 历史今日：默认取「今天」的月日；detail 默认 1（返回每年明细）
     return [
@@ -540,6 +558,26 @@ function renderBillHint(qt, url) {
       + '· 指定年月查哪些日：<code>level=day&month=2026-09</code>；<br>'
       + '· 指定月日 / 几号 / 月份查哪些年：<code>level=year&month_day=10-09</code>、'
       + '<code>level=year&day_of_month=09</code>、<code>level=year&month_of_year=10</code>。';
+    return;
+  }
+  if (qt === 'bill_daily_regions') {
+    box.innerHTML = '按日期返回<b>每日账单指标与地点</b>（与足迹 daily_regions 同形）。<br>'
+      + '· <code>start</code> / <code>end</code>：YYYY-MM-DD 闭区间，可留空=全部；<br>'
+      + '· <code>level</code>：province / city / district（省 / 市 / 区县，默认 city）；'
+      + '<code>fill=1</code> 补齐空缺日期（最多 3660 天）；<br>'
+      + '· 每项含 <code>date</code> + <code>amount</code>(金额合计) / <code>count</code>(笔数) / '
+      + '<code>income</code>(收入) / <code>expense</code>(支出) / <code>none_amount</code>(不计收支) '
+      + '+ <code>regions[]</code>（同口径按省市县分层，按金额降序）；'
+      + '返回 <code>items[]</code> + <code>totals</code>。';
+    return;
+  }
+  if (qt === 'bill_city_drilldown') {
+    box.innerHTML = '账单<b>逐级下钻</b>（与足迹 city_drilldown 同形）：全部→年→月→日→小时。<br>'
+      + '· <code>scope</code>：all（按年）/ year（指定年按月）/ month（指定年月按日）/ day（指定日按小时）；<br>'
+      + '· <code>value</code>：scope=year 用 YYYY；month 用 YYYY-MM；day 用 YYYY-MM-DD；all 留空；<br>'
+      + '· <code>level</code>：province / city / district（默认 city）；<code>fill=1</code> 补齐空桶；<br>'
+      + '· 每个桶含 <code>period</code> + <code>amount/count/income/expense/none_amount</code> + '
+      + '<code>regions[]</code>（同口径按省市县分层）；返回 <code>buckets[]</code> + <code>totals</code>。';
     return;
   }
   if (qt === 'bill_options') {

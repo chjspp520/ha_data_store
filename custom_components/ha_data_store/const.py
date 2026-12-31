@@ -509,7 +509,7 @@ FOOTPRINT_DIRTY_MAX_DAYS = 60
 FOOTPRINT_MAX_FILES_PER_SCAN = 20
 
 # 系统版本号（与 manifest.json 同步）
-VERSION = "7.0.2"
+VERSION = "7.0.3"
 
 # ── 自动化执行引擎版本 ──
 # 独立于集成版本（VERSION）：引擎能力单独演进，集成版本跟整个仓库走。
