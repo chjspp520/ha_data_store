@@ -106,7 +106,8 @@ BILL_QUERY_TYPES: tuple[str, ...] = (
     # 明细 / 定位
     "bill_history", "bill_recent", "bill_latest",
     "bill_by_no", "bill_by_account", "bill_by_names", "bill_split",
-    "bill_by_day", "bill_calendar", "bill_periods", "bill_options", "bill_meta",
+    "bill_by_day", "bill_daily_regions", "bill_city_drilldown",
+    "bill_calendar", "bill_periods", "bill_options", "bill_meta",
     # 首页仪表盘（一次取全：总计 + 收支占比 + 年度收支 + 最近 N 日小计与明细）
     "bill_dashboard",
     # 聚合 / 分布
@@ -636,6 +637,13 @@ def run_bill_query(db_path: str, params: dict[str, Any]) -> dict[str, Any]:
     query_type = _s(params, "type").lower()
     if not query_type:
         raise ValueError("缺少 type 参数，可选: " + ", ".join(BILL_QUERY_TYPES))
+
+    # 每日账单与地点 / 账单逐级下钻：独立只读实现（见 bill_drill.py）
+    if query_type in ("bill_daily_regions", "bill_city_drilldown"):
+        from . import bill_drill as _bd
+        if query_type == "bill_daily_regions":
+            return _bd.bill_daily_regions(db_path, params)
+        return _bd.bill_city_drilldown(db_path, params)
 
     where_sql, sql_params = _build_filters(params)
     tbl = TABLE_PERSONAL_BILLS

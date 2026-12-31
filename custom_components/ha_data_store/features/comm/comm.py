@@ -45,6 +45,8 @@ location_coordinate / party_isp / party_coordinate / province / city / district
 
 type 一览：
     records   明细列表，额外支持 sort/order/limit/offset/content_len
+    daily_regions  每日通讯与地点（date + 指标 + 省市县；start/end/level/fill）
+    city_drilldown 逐级下钻（全部→年→月→日→小时 · 可选省市县；scope/value/level/fill）
     chat      ★ 聊天记录：以**对端**为中心的一整段对话（含正文），一次给出合计 /
               分渠道 / 分消息类型 / 分天 —— 做「聊天窗口」只要一个请求。
               必填 party_numbers 或 party_names；默认时间正序（对话从上往下读）；
@@ -206,6 +208,9 @@ from ...core.api_base import _BaseDBView
 from ...core.api_base import _safe_error
 from ...core.utils.logger import get_logger as _log_local
 
+from .comm_drill import daily_regions as _query_daily_regions
+from .comm_drill import city_drilldown as _query_city_drilldown
+
 _LOGGER = logging.getLogger(__name__)
 
 # 通讯查询接口版本。与 db_viewer.html 里的 COMM_VIEWER_EXPECTED_VERSION 配套：
@@ -213,7 +218,7 @@ _LOGGER = logging.getLogger(__name__)
 #   这套接口最近加得比较密（chat / calendar / stale / duration_dist / new_peers / peak …），
 #   有版本号就能一眼确认 Home Assistant 重启后新接口到底生效了没有。
 #   **改动接口行为时顺手把它 +1。**
-COMM_API_VERSION = "1.3.0"   # 1.3.0：geoflows 支持 md（只要某个「月日」，供「历史今日」地图用）
+COMM_API_VERSION = "1.4.0"   # 1.4.0：新增 daily_regions / city_drilldown（每日通讯与地点 / 逐级下钻）
 
 COMM_VIEW_URL = "/api/ha_data_store/comm"
 COMM_VIEW_NAME = "api:ha_data_store:comm"
@@ -2819,6 +2824,8 @@ def _query_onthisday(db_path: str, type_name: str, params: dict[str, Any]) -> di
 _QUERY_DISPATCH = {
     "records": _query_records,
     "list": _query_records,
+    "daily_regions": _query_daily_regions,
+    "city_drilldown": _query_city_drilldown,
     "chat": _query_chat,
     "dates": _query_dates,
     "months": _query_months,
