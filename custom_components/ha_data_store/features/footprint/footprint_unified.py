@@ -9,12 +9,14 @@
 
 字段白名单
 ----------
-- 足迹点：time / lon / lat / alt / acc / speed / transport / district / source
+- 足迹点：time / lon / lat / alt / acc / speed / transport / province / city /
+        district / source
 - 通讯：time / my_number / party_number / party_place / party_name / location /
         msg_type / channel / call_type / duration / cost / traffic_usage /
-        content / location_coordinate / coord_source
+        content / location_coordinate / coord_source / province / city / district
 - 账单：bill_time / amount / counterparty / category / direction / pay_method /
-        product / status / location / lon / lat / coord_source / note
+        product / status / location / lon / lat / coord_source / note /
+        province / city / district
 """
 from __future__ import annotations
 
@@ -33,7 +35,8 @@ TABLE_BILLS = "personal_bills"
 DEFAULT_COMM_TABLE = "attr_comm_records"
 
 FP_POINT_FIELDS = (
-    "time", "lon", "lat", "alt", "acc", "speed", "transport", "district", "source",
+    "time", "lon", "lat", "alt", "acc", "speed", "transport",
+    "province", "city", "district", "source",
 )
 FP_POINT_DEFAULT = ("time", "lon", "lat", "speed", "transport", "district", "source")
 
@@ -43,6 +46,7 @@ COMM_FIELDS = (
     "traffic_usage", "traffic_type",
     "content", "location_coordinate", "coord_source",
     "party_isp", "party_coordinate",
+    "province", "city", "district",
 )
 COMM_DEFAULT = (
     "time", "party_number", "party_name", "msg_type", "duration",
@@ -53,6 +57,7 @@ BILL_FIELDS = (
     "bill_time", "amount", "counterparty", "category", "direction", "pay_method",
     "product", "status", "location", "lon", "lat", "coord_source", "note",
     "source", "bill_no", "remark",
+    "province", "city", "district",
 )
 BILL_DEFAULT = (
     "bill_time", "amount", "counterparty", "category", "product", "location",
@@ -60,6 +65,7 @@ BILL_DEFAULT = (
 )
 
 SECTIONS = ("footprint", "comm", "bill")
+_REGION_FIELDS = ("province", "city", "district")
 
 
 def _table_ok(name: str) -> bool:
@@ -91,6 +97,33 @@ def _rows_to_dicts(rows, cols: list) -> list:
     return [dict(zip(cols, row)) for row in rows]
 
 
+def _table_cols(conn, table: str) -> set:
+    """表实际列名集合（读失败 / 表不存在 → 空集）。"""
+    try:
+        return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    except sqlite3.Error:
+        return set()
+
+
+def _with_region_fields(cols) -> list:
+    out = list(cols)
+    for field in _REGION_FIELDS:
+        if field not in out:
+            out.append(field)
+    return out
+
+
+def _rows_with_defaults(rows, selected: list, out_cols: list) -> list:
+    """按 selected 取列，缺失的 out_cols（如旧表无省市县）补空串，键顺序与 out_cols 一致。"""
+    items = []
+    for row in rows:
+        d = dict(zip(selected, row))
+        for field in out_cols:
+            d.setdefault(field, "")
+        items.append({field: d.get(field) for field in out_cols})
+    return items
+
+
 def day_bundle(
     db_path: str,
     day: str,
@@ -101,8 +134,14 @@ def day_bundle(
     comm_fields=None,
     bill_fields=None,
     limit: int = 500,
+    with_region: bool = False,
 ) -> dict:
-    """某一天的「足迹 + 通讯 + 账单」联合数据。"""
+    """某一天的「足迹 + 通讯 + 账单」联合数据。
+
+    ``with_region=1`` 时三段都会附加 ``province`` / ``city`` / ``district``
+    三个字段（账单的 district 取 ``location``，与 mix_query 同口径）；
+    不传时输出与旧版一致（默认字段集不变）。
+    """
     if not day:
         return {"success": False, "error": "缺少 date"}
     if not _table_ok(comm_table):
@@ -131,6 +170,8 @@ def day_bundle(
                 ).description], row))
 
             cols = _pick_fields(_split(fp_fields), FP_POINT_FIELDS, FP_POINT_DEFAULT)
+            if with_region:
+                cols = _with_region_fields(cols)
             select = ", ".join(
                 "substr(datetime, 12) AS time" if c == "time" else c for c in cols
             )
@@ -155,13 +196,19 @@ def day_bundle(
         # ---- 通讯 ----
         if "comm" in want:
             cols = _pick_fields(_split(comm_fields), COMM_FIELDS, COMM_DEFAULT)
+            if with_region:
+                cols = _with_region_fields(cols)
+            table_cols = _table_cols(conn, comm_table)
             try:
+                selected = [c for c in cols if c in table_cols]
+                if not selected:
+                    raise sqlite3.OperationalError(f"no such column in {comm_table}")
                 rows = conn.execute(
-                    f"SELECT {', '.join(cols)} FROM {comm_table} "
+                    f"SELECT {', '.join(selected)} FROM {comm_table} "
                     "WHERE time >= ? AND time <= ? ORDER BY time LIMIT ?",
                     (day + " 00:00:00", day + " 23:59:59", limit),
                 ).fetchall()
-                items = _rows_to_dicts(rows, cols)
+                items = _rows_with_defaults(rows, selected, cols)
                 out["comm"] = {"table": comm_table, "fields": cols,
                                "items": items, "count": len(items)}
             except sqlite3.Error as exc:
@@ -171,13 +218,27 @@ def day_bundle(
         # ---- 账单 ----
         if "bill" in want:
             cols = _pick_fields(_split(bill_fields), BILL_FIELDS, BILL_DEFAULT)
+            if with_region:
+                cols = _with_region_fields(cols)
+            table_cols = _table_cols(conn, TABLE_BILLS)
             try:
+                selected, exprs = [], []
+                for c in cols:
+                    if c == "district" and c not in table_cols and "location" in table_cols:
+                        # 账单表没有 district 列：区县存在 location（与 mix_query 同口径）
+                        selected.append(c)
+                        exprs.append("location AS district")
+                    elif c in table_cols:
+                        selected.append(c)
+                        exprs.append(c)
+                if not selected:
+                    raise sqlite3.OperationalError(f"no such column in {TABLE_BILLS}")
                 rows = conn.execute(
-                    f"SELECT {', '.join(cols)} FROM {TABLE_BILLS} "
+                    f"SELECT {', '.join(exprs)} FROM {TABLE_BILLS} "
                     "WHERE bill_time >= ? AND bill_time <= ? ORDER BY bill_time LIMIT ?",
                     (day + " 00:00:00", day + " 23:59:59", limit),
                 ).fetchall()
-                items = _rows_to_dicts(rows, cols)
+                items = _rows_with_defaults(rows, selected, cols)
                 out["bill"] = {"table": TABLE_BILLS, "fields": cols,
                                "items": items, "count": len(items)}
             except sqlite3.Error as exc:

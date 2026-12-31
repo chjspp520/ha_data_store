@@ -428,6 +428,8 @@ _TIMELINE_BILL_ORDER = (
     "pay_method", "source", "status", "bill_no", "note", "remark",
     "location", "lon", "lat", "coord_source",
 )
+# with_region=1 时三段的附加字段（省市县）；不传参数时输出与旧版完全一致
+_TIMELINE_REGION_COLS = ("province", "city", "district")
 # 这些列是数值：None 原样保留（前端按空值渲染）；其余 TEXT 列 None → ''
 _TIMELINE_NUM_COLS = frozenset({
     "ts", "duration", "cost", "traffic_usage", "amount", "lon", "lat", "speed",
@@ -764,6 +766,7 @@ def day_timeline(
     comm_limit: int = 0,
     bill_limit: int = 0,
     channels=None,
+    with_region: bool = False,
 ) -> dict:
     """某天的事件流：足迹（每 5 分钟采样 1 点）+ 通讯 + 账单，按时间升序。
 
@@ -773,6 +776,7 @@ def day_timeline(
     content_len 通讯 `content` 截断字数；0 = 不截断（与 comm.py 同名同义）
     fp_limit / comm_limit / bill_limit  分段上限；0 = 继承 `limit`
     channels   通讯 channel 白名单（`"语音,短信"` / `["语音"]`）；None = 全含
+    with_region 1 = 每条事件附加 `province` / `city` / `district`；默认 0（旧输出不变）
 
     返回
     ----
@@ -795,6 +799,7 @@ def day_timeline(
     bill_max = max(1, min(int(bill_limit or 0) or base_limit, 5000))
     cut_content = max(0, int(content_len or 0))
     channel_filter = _split_channels(channels)
+    want_region = bool(with_region)
 
     conn = _db(db_path)
     try:
@@ -804,7 +809,13 @@ def day_timeline(
         fp_count = 0
         fp_truncated = False
         if _has_table(conn, TABLE_FOOTPRINT_POINTS):
-            sql = (f"SELECT ts, datetime, lon, lat, district, transport, speed "
+            fp_cols = _columns(conn, TABLE_FOOTPRINT_POINTS)
+            fp_picked = ["ts", "datetime", "lon", "lat", "district", "transport", "speed"]
+            if want_region:
+                for rc in ("province", "city"):
+                    if rc in fp_cols and rc not in fp_picked:
+                        fp_picked.append(rc)
+            sql = (f"SELECT {', '.join(fp_picked)} "
                    f"FROM {TABLE_FOOTPRINT_POINTS} WHERE date = ?")
             params: list = [day]
             if user:
@@ -821,7 +832,7 @@ def day_timeline(
                     fp_truncated = True
                     break
                 fp_count += 1
-                items.append({
+                fp_item = {
                     "type": "footprint",
                     "time": row["datetime"],
                     "ts": ts,
@@ -829,7 +840,12 @@ def day_timeline(
                     "district": row["district"] or "",
                     "transport": row["transport"] or "",
                     "speed": row["speed"],
-                })
+                }
+                if want_region:
+                    fp_item["province"] = (row["province"] if "province" in row.keys() else "") or ""
+                    fp_item["city"] = (row["city"] if "city" in row.keys() else "") or ""
+                    fp_item["district"] = row["district"] or ""
+                items.append(fp_item)
 
         # ── 通讯（列存在性校验 + channel 筛选 + content 截断）──
         comm_count = 0
@@ -837,6 +853,10 @@ def day_timeline(
         if _has_table(conn, comm_table):
             cols = _columns(conn, comm_table)
             picked = [c for c in _TIMELINE_COMM_ORDER if c in cols]
+            if want_region:
+                for rc in _TIMELINE_REGION_COLS:
+                    if rc in cols and rc not in picked:
+                        picked.append(rc)
             if "time" in picked:
                 sql = (f"SELECT {', '.join(picked)} FROM {comm_table} "
                        "WHERE time >= ? AND time <= ?")
@@ -861,6 +881,9 @@ def day_timeline(
                             item["content"] = text[:cut_content] + "…"
                     comm_lon, comm_lat = _parse_coord(item.get("location_coordinate"))
                     item["lon"], item["lat"] = comm_lon, comm_lat
+                    if want_region:
+                        for rc in _TIMELINE_REGION_COLS:
+                            item.setdefault(rc, "")
                     for key in list(item.keys()):
                         if key in _TIMELINE_NUM_COLS:
                             continue
@@ -874,6 +897,10 @@ def day_timeline(
         bill_truncated = False
         bill_cols = _columns(conn, BILL_TABLE)
         picked = [c for c in _TIMELINE_BILL_ORDER if c in bill_cols]
+        if want_region:
+            for rc in ("province", "city", "district"):
+                if rc in bill_cols and rc not in picked:
+                    picked.append(rc)
         if "bill_time" in picked:
             sql = (f"SELECT {', '.join(picked)} FROM {BILL_TABLE} "
                    "WHERE bill_time >= ? AND bill_time <= ? ORDER BY bill_time LIMIT ?")
@@ -893,6 +920,12 @@ def day_timeline(
                 item["bill_time"] = time_text  # 兼容按表字段名取值的旧消费方
                 item["lon"] = _round6(item.get("lon"))
                 item["lat"] = _round6(item.get("lat"))
+                if want_region:
+                    # 账单表没有 district 列：区县存在 location（与 mix_query 同口径）
+                    if "district" not in item:
+                        item["district"] = item.get("location") or ""
+                    for rc in ("province", "city", "district"):
+                        item.setdefault(rc, "")
                 for key in list(item.keys()):
                     if key in _TIMELINE_NUM_COLS:
                         continue

@@ -4061,7 +4061,11 @@ class FootprintSubwayIgnoreView(_BaseDBView):
 
 
 class FootprintUnifiedDayView(_BaseDBView):
-    """一生足迹 + 通讯 + 账单 联合查询（某一天的详细数据，字段可选）。"""
+    """一生足迹 + 通讯 + 账单 联合查询（某一天的详细数据，字段可选）。
+
+    额外参数 `with_region=1`：三段字段集末尾补 `province` / `city` / `district`
+    （账单 district 取 location）；不传时保持原默认字段集，向后兼容。
+    """
 
     url = "/api/ha_data_store/unified/day"
 
@@ -4084,6 +4088,9 @@ class FootprintUnifiedDayView(_BaseDBView):
             limit = int(request.query.get("limit") or 500)
         except (TypeError, ValueError):
             limit = 500
+        with_region = str(request.query.get("with_region") or "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
 
         from . import footprint_unified as _fu
         from ..comm.comm import resolve_comm_type_name
@@ -4098,7 +4105,7 @@ class FootprintUnifiedDayView(_BaseDBView):
 
         result = await self._exec_in_executor(
             hass, _fu.day_bundle, self._db_path, day, user, comm_table,
-            sections, fp_fields, comm_fields, bill_fields, limit,
+            sections, fp_fields, comm_fields, bill_fields, limit, with_region,
         )
         if not result.get("success"):
             return _err(result.get("error") or "查询失败", 400)
@@ -4646,6 +4653,8 @@ class FootprintTimelineView(_BaseDBView):
     content_len 通讯 content 截断字数（0 = 全文）
     channels    通讯 channel 白名单，逗号分隔（如 `语音,短信`）；不传 = 全含
     summary     1/0，是否返回分类汇总（默认 1）
+    with_region 1/0，是否给每条事件附加 `province` / `city` / `district`
+                （默认 0；不开时输出与旧版完全一致，向后兼容）
 
     返回里 `counts` / `counts_by_channel` / `truncated` / `summary` 均为新增字段，
     老调用方只读 `items` / `count` 时行为不变。
@@ -4681,6 +4690,9 @@ class FootprintTimelineView(_BaseDBView):
         bill_limit = _int("bill_limit", 0)
         channels = str(request.query.get("channels") or "").strip()
         want_summary = _int("summary", 1) != 0
+        with_region = str(request.query.get("with_region") or "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
 
         from . import footprint_dwell as _dw
         from ..comm.comm import resolve_comm_type_name
@@ -4696,6 +4708,7 @@ class FootprintTimelineView(_BaseDBView):
         result = await self._exec_in_executor(
             hass, _dw.day_timeline, self._db_path, day, user, comm_table,
             limit, content_len, fp_limit, comm_limit, bill_limit, channels,
+            with_region,
         )
         if not result.get("success"):
             return _err(result.get("error") or "查询失败", 400)
@@ -4736,6 +4749,13 @@ class FootprintCitiesSummaryView(_BaseDBView):
     足迹来自物化表 `footprint_city_summary`（毫秒级）；通讯现算 `attr_comm_records`
     （`location` = 发生地 / `party_place` = 归属地）；账单读 `personal_bills.city`
     （回填时写入的市，只有有坐标的账单才有）。三组都放回同一个 item。
+
+    粒度参数
+    --------
+    level       `city`（默认，旧行为） / `district`（按「城市 × 区县」输出，
+                item 额外带 `district` 字段；也接受 `with_district=1` 作为别名）
+    blocks      `top`（默认）/ `recent` / `both` / `none`
+    block_limit 到访块条数（默认 10，上限 50）
     """
 
     url = "/api/ha_data_store/footprint/cities_summary"
@@ -4754,9 +4774,16 @@ class FootprintCitiesSummaryView(_BaseDBView):
             block_limit = int(request.query.get("block_limit") or 10)
         except (TypeError, ValueError):
             block_limit = 10
+        level = str(request.query.get("level") or "").strip().lower()
+        if not level and str(request.query.get("with_district") or "").strip().lower() in (
+            "1", "true", "yes", "on",
+        ):
+            level = "district"
+        if level not in ("city", "district"):
+            level = "city"
         from .footprint_cities import cities_summary
         result = await self._exec_in_executor(
-            hass, cities_summary, self._db_path, user, blocks, block_limit
+            hass, cities_summary, self._db_path, user, blocks, block_limit, level
         )
         return self.json(result)
 
@@ -4829,6 +4856,101 @@ class FootprintCityStatsView(_BaseDBView):
         result = await self._exec_in_executor(
             hass, _dw.city_stats, self._db_path, city, user, start, end,
             min_minutes, bucket,
+        )
+        if not result.get("success"):
+            return _err(result.get("error") or "查询失败", 400)
+        return self.json(result)
+
+
+class FootprintCityDrilldownView(_BaseDBView):
+    """城市里程逐级下钻：全部→年→月→日→小时（每个时间桶 × 省市县里程）。
+
+    参数
+    ----
+    user     留空 = 全部用户
+    scope    all（按年）/ year（按月）/ month（按日）/ day（按小时）
+    value    scope=year 用 YYYY；month 用 YYYY-MM；day 用 YYYY-MM-DD
+             （也接受 year / month / date 别名参数；scope 缺省时按传入参数推断）
+    level    province / city / district（默认 city）
+    fill     1 = 补齐空桶（年/月按日历、小时 0~23）；默认 0 只返回有数据的桶
+
+    数据源：年/月/日读 `footprint_city_daily`；day 的小时层直接扫 `footprint_points`。
+    """
+
+    url = "/api/ha_data_store/footprint/city_drilldown"
+
+    perm_group = "api_data"
+    name = "api:ha_data_store:footprint_city_drilldown"
+
+    async def get(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_manage_or_api(request)):
+            return resp
+        user = str(request.query.get("user") or "").strip()
+        scope = str(request.query.get("scope") or "").strip().lower()
+        value = str(request.query.get("value") or "").strip()
+        if not scope:
+            if request.query.get("date") or request.query.get("day"):
+                scope = "day"
+            elif request.query.get("month"):
+                scope = "month"
+            elif request.query.get("year"):
+                scope = "year"
+            else:
+                scope = "all"
+        if not value:
+            if scope == "year":
+                value = str(request.query.get("year") or "").strip()
+            elif scope == "month":
+                value = str(request.query.get("month") or "").strip()
+            elif scope == "day":
+                value = str(request.query.get("date") or request.query.get("day") or "").strip()
+        level = str(request.query.get("level") or "city").strip()
+        fill = str(request.query.get("fill") or "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        from . import footprint_drill as _dr
+        result = await self._exec_in_executor(
+            hass, _dr.city_drilldown, self._db_path, user, scope, value, level, fill,
+        )
+        if not result.get("success"):
+            return _err(result.get("error") or "查询失败", 400)
+        return self.json(result)
+
+
+class FootprintDailyRegionsView(_BaseDBView):
+    """按日期返回每日里程与地点（省市县可选）。
+
+    参数
+    ----
+    user    留空 = 全部用户
+    start / end  YYYY-MM-DD，都可省略（省略 = 全部数据）
+    level   province / city / district（默认 city）
+    fill    1 = 补齐 start~end（或数据首末日期）之间无数据日期；默认 0
+
+    `distance_m` = footprint_daily 当日总里程；`regions[].distance_m` 为行政区分摊
+    （只归集同县区相邻位移，合计可能小于 `distance_m`）。
+    """
+
+    url = "/api/ha_data_store/footprint/daily_regions"
+
+    perm_group = "api_data"
+    name = "api:ha_data_store:footprint_daily_regions"
+
+    async def get(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        if (resp := self._check_manage_or_api(request)):
+            return resp
+        user = str(request.query.get("user") or "").strip()
+        start = str(request.query.get("start") or "").strip()
+        end = str(request.query.get("end") or "").strip()
+        level = str(request.query.get("level") or "city").strip()
+        fill = str(request.query.get("fill") or "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        from . import footprint_drill as _dr
+        result = await self._exec_in_executor(
+            hass, _dr.daily_regions, self._db_path, user, start, end, level, fill,
         )
         if not result.get("success"):
             return _err(result.get("error") or "查询失败", 400)
@@ -5699,6 +5821,8 @@ def register_api_views(hass: HomeAssistant, db_path: str) -> None:
         FootprintCitiesSummaryView,
         FootprintCitiesRebuildView,
         FootprintCityStatsView,
+        FootprintCityDrilldownView,
+        FootprintDailyRegionsView,
         FootprintCompareView,
         FootprintPlacesView,
         FootprintPlacesRebuildView,

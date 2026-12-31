@@ -242,6 +242,7 @@ def ensure_city_tables(conn: sqlite3.Connection) -> None:
             visit_count   INTEGER NOT NULL DEFAULT 0,   -- 新口径：到访次数（块数）
             point_days    INTEGER NOT NULL DEFAULT 0,   -- 有该城轨迹点的日期数
             blocks_json   TEXT    NOT NULL DEFAULT '',  -- 到访块明细：top（最久）/ recent（最近）
+            districts_json TEXT   NOT NULL DEFAULT '',  -- 区县明细（level=district 用）
             PRIMARY KEY (user, city)
         )
         """
@@ -253,6 +254,7 @@ def ensure_city_tables(conn: sqlite3.Connection) -> None:
         ("visit_count", "INTEGER NOT NULL DEFAULT 0"),
         ("point_days", "INTEGER NOT NULL DEFAULT 0"),
         ("blocks_json", "TEXT NOT NULL DEFAULT ''"),
+        ("districts_json", "TEXT NOT NULL DEFAULT ''"),
     ):
         if col not in have:
             conn.execute(f"ALTER TABLE {CSUM} ADD COLUMN {col} {ddl}")
@@ -368,8 +370,8 @@ def _comm_table(conn: sqlite3.Connection) -> str:
 # --------------------------------------------------------------------------- #
 #  物化：用户 × 城市                                                           #
 # --------------------------------------------------------------------------- #
-def _city_blocks(conn: sqlite3.Connection, user: str) -> dict[str, dict]:
-    """按「日」切段、再跨夜合并，得到每个城市的「到访块」。
+def _city_blocks(conn: sqlite3.Connection, user: str) -> tuple[dict[str, dict], dict[tuple[str, str], dict]]:
+    """按「日」切段、再跨夜合并，得到每个城市 / 每个区县的「到访块」。
 
     口径（与用户确认过的）：
       · 基础粒度 = **自然日**：某天在某城的第一个点 → 最后一个点；
@@ -377,11 +379,15 @@ def _city_blocks(conn: sqlite3.Connection, user: str) -> dict[str, dict]:
         块时长 = 首日首点 → 末日末点（夜里那几小时自然含在内）；
       · 块时长 = round((end - start) / 60) 分钟；**天数 = ceil(分钟 / 1440)**（进一法）。
 
-    返回 `{原始城市名: {province, days, blocks:[{start_ts,end_ts,start_dt,end_dt,minutes,days}]}}`
+    返回 `(city_out, district_out)`：
+      · `city_out`: `{原始城市名: {province, days, blocks:[...]}}`
+      · `district_out`: `{(原始城市名, 区县): {province, days, blocks:[...]}}`
+        （区县为空的点不参与区县块；城市块的统计口径不受影响）
     """
     per: dict[tuple[str, str], list] = {}
+    per_d: dict[tuple[str, str, str], list] = {}
     for row in conn.execute(
-        f"SELECT city, province, date, ts, datetime FROM {TABLE_FOOTPRINT_POINTS} "
+        f"SELECT city, district, province, date, ts, datetime FROM {TABLE_FOOTPRINT_POINTS} "
         f"WHERE user = ? AND city != '' AND date != '' ORDER BY ts",
         (user,),
     ):
@@ -393,54 +399,70 @@ def _city_blocks(conn: sqlite3.Connection, user: str) -> dict[str, dict]:
             continue
         ts = int(row["ts"] or 0)
         dt = str(row["datetime"] or "")
+        prov = str(row["province"] or "")
         key = (d, c)
         a = per.get(key)
         if a is None:
             # [first_ts, last_ts, first_dt, last_dt, n, province]
-            per[key] = [ts, ts, dt, dt, 1, str(row["province"] or "")]
+            per[key] = [ts, ts, dt, dt, 1, prov]
         else:
             a[1] = ts
             a[3] = dt
             a[4] += 1
             if not a[5]:
-                a[5] = str(row["province"] or "")
-
-    by_city: dict[str, list] = {}
-    for (d, c), v in per.items():
-        by_city.setdefault(c, []).append((d, v[0], v[1], v[2], v[3], v[4], v[5]))
-
-    out: dict[str, dict] = {}
-    for c, lst in by_city.items():
-        lst.sort(key=lambda x: x[0])          # 按日期升序
-        blocks = []
-        s_ts = e_ts = None
-        s_dt = e_dt = ""
-        for d, a, b, adt, bdt, _n, _prov in lst:
-            if s_ts is None:
-                s_ts, e_ts, s_dt, e_dt = a, b, adt, bdt
-            elif a - e_ts <= _MERGE_GAP_SEC:
-                e_ts, e_dt = b, bdt           # 同一次到访的后续天
+                a[5] = prov
+        dist_name = str(row["district"] or "").strip()
+        if dist_name:
+            kd = (d, c, dist_name)
+            ad = per_d.get(kd)
+            if ad is None:
+                per_d[kd] = [ts, ts, dt, dt, 1, prov]
             else:
-                blocks.append((s_ts, e_ts, s_dt, e_dt))
-                s_ts, e_ts, s_dt, e_dt = a, b, adt, bdt
-        if s_ts is not None:
-            blocks.append((s_ts, e_ts, s_dt, e_dt))
+                ad[1] = ts
+                ad[3] = dt
+                ad[4] += 1
+                if not ad[5]:
+                    ad[5] = prov
 
-        items = []
-        for a, b, adt, bdt in blocks:
-            minutes = max(0, int(round((b - a) / 60)))
-            items.append({
-                "start": adt, "end": bdt,
-                "minutes": minutes,
-                "days": int(math.ceil(minutes / 1440)) if minutes > 0 else 0,
-                "_ts": a,
-            })
-        out[c] = {
-            "province": lst[0][6] if lst else "",
-            "days": len(lst),                 # 有该城轨迹点的日期数
-            "blocks": items,
-        }
-    return out
+    def _merge(per_day: dict, group_key) -> dict:
+        by: dict = {}
+        for key, v in per_day.items():
+            gk = group_key(key)
+            by.setdefault(gk, []).append((key[0], v[0], v[1], v[2], v[3], v[4], v[5]))
+        out: dict = {}
+        for gk, lst in by.items():
+            lst.sort(key=lambda x: x[0])          # 按日期升序
+            blocks = []
+            s_ts = e_ts = None
+            s_dt = e_dt = ""
+            for d, a, b, adt, bdt, _n, _prov in lst:
+                if s_ts is None:
+                    s_ts, e_ts, s_dt, e_dt = a, b, adt, bdt
+                elif a - e_ts <= _MERGE_GAP_SEC:
+                    e_ts, e_dt = b, bdt       # 同一次到访的后续天
+                else:
+                    blocks.append((s_ts, e_ts, s_dt, e_dt))
+                    s_ts, e_ts, s_dt, e_dt = a, b, adt, bdt
+            if s_ts is not None:
+                blocks.append((s_ts, e_ts, s_dt, e_dt))
+
+            items = []
+            for a, b, adt, bdt in blocks:
+                minutes = max(0, int(round((b - a) / 60)))
+                items.append({
+                    "start": adt, "end": bdt,
+                    "minutes": minutes,
+                    "days": int(math.ceil(minutes / 1440)) if minutes > 0 else 0,
+                    "_ts": a,
+                })
+            out[gk] = {
+                "province": lst[0][6] if lst else "",
+                "days": len(lst),                 # 有该城/区县轨迹点的日期数
+                "blocks": items,
+            }
+        return out
+
+    return _merge(per, lambda k: k[1]), _merge(per_d, lambda k: (k[1], k[2]))
 
 
 def _pick_blocks(blocks: list[dict], mode: str, limit: int) -> tuple[list, list]:
@@ -481,44 +503,62 @@ def refresh_city_summary(db_path: str, user: str = "") -> dict[str, Any]:
         ]
         total = 0
         for u in users:
-            # ① 日表：点数 / 距离 / 首末日期
+            # ① 日表：点数 / 距离 / 首末日期（同一查询同时聚合到「城」与「城×区县」）
             agg: dict[str, dict] = {}
+            dist_agg: dict[tuple[str, str], dict] = {}
+
+            def _blank_block_fields() -> dict:
+                return {
+                    "province": "", "point_count": 0, "distance_m": 0.0,
+                    "first_date": "", "last_date": "",
+                    "visit_minutes": 0, "visit_count": 0, "point_days": 0,
+                    "blocks": [],
+                }
+
             for row in conn.execute(
-                f"SELECT city, province, SUM(point_count) AS pts, SUM(distance_m) AS dist, "
-                f"MIN(date) AS first_date, MAX(date) AS last_date "
-                f"FROM {CDAY} WHERE user = ? AND city != '' GROUP BY city",
+                f"SELECT city, province, district, SUM(point_count) AS pts, "
+                f"SUM(distance_m) AS dist, MIN(date) AS first_date, MAX(date) AS last_date "
+                f"FROM {CDAY} WHERE user = ? AND city != '' GROUP BY city, district",
                 (u,),
             ):
                 nm, _ok = norm_city(row["city"])
                 if not nm:
                     continue
-                cur = agg.setdefault(nm, {
-                    "province": str(row["province"] or ""),
-                    "point_count": 0, "distance_m": 0.0,
-                    "first_date": "", "last_date": "",
-                    "visit_minutes": 0, "visit_count": 0, "point_days": 0,
-                    "blocks": [],
-                })
-                cur["point_count"] += int(row["pts"] or 0)
-                cur["distance_m"] += float(row["dist"] or 0)
+                prov = str(row["province"] or "")
+                pts = int(row["pts"] or 0)
+                dist = float(row["dist"] or 0)
                 fd = str(row["first_date"] or "")
                 ld = str(row["last_date"] or "")
+
+                cur = agg.setdefault(nm, _blank_block_fields())
+                if not cur["province"] and prov:
+                    cur["province"] = prov
+                cur["point_count"] += pts
+                cur["distance_m"] += dist
                 if fd and (not cur["first_date"] or fd < cur["first_date"]):
                     cur["first_date"] = fd
                 if ld and ld > cur["last_date"]:
                     cur["last_date"] = ld
 
-            # ② 到访块：按日切 + 跨夜合并
-            for raw, info in (_city_blocks(conn, u) or {}).items():
+                dist_name = str(row["district"] or "").strip()
+                if dist_name:
+                    dcur = dist_agg.setdefault((nm, dist_name), _blank_block_fields())
+                    if not dcur["province"] and prov:
+                        dcur["province"] = prov
+                    dcur["point_count"] += pts
+                    dcur["distance_m"] += dist
+                    if fd and (not dcur["first_date"] or fd < dcur["first_date"]):
+                        dcur["first_date"] = fd
+                    if ld and ld > dcur["last_date"]:
+                        dcur["last_date"] = ld
+
+            # ② 到访块：按日切 + 跨夜合并（城 / 区县同一遍扫描）
+            city_blk, dist_blk = _city_blocks(conn, u)
+            for raw, info in (city_blk or {}).items():
                 nm, _ok = norm_city(raw)
                 if not nm:
                     continue
-                cur = agg.setdefault(nm, {
-                    "province": "", "point_count": 0, "distance_m": 0.0,
-                    "first_date": "", "last_date": "",
-                    "visit_minutes": 0, "visit_count": 0, "point_days": 0,
-                    "blocks": [],
-                })
+                cur = agg.setdefault(nm, _blank_block_fields())
                 if not cur["province"]:
                     cur["province"] = str(info.get("province") or "")
                 cur["point_days"] += int(info.get("days") or 0)
@@ -526,6 +566,43 @@ def refresh_city_summary(db_path: str, user: str = "") -> dict[str, Any]:
                 cur["visit_count"] += len(blocks)
                 cur["visit_minutes"] += sum(int(b.get("minutes") or 0) for b in blocks)
                 cur["blocks"].extend(blocks)
+
+            for (raw, dist_name), info in (dist_blk or {}).items():
+                nm, _ok = norm_city(raw)
+                if not nm or not dist_name:
+                    continue
+                dcur = dist_agg.setdefault((nm, dist_name), _blank_block_fields())
+                if not dcur["province"]:
+                    dcur["province"] = str(info.get("province") or "")
+                dcur["point_days"] += int(info.get("days") or 0)
+                blocks = info.get("blocks") or []
+                dcur["visit_count"] += len(blocks)
+                dcur["visit_minutes"] += sum(int(b.get("minutes") or 0) for b in blocks)
+                dcur["blocks"].extend(blocks)
+
+            districts_by_city: dict[str, list] = {}
+            for (nm, dist_name), dit in dist_agg.items():
+                blocks_clean = [
+                    {"start": b.get("start"), "end": b.get("end"),
+                     "minutes": int(b.get("minutes") or 0),
+                     "days": int(b.get("days") or 0)}
+                    for b in (dit.get("blocks") or []) if b.get("start")
+                ]
+                districts_by_city.setdefault(nm, []).append({
+                    "district": dist_name,
+                    "province": str(dit.get("province") or ""),
+                    "point_count": int(dit.get("point_count") or 0),
+                    "distance_m": round(float(dit.get("distance_m") or 0), 3),
+                    "visit_minutes": int(dit.get("visit_minutes") or 0),
+                    "visit_count": int(dit.get("visit_count") or 0),
+                    "point_days": int(dit.get("point_days") or 0),
+                    "first_date": str(dit.get("first_date") or ""),
+                    "last_date": str(dit.get("last_date") or ""),
+                    "blocks": blocks_clean,
+                })
+            for lst in districts_by_city.values():
+                lst.sort(key=lambda x: (-int(x.get("visit_minutes") or 0),
+                                        str(x.get("district") or "")))
 
             max_ts = int((conn.execute(
                 f"SELECT COALESCE(MAX(ts), 0) FROM {TABLE_FOOTPRINT_POINTS} WHERE user = ?",
@@ -547,13 +624,15 @@ def refresh_city_summary(db_path: str, user: str = "") -> dict[str, Any]:
                     int(it.get("visit_minutes") or 0), int(it.get("visit_count") or 0),
                     int(it.get("point_days") or 0),
                     json.dumps({"top": top, "recent": recent}, ensure_ascii=False),
+                    json.dumps(districts_by_city.get(nm, []), ensure_ascii=False),
                 ))
             if rows:
                 conn.executemany(
                     f"INSERT OR REPLACE INTO {CSUM} (user, city, province, point_count, "
                     f"distance_m, stay_minutes, visits, days, first_date, last_date, "
-                    f"src_max_ts, updated_at, visit_minutes, visit_count, point_days, blocks_json) "
-                    f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    f"src_max_ts, updated_at, visit_minutes, visit_count, point_days, "
+                    f"blocks_json, districts_json) "
+                    f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     rows,
                 )
                 total += len(rows)
@@ -595,17 +674,44 @@ def _summary_is_stale(conn: sqlite3.Connection, user: str = "") -> bool:
         return True
 
 
+def _summary_missing_districts(conn: sqlite3.Connection, user: str = "") -> bool:
+    """summary 是否缺少区县明细（旧库补 `districts_json` 列后首次使用）。"""
+    try:
+        sql = f"SELECT 1 FROM {CSUM} WHERE COALESCE(districts_json, '') = ''"
+        params: tuple = ()
+        if user:
+            sql += " AND user = ?"
+            params = (user,)
+        return conn.execute(sql + " LIMIT 1", params).fetchone() is not None
+    except sqlite3.Error:
+        return True
+
+
 # --------------------------------------------------------------------------- #
 #  读取：足迹 + 通讯 + 账单合并                                                #
 # --------------------------------------------------------------------------- #
 def _comm_agg(conn: sqlite3.Connection, tbl: str, field: str,
-              unmatched: set[str]) -> dict[str, dict]:
-    """按 `location` / `party_place` 聚合通讯；对不上边界文件的城市名进 `unmatched`。"""
+              unmatched: set[str], by_district: bool = False) -> dict[Any, dict]:
+    """按 `location` / `party_place` 聚合通讯；对不上边界文件的城市名进 `unmatched`。
+
+    `by_district=True` 时按 `(城市, district)` 聚合（只用发生地 `location`；
+    归属地 `party_place` 没有对应区县，不参与区县拆分）。
+    """
     if not tbl or not field:
         return {}
-    out: dict[str, dict] = {}
+    if by_district:
+        try:
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})")}
+        except sqlite3.Error:
+            return {}
+        if "district" not in cols:
+            return {}
+    out: dict[Any, dict] = {}
+    select_extra = ", district" if by_district else ""
+    where_extra = " AND COALESCE(district, '') != ''" if by_district else ""
+    group_by = f"{field}, district" if by_district else field
     sql = (
-        f"SELECT {field} AS city, COUNT(*) AS n, "
+        f"SELECT {field} AS city{select_extra}, COUNT(*) AS n, "
         "MIN(substr(time, 1, 10)) AS f, MAX(substr(time, 1, 10)) AS l, "
         "COUNT(DISTINCT substr(time, 1, 10)) AS days, "
         "SUM(CASE WHEN channel = '语音' THEN 1 ELSE 0 END) AS voice, "
@@ -621,7 +727,7 @@ def _comm_agg(conn: sqlite3.Connection, tbl: str, field: str,
         "SUM(CASE WHEN channel = '微信' AND msg_type = '接收' THEN 1 ELSE 0 END) AS wx_in, "
         "SUM(CAST(COALESCE(traffic_usage, 0) AS REAL)) AS traffic_mb, "
         "SUM(CASE WHEN channel = '流量' THEN 1 ELSE 0 END) AS sessions "
-        f"FROM {tbl} WHERE COALESCE({field}, '') != '' GROUP BY {field}"
+        f"FROM {tbl} WHERE COALESCE({field}, '') != ''{where_extra} GROUP BY {group_by}"
     )
     try:
         for row in conn.execute(sql):
@@ -632,7 +738,13 @@ def _comm_agg(conn: sqlite3.Connection, tbl: str, field: str,
                 continue
             if not ok and center_of(nm) is None:
                 unmatched.add(nm)
-            cur = out.setdefault(nm, {
+            key: Any = nm
+            if by_district:
+                district = str(row["district"] or "").strip()
+                if not district:
+                    continue
+                key = (nm, district)
+            cur = out.setdefault(key, {
                 "count": 0, "days": 0,
                 "first_date": "", "last_date": "",
                 "voice": {"count": 0, "minutes": 0, "out": 0, "in": 0},
@@ -666,18 +778,29 @@ def _comm_agg(conn: sqlite3.Connection, tbl: str, field: str,
 
 
 def cities_summary(db_path: str, user: str = "", blocks: str = "top",
-                   block_limit: int = _MAX_BLOCKS) -> dict[str, Any]:
-    """到访城市汇总：足迹 + 通讯 + 账单，**以城市为主键**（并集）。
+                   block_limit: int = _MAX_BLOCKS,
+                   level: str = "city") -> dict[str, Any]:
+    """到访城市汇总：足迹 + 通讯 + 账单（并集）。
 
     `blocks` 控制是否返回「到访块」明细：
       `top`（默认）= 待得最久的 N 次；`recent` = 最近 N 次；`both` = 两者；`none` = 不返回。
     `block_limit` 默认 10，上限 50。
+
+    `level`：
+      · `city`（默认）= 旧行为，以城市为主键；
+      · `district` = 以「城市 × 区县」为主键，items 额外带 `district` 字段，
+        三类指标按区县重新聚合（足迹取 `districts_json` 物化明细，通讯/账单现算）。
+        默认 `city` 时输出与旧版完全一致（向后兼容）。
 
     summary 落后于点表时**先重算一次**（现在只是扫一遍点，毫秒级）。
     """
     _blocks_mode = str(blocks or "top").strip().lower()
     if _blocks_mode not in ("top", "recent", "both", "none"):
         _blocks_mode = "top"
+    _level = str(level or "city").strip().lower()
+    if _level not in ("city", "district"):
+        _level = "city"
+    _by_district = _level == "district"
     try:
         _blocks_limit = max(1, min(50, int(block_limit or _MAX_BLOCKS)))
     except (TypeError, ValueError):
@@ -686,7 +809,10 @@ def cities_summary(db_path: str, user: str = "", blocks: str = "top",
     conn = _db(db_path)
     try:
         ensure_city_tables(conn)
-        if _summary_is_stale(conn, user):
+        need_refresh = _summary_is_stale(conn, user)
+        if not need_refresh and _by_district and _summary_missing_districts(conn, user):
+            need_refresh = True
+        if need_refresh:
             try:
                 refresh_city_summary(db_path, user)
             except Exception as exc:   # noqa: BLE001 - 物化失败也要能返回已有数据
@@ -694,11 +820,13 @@ def cities_summary(db_path: str, user: str = "", blocks: str = "top",
                      user or "all", exc)
 
         items: dict[str, dict] = {}
+        dist_fp: dict[tuple[str, str], dict] = {}
         unmatched: set[str] = set()
 
         # ① 足迹（user 为空 = 所有用户按城市求和；days 取最大，首末日期取 min/max）
         sql = (f"SELECT city, province, point_count, distance_m, point_days, "
-               f"visit_minutes, visit_count, blocks_json, first_date, last_date FROM {CSUM}")
+               f"visit_minutes, visit_count, blocks_json, districts_json, "
+               f"first_date, last_date FROM {CSUM}")
         params: tuple = ()
         if user:
             sql += " WHERE user = ?"
@@ -739,6 +867,45 @@ def cities_summary(db_path: str, user: str = "", blocks: str = "top",
             it["footprint"] = fp
             if not it["province"]:
                 it["province"] = str(row["province"] or "")
+            if _by_district:
+                try:
+                    dj = json.loads(row["districts_json"] or "[]")
+                except Exception:
+                    dj = []
+                for drec in (dj if isinstance(dj, list) else []):
+                    if not isinstance(drec, dict):
+                        continue
+                    dname = str(drec.get("district") or "").strip()
+                    if not dname:
+                        continue
+                    key = (nm, dname)
+                    dfp = dist_fp.get(key)
+                    if dfp is None:
+                        dfp = {
+                            "province": str(drec.get("province") or ""),
+                            "point_count": 0, "distance_km": 0.0,
+                            "visit_minutes": 0, "visit_count": 0,
+                            "days": 0, "first_date": "", "last_date": "",
+                            "_blocks": [],
+                        }
+                        dist_fp[key] = dfp
+                    dfp["point_count"] += int(drec.get("point_count") or 0)
+                    dfp["distance_km"] = round(
+                        dfp["distance_km"] + float(drec.get("distance_m") or 0) / 1000, 1)
+                    dfp["visit_minutes"] += int(drec.get("visit_minutes") or 0)
+                    dfp["visit_count"] += int(drec.get("visit_count") or 0)
+                    dfp["days"] = max(dfp["days"], int(drec.get("point_days") or 0))
+                    for b in (drec.get("blocks") or []):
+                        if isinstance(b, dict) and b.get("start"):
+                            dfp["_blocks"].append(b)
+                    dfd = str(drec.get("first_date") or "")
+                    dld = str(drec.get("last_date") or "")
+                    if dfd and (not dfp["first_date"] or dfd < dfp["first_date"]):
+                        dfp["first_date"] = dfd
+                    if dld and dld > dfp["last_date"]:
+                        dfp["last_date"] = dld
+                    if not dfp["province"]:
+                        dfp["province"] = str(row["province"] or "")
 
         # ② 通讯（发生地 / 归属地）
         tbl = _comm_table(conn)
@@ -766,12 +933,23 @@ def cities_summary(db_path: str, user: str = "", blocks: str = "top",
                                            "comm": {"visit": None, "party": None},
                                            "bill": None})
                 it["comm"][kind] = agg
+        dist_comm: dict[tuple[str, str], dict] = {}
+        if _by_district and tbl:
+            for key, agg in (_comm_agg(conn, tbl, "location", unmatched,
+                                       by_district=True) or {}).items():
+                if not isinstance(key, tuple) or len(key) != 2:
+                    continue
+                nm, district = str(key[0]), str(key[1]).strip()
+                if not nm or not district:
+                    continue
+                dist_comm[(nm, district)] = {"visit": agg, "party": None}
 
         # ③ 账单（发生地）：personal_bills.city（回填时写入的市）
         #    · 只有回填过坐标的账单才有 city（当前约 18%），没有市的行不参与城市汇总；
         #    · 金额口径保持原样：expense=方向'支出'合计、income=方向'收入'合计
         #      （两者都含转账/提现，前端要"纯消费"再自行按 category 过滤）。
         bill_cov = {"total": 0, "with_city": 0}
+        dist_bill: dict[tuple[str, str], dict] = {}
         try:
             bcols = {r[1] for r in conn.execute("PRAGMA table_info(personal_bills)")}
             if bcols:
@@ -814,58 +992,170 @@ def cities_summary(db_path: str, user: str = "", blocks: str = "top",
                     }
                     if not it["province"]:
                         it["province"] = str(row["province"] or "")
+            if _by_district and "city" in bcols and "location" in bcols:
+                sql_d = (
+                    "SELECT city AS city, location AS district, COUNT(*) AS n, "
+                    "MIN(substr(bill_time, 1, 10)) AS f, "
+                    "MAX(substr(bill_time, 1, 10)) AS l, "
+                    "COUNT(DISTINCT substr(bill_time, 1, 10)) AS days, "
+                    "SUM(CASE WHEN direction = '收入' THEN COALESCE(amount, 0) ELSE 0 END) AS income, "
+                    "SUM(CASE WHEN direction = '支出' THEN COALESCE(amount, 0) ELSE 0 END) AS expense "
+                    "FROM personal_bills WHERE COALESCE(city, '') <> '' "
+                    "AND COALESCE(location, '') <> '' GROUP BY city, location"
+                )
+                for row in conn.execute(sql_d):
+                    nm, ok = norm_city(row["city"])
+                    if not nm or nm in PROVINCE_SHORT:
+                        if nm:
+                            unmatched.add(nm)
+                        continue
+                    if not ok and center_of(nm) is None:
+                        unmatched.add(nm)
+                    dname = str(row["district"] or "").strip()
+                    if not dname:
+                        continue
+                    key = (nm, dname)
+                    cur_b = dist_bill.get(key)
+                    if cur_b is None:
+                        cur_b = {
+                            "count": 0, "expense": 0.0, "income": 0.0,
+                            "days": 0, "first_date": "", "last_date": "",
+                        }
+                        dist_bill[key] = cur_b
+                    cur_b["count"] += int(row["n"] or 0)
+                    cur_b["expense"] = round(cur_b["expense"] + float(row["expense"] or 0), 2)
+                    cur_b["income"] = round(cur_b["income"] + float(row["income"] or 0), 2)
+                    cur_b["days"] = max(cur_b["days"], int(row["days"] or 0))
+                    fd_b = str(row["f"] or "")
+                    ld_b = str(row["l"] or "")
+                    if fd_b and (not cur_b["first_date"] or fd_b < cur_b["first_date"]):
+                        cur_b["first_date"] = fd_b
+                    if ld_b > cur_b["last_date"]:
+                        cur_b["last_date"] = ld_b
         except sqlite3.Error:
             pass
 
         out_items = []
-        for nm, it in items.items():
-            fp = it["footprint"]
-            kinds = {
-                "footprint": bool(fp and (fp["point_count"] or fp["total_minutes"])),
-                "visit": bool(it["comm"]["visit"]),
-                "party": bool(it["comm"]["party"]),
-                "bill": bool(it.get("bill")),
-            }
-            if not any(kinds.values()):
-                continue
-            _center = center_of(nm)
-            if fp:
-                fp["visit_hours"] = round(fp["visit_minutes"] / 60, 1)
-                fp["visit_days"] = int(math.ceil(fp["visit_minutes"] / 1440)) if fp["visit_minutes"] else 0
-                fp["total_hours"] = fp["visit_hours"]      # 兼容旧前端键名
-                fp["visits"] = fp["visit_count"]
-                raw_blocks = fp.pop("_blocks", [])
-                # 去重（top / recent 可能重叠），再按参数各取前 N
-                uniq = {}
-                for b in raw_blocks:
-                    uniq[(b.get("start"), b.get("end"))] = b
-                picked = list(uniq.values())
-                top, recent = _pick_blocks(picked, _blocks_mode, _blocks_limit)
-                if _blocks_mode == "top":
-                    fp["top_blocks"] = top
-                elif _blocks_mode == "recent":
-                    fp["recent_blocks"] = recent
-                elif _blocks_mode == "both":
-                    fp["top_blocks"] = top
-                    fp["recent_blocks"] = recent
-            out_items.append({
-                "city": nm,
-                "province": it["province"] or "",
-                # matched=true 表示边界文件里有这个多边形；否则用 center 画圆点
-                "matched": nm in _geo_names(),
-                "center": _center,
-                "kinds": kinds,
-                "footprint": fp,
-                "comm": it["comm"],
-                "bill": it.get("bill"),
-                "total_hours": (fp or {}).get("total_hours", 0) or 0,
-            })
-        out_items.sort(key=lambda x: (
-            -(x["total_hours"] or 0),
-            -((x["comm"]["visit"] or {}).get("count") or 0),
-            -((x.get("bill") or {}).get("count") or 0),
-            x["city"],
-        ))
+        if _by_district:
+            dist_keys = set(dist_fp) | set(dist_comm) | set(dist_bill)
+            for key in dist_keys:
+                nm, district = key
+                dfp = dist_fp.get(key)
+                cm = dist_comm.get(key) or {"visit": None, "party": None}
+                bl = dist_bill.get(key)
+                fp = None
+                if dfp:
+                    fp = {
+                        "point_count": int(dfp.get("point_count") or 0),
+                        "distance_km": float(dfp.get("distance_km") or 0),
+                        "visit_minutes": int(dfp.get("visit_minutes") or 0),
+                        "visit_hours": 0.0,
+                        "visit_days": 0,
+                        "visit_count": int(dfp.get("visit_count") or 0),
+                        "days": int(dfp.get("days") or 0),
+                        "first_date": str(dfp.get("first_date") or ""),
+                        "last_date": str(dfp.get("last_date") or ""),
+                        "_blocks": list(dfp.get("_blocks") or []),
+                    }
+                kinds = {
+                    "footprint": bool(fp and (fp["point_count"] or fp["visit_minutes"])),
+                    "visit": bool(cm.get("visit")),
+                    "party": False,          # 区县粒度不拆对方归属地
+                    "bill": bool(bl),
+                }
+                if not any(kinds.values()):
+                    continue
+                if fp:
+                    fp["visit_hours"] = round(fp["visit_minutes"] / 60, 1)
+                    fp["visit_days"] = int(math.ceil(fp["visit_minutes"] / 1440)) if fp["visit_minutes"] else 0
+                    fp["total_hours"] = fp["visit_hours"]
+                    fp["visits"] = fp["visit_count"]
+                    raw_blocks = fp.pop("_blocks", [])
+                    uniq = {}
+                    for b in raw_blocks:
+                        uniq[(b.get("start"), b.get("end"))] = b
+                    picked = list(uniq.values())
+                    top, recent = _pick_blocks(picked, _blocks_mode, _blocks_limit)
+                    if _blocks_mode == "top":
+                        fp["top_blocks"] = top
+                    elif _blocks_mode == "recent":
+                        fp["recent_blocks"] = recent
+                    elif _blocks_mode == "both":
+                        fp["top_blocks"] = top
+                        fp["recent_blocks"] = recent
+                _center = center_of(nm)
+                prov = str((dfp or {}).get("province") or "")
+                if not prov:
+                    city_it = items.get(nm) or {}
+                    prov = str(city_it.get("province") or "")
+                out_items.append({
+                    "province": prov,
+                    "city": nm,
+                    "district": district,
+                    # matched=true 表示边界文件里有这个城市多边形；否则用 center 画圆点
+                    "matched": nm in _geo_names(),
+                    "center": _center,
+                    "kinds": kinds,
+                    "footprint": fp,
+                    "comm": cm,
+                    "bill": bl,
+                    "total_hours": (fp or {}).get("total_hours", 0) or 0,
+                })
+            out_items.sort(key=lambda x: (
+                -(x["total_hours"] or 0),
+                -((x["comm"]["visit"] or {}).get("count") or 0),
+                -((x.get("bill") or {}).get("count") or 0),
+                x["city"], x.get("district") or "",
+            ))
+        else:
+            for nm, it in items.items():
+                fp = it["footprint"]
+                kinds = {
+                    "footprint": bool(fp and (fp.get("point_count") or fp.get("total_minutes"))),
+                    "visit": bool(it["comm"]["visit"]),
+                    "party": bool(it["comm"]["party"]),
+                    "bill": bool(it.get("bill")),
+                }
+                if not any(kinds.values()):
+                    continue
+                _center = center_of(nm)
+                if fp:
+                    fp["visit_hours"] = round(fp["visit_minutes"] / 60, 1)
+                    fp["visit_days"] = int(math.ceil(fp["visit_minutes"] / 1440)) if fp["visit_minutes"] else 0
+                    fp["total_hours"] = fp["visit_hours"]      # 兼容旧前端键名
+                    fp["visits"] = fp["visit_count"]
+                    raw_blocks = fp.pop("_blocks", [])
+                    # 去重（top / recent 可能重叠），再按参数各取前 N
+                    uniq = {}
+                    for b in raw_blocks:
+                        uniq[(b.get("start"), b.get("end"))] = b
+                    picked = list(uniq.values())
+                    top, recent = _pick_blocks(picked, _blocks_mode, _blocks_limit)
+                    if _blocks_mode == "top":
+                        fp["top_blocks"] = top
+                    elif _blocks_mode == "recent":
+                        fp["recent_blocks"] = recent
+                    elif _blocks_mode == "both":
+                        fp["top_blocks"] = top
+                        fp["recent_blocks"] = recent
+                out_items.append({
+                    "city": nm,
+                    "province": it["province"] or "",
+                    # matched=true 表示边界文件里有这个多边形；否则用 center 画圆点
+                    "matched": nm in _geo_names(),
+                    "center": _center,
+                    "kinds": kinds,
+                    "footprint": fp,
+                    "comm": it["comm"],
+                    "bill": it.get("bill"),
+                    "total_hours": (fp or {}).get("total_hours", 0) or 0,
+                })
+            out_items.sort(key=lambda x: (
+                -(x["total_hours"] or 0),
+                -((x["comm"]["visit"] or {}).get("count") or 0),
+                -((x.get("bill") or {}).get("count") or 0),
+                x["city"],
+            ))
 
         total_dist = sum((x["footprint"] or {}).get("distance_km") or 0 for x in out_items)
         total_pts = sum((x["footprint"] or {}).get("point_count") or 0 for x in out_items)
@@ -875,7 +1165,7 @@ def cities_summary(db_path: str, user: str = "", blocks: str = "top",
         total_expense = sum((x.get("bill") or {}).get("expense") or 0 for x in out_items)
         total_income = sum((x.get("bill") or {}).get("income") or 0 for x in out_items)
 
-        return {
+        out = {
             "success": True,
             "count": len(out_items),
             "items": out_items,
@@ -902,5 +1192,8 @@ def cities_summary(db_path: str, user: str = "", blocks: str = "top",
             "unmatched_cities": sorted(unmatched),
             "city_geo_names": len(_geo_names()),
         }
+        if _by_district:
+            out["level"] = "district"
+        return out
     finally:
         conn.close()
